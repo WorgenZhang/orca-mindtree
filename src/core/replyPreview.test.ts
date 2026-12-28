@@ -72,6 +72,57 @@ describe('最新回复预览结构化清洗与安全渲染（replyPreview）', (
     assert.equal(/<hr|<a\s+href=/.test(drawerHtml), false)
   })
 
+  test('回归防卡死：超长截断 Markdown 链接/图片、URL 嵌套括号与极端回溯样本均在毫秒级线性完成', () => {
+    // 1. Exact real-world 200-char truncated GitHub link that previously triggered O(2^n) ReDoS freeze
+    const realRepro =
+      '✅ **发上去了**：「脉络 · MindTree」已经正式开源发布到你的 GitHub 公开仓库。 --- ### ✨ 做成了什么 - **公开仓库已上线**：[WorgenZhang/orca-mindtree](https://github.com/WorgenZhang/orca-'
+
+    const t0 = performance.now()
+    const parsedRepro = parseReplyPreview(realRepro)
+    const htmlRepro = renderReplyPreviewHtml(realRepro, { variant: 'card', maxLines: 3 })
+    const reproElapsed = performance.now() - t0
+    assert.ok(reproElapsed < 100, `真实截断链接解析耗时过长: ${reproElapsed.toFixed(1)}ms`)
+    assert.ok(parsedRepro.plainText.includes('WorgenZhang/orca-mindtree'))
+    assert.equal(/https:\/\/github\.com|\]\(/.test(parsedRepro.plainText), false)
+    assert.ok(htmlRepro.includes('WorgenZhang/orca-mindtree'))
+
+    // 2. Balanced parentheses inside URL, quoted title, linked image badge, and truncated image
+    const complexLinks = [
+      '参考 [决策树词条](https://en.wikipedia.org/wiki/Decision_tree_(computing) "Wiki") 与 [![CI](https://img.shields.io/badge.svg)](https://github.com/WorgenZhang/orca-mindtree)。',
+      '附图 ![架构图](https://cdn.example.com/very/long/path/without/closing/paren/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    ].join('\n')
+    const parsedComplex = parseReplyPreview(complexLinks)
+    assert.ok(parsedComplex.plainText.includes('决策树词条'))
+    assert.ok(parsedComplex.plainText.includes('CI'))
+    assert.ok(parsedComplex.plainText.includes('架构图'))
+    assert.equal(/https?:\/\/|\]\(/.test(parsedComplex.plainText), false)
+
+    const complexHtml = renderReplyPreviewHtml(complexLinks, { variant: 'drawer' })
+    assert.match(
+      complexHtml,
+      /<span class="mv-rp-link" title="https:\/\/en\.wikipedia\.org\/wiki\/Decision_tree_\(computing\)">决策树词条<\/span>/
+    )
+    assert.match(
+      complexHtml,
+      /<span class="mv-rp-link" title="https:\/\/github\.com\/WorgenZhang\/orca-mindtree">CI<\/span>/
+    )
+
+    // 3. Adversarial ReDoS payloads must stay strictly linear-time
+    const adversarialInputs = [
+      `[超长截断链接](https://example.com/${'a'.repeat(5000)}`,
+      `![超长截断图片](https://example.com/${'b'.repeat(5000)}`,
+      `${'['.repeat(4000)}](${'c'.repeat(4000)}`,
+      `${'[x](a '.repeat(1500)})`
+    ]
+    const tAdv = performance.now()
+    for (const sample of adversarialInputs) {
+      const p = parseReplyPreview(sample)
+      assert.ok(typeof p.plainText === 'string')
+    }
+    const advElapsed = performance.now() - tAdv
+    assert.ok(advElapsed < 200, `极端样本解析耗时过长: ${advElapsed.toFixed(1)}ms`)
+  })
+
   test('历史已压成单行的旧预览与 200 字截断文本：温和恢复标题/分段/列表/表格并清理残缺标记', () => {
     const legacyFlattened =
       '✅ **改好并热更生效了**：分叉节点已经统一改成 **「🔍 问明白 / ⚖️ 定方案 / 🛠️ 改功能」** 这 3 种，本机插件也已经热更新到位。 --- ### ✨ 改了什么 - **全套换新成 3 种类型**：大视图与抽屉同步换新。 - **派发口径对齐**：自动区分三类引导语，全部换成了 **🔍 问明白 / ⚖️ 定方'

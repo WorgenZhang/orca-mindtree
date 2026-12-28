@@ -86,7 +86,7 @@
 3. 也可以直接用终端一条命令安装（无需等待市场索引刷新，立即可用）：
 
 ```bash
-# 从 GitHub 仓库安装最新正式版标签（v0.1.0）
+# 从 GitHub 仓库安装最新正式版标签（v0.1.1）
 orca plugin install WorgenZhang/orca-mindtree
 
 # 按终端输出的指纹完成授权（将 <fingerprint> 替换为实际输出）
@@ -100,7 +100,7 @@ orca plugin update
 
 如果你偏好离线包或指定版本包：
 
-1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.0.tar.gz` 或 `orca-mindtree-v0.1.0.zip`）；
+1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.1.tar.gz` 或 `orca-mindtree-v0.1.1.zip`）；
 2. 解压到本地目录，例如 `/path/to/orca-mindtree`；
 3. 在终端执行安装并按提示授权：
 
@@ -153,12 +153,22 @@ orca plugin validate .
 orca plugin inspect .
 orca plugin check .
 
-# 运行全部单元测试（187 条用例）
+# 运行全部单元测试（188 条用例）
 orca plugin test .
 
 # TypeScript 类型检查（需先 npm install 安装开发依赖）
 npm run typecheck
 ```
+
+---
+
+## 更新日志
+
+### v0.1.1（2026-12-28）
+- **紧急修复大视图卡死（CPU 飙升无响应）**：将最新回复预览模块中解析 Markdown 链接与图片的正则替换为严格线性时间 `O(N)` 扫描器，彻底消除 200 字截断回复中出现未闭合长链接（如 `[repo](https://github.com/...`）时触发的正则指数级回溯（ReDoS）死循环；完整保留 URL 嵌套括号、图片徽章链接与可选标题解析，并新增极端样本回归测试。
+
+### v0.1.0（2026-12-28）
+- 首个正式开源版本发布，支持横向导图 / 大纲双视图、主窗口大视图与右侧栏实时联动、原生常驻保活、三种分叉类型、六种状态双信号同步、防膨胀结论提炼与叶子 1 对 1 收敛、近邻血缘派发及一键合回主线。
 
 ---
 

@@ -342,6 +342,144 @@ function restorePlaceholdersToSegments(text, tokens) {
 }
 
 /**
+ * Strictly linear-time O(N) scanner for Markdown images `![alt](url)` and links `[label](url)`.
+ * Supports balanced parentheses inside URLs (e.g. Wikipedia links or `javascript:alert(1)`),
+ * optional `"title"`, and truncated trailing links/images (`[label](https://...`) without any
+ * nested-quantifier regex backtracking.
+ * @param {string} input
+ * @param {'image' | 'link'} mode
+ * @param {(label: string, url: string | undefined) => string} replacer
+ * @returns {string}
+ */
+function replaceMarkdownRefs(input, mode, replacer) {
+  const len = input.length
+  if (!input.includes('](')) return input
+
+  const isImage = mode === 'image'
+  const lastCloseParen = input.lastIndexOf(')')
+  const lastNewline = input.lastIndexOf('\n')
+  let out = ''
+  let i = 0
+  let cachedClose = -1
+
+  while (i < len) {
+    const matchedStart = isImage
+      ? input[i] === '!' && input[i + 1] === '['
+      : input[i] === '['
+    if (!matchedStart) {
+      out += input[i]
+      i += 1
+      continue
+    }
+
+    const labelStart = isImage ? i + 2 : i + 1
+    if (cachedClose < labelStart) {
+      cachedClose = input.indexOf(']', labelStart)
+    }
+    if (cachedClose === -1) {
+      out += input.slice(i)
+      break
+    }
+
+    const closeBracket = cachedClose
+    if (input[closeBracket + 1] !== '(') {
+      out += input.slice(i, closeBracket + 1)
+      i = closeBracket + 1
+      continue
+    }
+
+    // Never allow a newline inside the label; skip past the newline in O(1) amortized time
+    const nlIdx = input.indexOf('\n', labelStart)
+    if (nlIdx !== -1 && nlIdx < closeBracket) {
+      out += input.slice(i, nlIdx + 1)
+      i = nlIdx + 1
+      continue
+    }
+
+    // Jump directly to any nested opening `[` (or `![`) inside the label to guarantee O(N)
+    const innerOpen = isImage
+      ? input.indexOf('![', labelStart)
+      : input.indexOf('[', labelStart)
+    if (innerOpen !== -1 && innerOpen < closeBracket) {
+      out += input.slice(i, innerOpen)
+      i = innerOpen
+      continue
+    }
+
+    const label = input.slice(labelStart, closeBracket)
+    if (!isImage && label.length === 0) {
+      out += input.slice(i, closeBracket + 1)
+      i = closeBracket + 1
+      continue
+    }
+
+    // Scan URL starting right after `(` with balanced parentheses
+    const urlStart = closeBracket + 2
+    let j = urlStart
+    let parenDepth = 1
+    while (j < len) {
+      const ch = input[j]
+      if (ch === '\n' || ch === ' ' || ch === '\t' || ch === '\r') {
+        break
+      }
+      if (ch === '(') {
+        parenDepth += 1
+      } else if (ch === ')') {
+        parenDepth -= 1
+        if (parenDepth === 0) break
+      }
+      j += 1
+    }
+
+    const rawUrl = input.slice(urlStart, j)
+    let endParen = -1
+
+    if (j < len && input[j] === ')' && parenDepth === 0) {
+      endParen = j
+    } else if (
+      rawUrl.length > 0 &&
+      parenDepth === 1 &&
+      j < len &&
+      (input[j] === ' ' || input[j] === '\t')
+    ) {
+      let k = j
+      while (k < len && (input[k] === ' ' || input[k] === '\t')) k += 1
+      if (k < len && input[k] === '"') {
+        k += 1
+        while (k < len && input[k] !== '"' && input[k] !== '\n') k += 1
+        if (k < len && input[k] === '"' && input[k + 1] === ')') {
+          endParen = k + 1
+        }
+      }
+    }
+
+    if (endParen !== -1 && rawUrl.length > 0) {
+      out += replacer(label, rawUrl)
+      i = endParen + 1
+      continue
+    }
+
+    // Truncated trailing link/image at end of string (e.g. 200-char CLI preview cutoff):
+    // `[label](https://github.com/owner/repo-` or `[label](https://example.com "unclosed`
+    if (
+      parenDepth >= 1 &&
+      lastCloseParen < j &&
+      lastNewline < j &&
+      (isImage || label.trim().length > 0)
+    ) {
+      out += replacer(label, undefined)
+      i = len
+      break
+    }
+
+    out += input[i]
+    i += 1
+  }
+
+  return out
+}
+
+/**
  * Parses inline Markdown into typed segments with full protection for code spans, links,
  * bold (including nested inline code), italic, strikethrough, and truncated trailing syntax.
  * @param {string} raw
@@ -367,23 +505,16 @@ export function parseInlineSegments(raw) {
   // 2. Protect valid paired inline code (`...`)
   s = s.replace(/`([^`\n]+)`/g, (_m, inner) => pushToken({ type: 'code', text: inner }))
 
-  // 3. Replace Markdown images ![alt](url) with clean alt text (supports balanced parens in URL)
-  s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g, (_m, alt) =>
-    alt.trim() ? alt.trim() : '图片'
-  )
+  // 3. Replace Markdown images ![alt](url) with clean alt text (O(N), supports balanced parens & truncation)
+  s = replaceMarkdownRefs(s, 'image', (alt) => (alt.trim() ? alt.trim() : '图片'))
 
-  // 4. Protect Markdown links [label](url) (supports balanced parens in URL + truncated trailing links)
-  s = s.replace(
-    /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g,
-    (_m, label, url) =>
-      pushToken({
-        type: 'link',
-        text: label.trim(),
-        url: isSafeHttpUrl(url) ? url.trim() : undefined
-      })
-  )
-  s = s.replace(/\[([^\]\n]+)\]\([^)\n]*$/, (_m, label) =>
-    pushToken({ type: 'link', text: label.trim() })
+  // 4. Protect Markdown links [label](url) (O(N), supports balanced parens & truncated trailing links)
+  s = replaceMarkdownRefs(s, 'link', (label, url) =>
+    pushToken({
+      type: 'link',
+      text: label.trim(),
+      url: url && isSafeHttpUrl(url) ? url.trim() : undefined
+    })
   )
 
   // 5. Parse paired inline emphasis / strikethrough tokens cleanly without touching `2 * 3` or `foo_bar`
