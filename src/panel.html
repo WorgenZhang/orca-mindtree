@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>脉络 · MindTree</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="app" class="mt-side">
+      <!-- Top Primary Action Header -->
+      <header class="mt-side-header">
+        <div class="mt-side-brand">
+          <span class="mt-side-logo" aria-hidden="true">🌿</span>
+          <span class="mt-side-name">脉络 · MindTree</span>
+          <span id="tree-count-pill" class="mt-pill mt-pill-muted">0 棵</span>
+        </div>
+
+        <div class="mt-side-cta-row">
+          <button
+            id="btn-open-mainview"
+            class="mt-btn-hero"
+            type="button"
+            title="在当前 Orca 主窗口打开宽屏思维导图与详情侧栏"
+          >
+            <span class="mt-btn-hero-icon" aria-hidden="true">🖥️</span>
+            <span>在主窗口打开大视图</span>
+          </button>
+          <button
+            id="btn-new-tree"
+            class="mt-btn-new"
+            type="button"
+            title="新建决策脉络并在主窗口打开"
+          >
+            ＋ 新建
+          </button>
+        </div>
+      </header>
+
+      <!-- Always-on Search Bar -->
+      <div class="mt-side-search">
+        <div class="mt-search-box">
+          <span class="mt-search-icon" aria-hidden="true">⌕</span>
+          <input
+            id="search-input"
+            class="mt-search-input"
+            type="search"
+            placeholder="搜索脉络标题、分叉或定论…"
+            autocomplete="off"
+          />
+          <button id="btn-search-clear" class="mt-search-clear" type="button" hidden title="清空搜索">
+            ✕
+          </button>
+        </div>
+        <div id="list-subtitle" class="mt-list-subtitle">历史脉络 · 按最近更新倒序</div>
+      </div>
+
+      <!-- History Tree Card List -->
+      <main class="mt-side-body">
+        <section id="empty-state" class="mt-empty" hidden>
+          <div class="mt-empty-mark" aria-hidden="true">🌿</div>
+          <h2 class="mt-empty-title">把复杂方案拆成清晰脉络</h2>
+          <p class="mt-empty-desc">
+            右侧栏作为极简历史入口，点击任意脉络即在主窗口全宽打开导图、大纲与详情操作台。
+          </p>
+          <div class="mt-empty-actions">
+            <button id="btn-empty-new" class="mt-btn mt-btn-primary" type="button">
+              ＋ 新建决策脉络
+            </button>
+            <button id="btn-empty-demo" class="mt-btn mt-btn-secondary" type="button">
+              加载示例脉络
+            </button>
+          </div>
+        </section>
+
+        <div id="no-match-state" class="mt-no-match" hidden>
+          没有匹配的历史脉络、分叉或定论。
+        </div>
+
+        <div id="tree-list" class="mt-tree-list" role="list"></div>
+      </main>
+
+      <!-- Minimal Bottom Footer -->
+      <footer class="mt-side-footer">
+        <div class="mt-conn-status" id="conn-status">
+          <span id="conn-dot" class="mt-conn-dot"></span>
+          <span id="conn-label">大视图待打开</span>
+        </div>
+        <div class="mt-foot-actions">
+          <button id="btn-foot-demo" class="mt-ghost-btn" type="button" hidden>加载示例</button>
+          <button id="btn-foot-new" class="mt-ghost-btn" type="button">＋ 快捷新建</button>
+        </div>
+      </footer>
+
+      <!-- Modal Backdrop & Dialog -->
+      <div id="modal-backdrop" class="mt-modal-backdrop" hidden>
+        <div id="modal-dialog" class="mt-modal" role="dialog" aria-modal="true"></div>
+      </div>
+
+      <!-- Toast -->
+      <div id="toast" class="mt-toast" hidden role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="./panel.ts"></script>
+  </body>
+</html>

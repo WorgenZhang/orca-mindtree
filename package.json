@@ -1,0 +1,27 @@
+{
+  "name": "orca-mindtree",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "WorgenZhang",
+  "description": "Orca 插件「脉络 · MindTree」：把复杂方案拆成可视化决策树，派发独立 Bot 子聊窗深聊对比，自动提炼大白话结论，定案后一键合回主线。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WorgenZhang/orca-mindtree.git"
+  },
+  "homepage": "https://github.com/WorgenZhang/orca-mindtree#readme",
+  "bugs": {
+    "url": "https://github.com/WorgenZhang/orca-mindtree/issues"
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "orca plugin test . --json",
+    "validate": "orca plugin validate . --json",
+    "check": "orca plugin check . --json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

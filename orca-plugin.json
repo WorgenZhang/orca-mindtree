@@ -1,0 +1,80 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "mindtree",
+  "name": "脉络 · MindTree",
+  "version": "0.1.0",
+  "description": "把复杂方案拆成可视化决策树：按「问明白 / 定方案 / 改功能」派发独立 Bot 子聊窗深聊对比、自动提炼大白话结论、锁定定案后一键合回主线。",
+  "author": {
+    "name": "WorgenZhang",
+    "url": "https://github.com/WorgenZhang"
+  },
+  "repository": "https://github.com/WorgenZhang/orca-mindtree",
+  "homepage": "https://github.com/WorgenZhang/orca-mindtree",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "mindtree.openMainView",
+        "title": "脉络 · 在主窗口打开大视图"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "mindtree-status",
+        "text": "脉络: 就绪",
+        "icon": "blocks",
+        "tone": "neutral",
+        "tooltip": "脉络 · MindTree 常驻后台（点击在主窗口打开或切换大视图）",
+        "command": "mindtree.openMainView"
+      }
+    ],
+    "panels": [
+      {
+        "id": "mindtree",
+        "title": "脉络 · MindTree",
+        "icon": {
+          "path": "M3 12h5M8 12c3 0 3-6 7-6h6M8 12c3 0 3 6 7 6h6M19 6a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0M19 18a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0M2 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "settings": [
+      {
+        "key": "closeChildChatOnDecide",
+        "title": "任务完结及定案后自动关闭子聊窗",
+        "description": "分叉任务回复完结（转为等你拍板）时自动收起子聊窗，并在锁定定案或否决时兜底关闭；正在查看或运行中的聊窗会被 Orca 自动保留。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableLocalAiAssist",
+        "title": "启用后台静默 AI 辅助拆叉与提炼定论",
+        "description": "优先在后台调用本机无会话单次推理拆解分叉与提炼定论，不向原聊窗发消息；不可用时自动切换为本地结构化抽取。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

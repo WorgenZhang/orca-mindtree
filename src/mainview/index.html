@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>脉络 · MindTree</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="mv-app">
+      <!-- Top Wide Toolbar -->
+      <header class="mv-toolbar">
+        <div class="mv-toolbar-left">
+          <div class="mv-tree-picker-wrap">
+            <button id="btn-tree-picker" class="mv-tree-picker" type="button" title="切换、搜索或管理历史脉络">
+              <span class="mv-brand-mark" aria-hidden="true">🌿</span>
+              <span id="active-tree-title" class="mv-tree-title">脉络 · MindTree</span>
+              <span id="active-tree-progress" class="mv-pill mv-pill-muted">0/0</span>
+              <span class="mv-chevron" aria-hidden="true">▾</span>
+            </button>
+
+            <!-- Searchable Tree Switcher Popover -->
+            <div id="tree-popover" class="mv-popover" hidden>
+              <div class="mv-popover-search">
+                <span class="mv-search-icon" aria-hidden="true">⌕</span>
+                <input
+                  id="popover-search-input"
+                  class="mv-search-input"
+                  type="search"
+                  placeholder="搜索历史脉络、分叉标题或定论…"
+                  autocomplete="off"
+                />
+                <button id="btn-popover-clear" class="mv-icon-xs" type="button" hidden title="清空">
+                  ✕
+                </button>
+              </div>
+              <div id="popover-subtitle" class="mv-popover-sub">历史脉络 · 按最近更新倒序</div>
+              <div id="popover-list" class="mv-popover-list"></div>
+            </div>
+          </div>
+
+          <button id="btn-new-tree" class="mv-btn mv-btn-subtle" type="button" title="新建决策脉络">
+            ＋ 新建脉络
+          </button>
+        </div>
+
+        <div class="mv-toolbar-right">
+          <div class="mv-segmented" role="tablist" aria-label="视图切换">
+            <button
+              id="btn-view-mindmap"
+              class="mv-seg-btn is-active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+            >
+              导图
+            </button>
+            <button
+              id="btn-view-outline"
+              class="mv-seg-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+            >
+              大纲
+            </button>
+          </div>
+
+          <button
+            id="btn-refresh"
+            class="mv-icon-btn"
+            type="button"
+            title="刷新子聊窗回复状态与最新数据"
+          >
+            ↻
+          </button>
+          <button
+            id="btn-theme"
+            class="mv-icon-btn"
+            type="button"
+            title="切换浅色 / 深色主题"
+            aria-label="切换浅色或深色主题"
+          >
+            🌙
+          </button>
+          <button
+            id="btn-toggle-drawer"
+            class="mv-icon-btn is-active"
+            type="button"
+            title="展开或收起右侧详情侧栏"
+            aria-label="展开或收起右侧详情侧栏"
+          >
+            ◫
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Split Content Area -->
+      <div class="mv-workspace">
+        <!-- Left Primary Canvas / Outline Area -->
+        <main class="mv-stage-pane">
+          <!-- Empty State -->
+          <section id="empty-state" class="mv-empty" hidden>
+            <div class="mv-empty-card">
+              <div class="mv-empty-mark" aria-hidden="true">🌿</div>
+              <h1 class="mv-empty-title">把复杂方案拆成清晰决策脉络</h1>
+              <p class="mv-empty-desc">
+                绑定主线 Bot 聊窗，把议题拆成「问明白 / 定方案 / 改功能」独立子聊窗并行推进，随时一键跳回原聊窗，锁定定论后再统一合回主线。
+              </p>
+              <div class="mv-empty-actions">
+                <button id="btn-empty-new" class="mv-btn mv-btn-primary mv-btn-lg" type="button">
+                  ＋ 新建决策脉络
+                </button>
+                <button id="btn-empty-demo" class="mv-btn mv-btn-subtle mv-btn-lg" type="button">
+                  加载示例脉络体验
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Wide Horizontal MindMap Canvas -->
+          <section id="mindmap-view" class="mv-canvas-wrap" hidden>
+            <div id="mindmap-viewport" class="mv-viewport" tabindex="-1" aria-label="导图画布，方向键漫游节点，空格加拖动平移">
+              <div id="mindmap-stage" class="mv-stage">
+                <svg id="mindmap-svg" class="mv-svg" aria-hidden="true"></svg>
+                <div id="mindmap-nodes" class="mv-nodes-layer"></div>
+              </div>
+            </div>
+
+            <!-- Floating Top-Left Merge Ribbon -->
+            <div id="merge-ribbon" class="mv-float-pill mv-merge-ribbon" hidden></div>
+
+            <!-- Floating Top-Right Live Sync Indicator -->
+            <div id="sync-pill" class="mv-float-pill mv-sync-pill" title="与 Orca 右侧插件栏实时双向同步">
+              <span id="sync-dot" class="mv-sync-dot"></span>
+              <span id="sync-text">已实时同步</span>
+            </div>
+
+            <!-- Floating Bottom Zoom Controls -->
+            <div class="mv-canvas-controls">
+            <div class="mv-zoom-bar" aria-label="画布缩放控制">
+              <button id="btn-zoom-out" class="mv-zoom-btn" type="button" title="缩小">−</button>
+              <span id="zoom-label" class="mv-zoom-label">100%</span>
+              <button id="btn-zoom-in" class="mv-zoom-btn" type="button" title="放大">＋</button>
+              <span class="mv-zoom-sep"></span>
+              <button id="btn-zoom-100" class="mv-zoom-btn" type="button" title="重置为 100%">1:1</button>
+              <button id="btn-zoom-fit" class="mv-zoom-btn mv-zoom-fit" type="button" title="居中适配画布">
+                ↔ 适配
+              </button>
+            </div>
+              <button id="btn-node-locator" class="mv-locator-button" type="button" title="定位节点 (⌘K / Ctrl+K)" aria-label="定位当前树内节点" aria-haspopup="dialog" aria-controls="node-locator-dialog" aria-expanded="false">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg>
+              </button>
+              <button id="btn-cruise" class="mv-cruise" type="button" hidden></button>
+            </div>
+          </section>
+
+          <!-- Wide Compact Outline Tree View -->
+          <section id="outline-view" class="mv-outline-wrap" hidden>
+            <div id="outline-list" class="mv-outline-list"></div>
+          </section>
+        </main>
+
+        <!-- Right Collapsible Detail Inspector Drawer (~352px) -->
+        <aside id="inspector" class="mv-drawer" hidden aria-label="节点详情侧栏">
+          <div class="mv-drawer-head">
+            <div class="mv-drawer-head-left">
+              <span id="insp-role-badge" class="mv-role-pill is-role-root">🎯 主线</span>
+              <span id="insp-status-pill" class="mv-status-pill">⚪ 待聊</span>
+            </div>
+            <button
+              id="btn-drawer-collapse"
+              class="mv-icon-xs"
+              type="button"
+              title="收起详情侧栏"
+            >
+              »
+            </button>
+          </div>
+
+          <div class="mv-drawer-body">
+            <!-- Chat binding & primary action card -->
+            <div class="mv-chat-banner">
+              <div id="insp-chat-chip" class="mv-chat-banner-info">🤖 未指定 Bot</div>
+              <div class="mv-chat-banner-actions">
+                <button id="btn-insp-jump" class="mv-btn mv-btn-accent mv-btn-sm" type="button" hidden>
+                  ↗ 进入原聊窗
+                </button>
+                <button id="btn-insp-dispatch" class="mv-btn mv-btn-primary mv-btn-sm" type="button" hidden>
+                  🚀 派给 Bot
+                </button>
+              </div>
+            </div>
+
+            <!-- Queue / Relay Timeout Info Banner -->
+            <div id="insp-queue-banner" class="mv-queue-banner" hidden>
+              <div id="insp-queue-head" class="mv-queue-banner-head"></div>
+              <div id="insp-queue-reason" class="mv-queue-banner-reason" hidden></div>
+            </div>
+
+            <!-- Title & Role -->
+            <div class="mv-field">
+              <label for="insp-title" class="mv-label">节点标题</label>
+              <input id="insp-title" class="mv-input mv-input-strong" type="text" placeholder="输入节点标题" />
+            </div>
+
+            <div class="mv-field">
+              <label for="insp-role" class="mv-label">节点类型</label>
+              <select id="insp-role" class="mv-select">
+                <option value="root" hidden>🎯 主线</option>
+                <option value="explore">🔍 问明白（搞懂问题 / 查原因 / 摸现状）</option>
+                <option value="decision">⚖️ 定方案（列选项 / 比优劣 / 给推荐）</option>
+                <option value="implement">🛠️ 改功能（直接动手改代码并验证）</option>
+              </select>
+            </div>
+
+            <div id="insp-parent-wrap" class="mv-field">
+              <label for="insp-parent" class="mv-label">所属父节点</label>
+              <select id="insp-parent" class="mv-select"></select>
+              <div id="insp-parent-hint" class="mv-muted" hidden></div>
+            </div>
+
+            <!-- Branch Prompt / Constraints -->
+            <div id="insp-prompt-wrap" class="mv-field" hidden>
+              <label for="insp-prompt" class="mv-label">分叉任务说明（派发时附带）</label>
+              <textarea
+                id="insp-prompt"
+                class="mv-textarea"
+                rows="2"
+                placeholder="补充要查清的问题、方案约束条件，或具体要改动与验证的功能点…"
+              ></textarea>
+            </div>
+
+            <!-- Latest Reply Preview -->
+            <div id="insp-last-said-wrap" class="mv-reply-card" hidden>
+              <div class="mv-reply-card-head">
+                <span>💬 最新回复预览</span>
+                <span id="insp-reply-time" class="mv-muted"></span>
+              </div>
+              <div id="insp-last-said" class="mv-reply-card-body"></div>
+            </div>
+
+            <!-- Editable Conclusion -->
+            <div class="mv-field">
+              <div class="mv-field-head">
+                <div class="mv-field-head-left">
+                  <label for="insp-conclusion" class="mv-label">定论 / 核心记录</label>
+                  <span id="insp-conclusion-count" class="mv-pill mv-pill-muted" hidden></span>
+                  <span id="insp-distill-status" class="mv-distill-badge" hidden>✨ 自动提炼中…</span>
+                </div>
+                <button
+                  id="btn-insp-distill"
+                  class="mv-link-btn"
+                  type="button"
+                  title="提炼当前节点核心结论（单节点精简 2～4 条；父节点按最底层子节点 1 对 1 各提炼 1 条）"
+                >
+                  ✨ 提炼定论
+                </button>
+              </div>
+              <div id="insp-pending-banner" class="mv-pending-banner" hidden>
+                <div class="mv-pending-banner-head">
+                  <span class="mv-pending-banner-title">✨ 已自动提炼出更新版核心记录</span>
+                  <div class="mv-pending-banner-actions">
+                    <button
+                      id="btn-insp-pending-accept"
+                      class="mv-btn mv-btn-primary mv-btn-xs"
+                      type="button"
+                    >
+                      覆盖采用
+                    </button>
+                    <button
+                      id="btn-insp-pending-dismiss"
+                      class="mv-btn mv-btn-subtle mv-btn-xs"
+                      type="button"
+                    >
+                      忽略
+                    </button>
+                  </div>
+                </div>
+                <div id="insp-pending-preview" class="mv-pending-banner-preview"></div>
+              </div>
+              <textarea
+                id="insp-conclusion"
+                class="mv-textarea mv-conclusion-textarea"
+                rows="6"
+                placeholder="分叉对话完结或子节点定案/否决后会自动提炼核心结论（单节点精简 2～4 条，父节点按底层叶子 1 对 1 汇总），也可随时手改或点「✨ 提炼定论」重炼…"
+              ></textarea>
+            </div>
+
+            <!-- Rejection Reason -->
+            <div id="insp-reject-wrap" class="mv-field" hidden>
+              <label for="insp-reject-reason" class="mv-label">否决原因</label>
+              <input
+                id="insp-reject-reason"
+                class="mv-input"
+                type="text"
+                placeholder="说明否决该分叉的原因，合回主线时会一并附上…"
+              />
+            </div>
+
+            <!-- Decision Controls -->
+            <div id="insp-decision-section" class="mv-decision-box">
+              <div class="mv-decision-buttons">
+                <button
+                  id="btn-insp-decide"
+                  class="mv-btn mv-btn-success"
+                  type="button"
+                  aria-pressed="false"
+                >
+                  🟢 锁定定案
+                </button>
+                <button
+                  id="btn-insp-reject"
+                  class="mv-btn mv-btn-subtle"
+                  type="button"
+                  aria-pressed="false"
+                >
+                  ⚫ 否决
+                </button>
+                <div class="mv-more-wrap">
+                  <button
+                    id="btn-insp-decision-more"
+                    class="mv-icon-btn mv-decision-more-btn"
+                    type="button"
+                    title="更多状态操作"
+                    aria-label="更多状态操作"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                  >
+                    ···
+                  </button>
+                  <div id="insp-decision-menu" class="mv-menu mv-decision-menu" role="menu" hidden>
+                    <button
+                      id="btn-insp-reset-status"
+                      class="mv-menu-item"
+                      type="button"
+                      role="menuitem"
+                    >
+                      <span class="mv-menu-item-label">↺ 恢复默认状态</span>
+                      <span id="insp-reset-status-hint" class="mv-menu-item-sub">撤回定案 / 否决</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <label
+                id="close-chat-pref-wrap"
+                class="mv-checkbox-row"
+                title="全局开关：开启后，分叉回复完结（转为等你拍板）时自动收起子聊窗，锁定定案或否决时也会兜底关闭"
+                hidden
+              >
+                <input id="chk-close-on-decide" type="checkbox" />
+                <span>任务完结及定案后自动关闭子聊窗</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Drawer Footer -->
+          <div class="mv-drawer-foot">
+            <div class="mv-drawer-foot-left">
+              <button id="btn-insp-add-child" class="mv-btn mv-btn-subtle mv-btn-sm" type="button">
+                ＋ 新增子分叉
+              </button>
+            </div>
+            <button id="btn-insp-delete" class="mv-btn mv-btn-danger mv-btn-sm" type="button">
+              删除
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Node Right-Click Context Menu -->
+      <div id="node-context-menu" class="mv-menu mv-context-menu" role="menu" hidden></div>
+
+      <!-- Modal Backdrop & Dialog -->
+      <div id="node-locator-backdrop" class="mv-locator-backdrop" hidden>
+        <section id="node-locator-dialog" class="mv-locator-dialog" role="dialog" aria-modal="true" aria-labelledby="node-locator-heading">
+          <div class="mv-locator-head">
+            <label id="node-locator-heading" for="node-locator-input">定位当前脉络</label>
+            <span id="node-locator-count" class="mv-muted" aria-live="polite"></span>
+          </div>
+          <input id="node-locator-input" class="mv-locator-input" type="search" placeholder="搜索标题、定论或最新回复…" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="node-locator-list" />
+          <div id="node-locator-list" class="mv-locator-list" role="listbox" aria-label="当前树节点"></div>
+          <div class="mv-locator-foot">↑ ↓ 选择 · Enter 定位 · Esc 关闭</div>
+        </section>
+      </div>
+
+      <div id="modal-backdrop" class="mv-modal-backdrop" hidden>
+        <div id="modal-dialog" class="mv-modal" role="dialog" aria-modal="true"></div>
+      </div>
+
+      <!-- Toast -->
+      <div id="toast" class="mv-toast" hidden role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
