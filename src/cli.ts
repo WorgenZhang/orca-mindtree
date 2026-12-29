@@ -233,7 +233,7 @@ export function stripChatSenderPrefix(title: string): string {
 
 export function stripMindTreeSubjectPrefix(title: string): string {
   return stripChatSenderPrefix(title)
-    .replace(/^\[脉络(?:·[^\]\s]+|合回\s*#\d+)\]\s*/, '')
+    .replace(/^\[脉络(?:·续派\s*#\d+|·[^\]\s]+|合回\s*#\d+)\]\s*/, '')
     .trim()
 }
 

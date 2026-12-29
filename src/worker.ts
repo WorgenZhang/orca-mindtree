@@ -26,7 +26,11 @@ import {
   OPTION_EXTRACT_MESSAGE_MAX_CHARS
 } from './core/distill.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
-import { buildDispatchPayload, resolveDispatchReferenceNodes } from './core/prompts.ts'
+import {
+  buildDispatchPayload,
+  buildFollowUpDispatchPayload,
+  resolveDispatchReferenceNodes
+} from './core/prompts.ts'
 import {
   applyAutoDistillResult,
   applyChatStatusRefresh,
@@ -35,6 +39,7 @@ import {
   getAncestors,
   getSyncableNodes,
   isAutoDistillEligibleNode,
+  isTerminalNodeStatus,
   markNodeDispatched,
   normalizeTreeRoles,
   updateNode
@@ -42,6 +47,7 @@ import {
 import {
   normalizeUserPrefs,
   type BotChatInfo,
+  type BotInfo,
   type ChatAutomationInfo,
   type ChatHistoryMessage,
   type ChatRuntimeState,
@@ -1479,7 +1485,8 @@ export function registerWorkerHandlers(
     treeId: string,
     nodeIds: string[],
     targetBotName: string,
-    referenceNodeIds?: string[]
+    referenceNodeIds?: string[],
+    options?: { followUpInstruction?: string }
   ) {
     const settings = await readSettings(orca)
     const state = await loadStoredState(orca, settings)
@@ -1498,50 +1505,257 @@ export function registerWorkerHandlers(
     const rawRefIds = Array.isArray(referenceNodeIds)
       ? referenceNodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       : undefined
+    const cleanFollowUpInstruction =
+      typeof options?.followUpInstruction === 'string' && options.followUpInstruction.trim()
+        ? options.followUpInstruction.trim()
+        : undefined
 
-    // Group dispatches by target bot: same-Bot sends run strictly serially to prevent
-    // concurrent `sendToNewChat` `beforeIds` snapshot races and chatId cross-binding;
-    // different bots still dispatch in parallel.
-    const groupsByBot = new Map<string, string[]>()
-    for (const nodeId of validNodeIds) {
-      const node = baseTree.nodes[nodeId]
-      const bot = explicitBot || node?.botName?.trim() || defaultBot
-      const list = groupsByBot.get(bot) ?? []
-      list.push(nodeId)
-      groupsByBot.set(bot, list)
+    // Snapshot reachable bots once so we can persist `botId` and detect missing/renamed bots on follow-up
+    let knownBots: BotInfo[] = []
+    try {
+      const listed = await cli.listBots()
+      if (Array.isArray(listed)) knownBots = listed
+    } catch {
+      knownBots = []
+    }
+    const botByName = new Map<string, BotInfo>()
+    const botById = new Map<string, BotInfo>()
+    for (const b of knownBots) {
+      if (b?.name) botByName.set(b.name, b)
+      if (b?.id) botById.set(b.id, b)
     }
 
     const resultByNodeId = new Map<string, DispatchNodeResult>()
     const resolvedRefIdsByNodeId = new Map<string, string[]>()
+    const resolvedMetaByNodeId = new Map<
+      string,
+      {
+        botId?: string
+        isFollowUp: boolean
+        baselineVersion?: string
+        followUpInstruction?: string
+      }
+    >()
+
+    // Group dispatches by target bot: same-Bot sends run strictly serially to prevent
+    // concurrent `sendToNewChat` `beforeIds` snapshot races and chatId cross-binding;
+    // different bots still dispatch in parallel.
+    const groupsByBot = new Map<string, Array<{ nodeId: string; isFollowUp: boolean; botId?: string }>>()
+    for (const nodeId of validNodeIds) {
+      const node = baseTree.nodes[nodeId]
+      const hasExistingChat = Boolean(node?.chatId && node.chatId.trim())
+      if (hasExistingChat) {
+        const boundBot = node.botName?.trim() || baseTree.rootBotName || explicitBot
+        if (!boundBot) {
+          resultByNodeId.set(nodeId, {
+            nodeId,
+            ok: false,
+            botName: '',
+            isFollowUp: true,
+            error: '该节点缺少原会话所属 Bot 信息，无法在原会话中继续派发（不会新开会话）。'
+          })
+          continue
+        }
+
+        let effectiveBot = boundBot
+        let resolvedBotInfo: BotInfo | undefined
+        if (knownBots.length > 0) {
+          resolvedBotInfo = botByName.get(boundBot)
+          if (!resolvedBotInfo && node.botId) {
+            resolvedBotInfo = botById.get(node.botId)
+            if (resolvedBotInfo) {
+              effectiveBot = resolvedBotInfo.name
+            }
+          }
+          if (!resolvedBotInfo) {
+            resultByNodeId.set(nodeId, {
+              nodeId,
+              ok: false,
+              botName: boundBot,
+              isFollowUp: true,
+              error: `原绑定 Bot「${boundBot}」已不存在或已改名，无法在原会话中继续派发（不会新开会话）。`
+            })
+            continue
+          }
+        }
+
+        if (explicitBot && explicitBot !== boundBot && explicitBot !== effectiveBot) {
+          resultByNodeId.set(nodeId, {
+            nodeId,
+            ok: false,
+            botName: effectiveBot,
+            isFollowUp: true,
+            error: `原会话归属于 Bot「${effectiveBot}」，不可切换为「${explicitBot}」续发（避免新开会话）。`
+          })
+          continue
+        }
+
+        const list = groupsByBot.get(effectiveBot) ?? []
+        list.push({
+          nodeId,
+          isFollowUp: true,
+          botId: resolvedBotInfo?.id ?? node.botId
+        })
+        groupsByBot.set(effectiveBot, list)
+      } else {
+        const bot = explicitBot || node?.botName?.trim() || defaultBot
+        const resolvedBotInfo = botByName.get(bot)
+        const list = groupsByBot.get(bot) ?? []
+        list.push({
+          nodeId,
+          isFollowUp: false,
+          botId: resolvedBotInfo?.id ?? node?.botId
+        })
+        groupsByBot.set(bot, list)
+      }
+    }
+
     await Promise.all(
-      Array.from(groupsByBot.entries()).map(([bot, idsForBot]) =>
+      Array.from(groupsByBot.entries()).map(([bot, entriesForBot]) =>
         enqueueForBot(bot, async () => {
-          for (const nodeId of idsForBot) {
+          for (const entry of entriesForBot) {
+            const { nodeId, isFollowUp, botId } = entry
             try {
+              const node = baseTree.nodes[nodeId]
               const resolvedRefs = resolveDispatchReferenceNodes(baseTree, nodeId, rawRefIds)
               const effectiveRefIds = resolvedRefs.map((ref) => ref.node.id)
-              const payload = buildDispatchPayload(baseTree, nodeId, bot, effectiveRefIds)
-              const res = await cli.sendToNewChat(bot, payload.subject, payload.body)
-              if (!res.chatId || !isValidChatId(res.chatId)) {
-                throw new Error(
-                  `已发送派发消息，但未获取到有效聊窗 ID（收到：${String(res.chatId ?? '空')}）`
-                )
-              }
-              if (effectiveRefIds.length > 0) {
+
+              if (isFollowUp && node) {
+                const rawChatId = node.chatId?.trim() ?? ''
+                let resolvedChatId = isValidChatId(rawChatId) ? normalizeChatId(rawChatId) : ''
+                let resolvedChatTitle = node.chatTitle || node.title
+                let healed = false
+                let liveChats: BotChatInfo[] | null = null
+
+                const loadLiveChatsOnce = async (): Promise<BotChatInfo[]> => {
+                  if (liveChats !== null) return liveChats
+                  liveChats = await cli.listChats(bot, true)
+                  return liveChats
+                }
+
+                const healExistingChat = async (excludeChatId?: string): Promise<BotChatInfo | undefined> => {
+                  const chats = await loadLiveChatsOnce()
+                  const matched = matchChatForNode({
+                    node,
+                    tree: baseTree,
+                    chats,
+                    usedChatIds: collectUsedChatIds(baseTree, node.id)
+                  })
+                  if (!matched || !isValidChatId(matched.id)) return undefined
+                  const cleanMatched = normalizeChatId(matched.id)
+                  if (excludeChatId && cleanMatched === excludeChatId) return undefined
+                  return matched
+                }
+
+                let matchedSnapshot: BotChatInfo | undefined
+                if (!resolvedChatId) {
+                  const candidate = await healExistingChat()
+                  if (!candidate) {
+                    throw new Error(
+                      `该节点记录的原聊窗 ID（${rawChatId}）无效，且未在「${bot}」历史聊窗中匹配到原会话，已停止续发（不会新开会话）。`
+                    )
+                  }
+                  resolvedChatId = normalizeChatId(candidate.id)
+                  resolvedChatTitle = candidate.title || resolvedChatTitle
+                  matchedSnapshot = candidate
+                  healed = true
+                } else {
+                  try {
+                    const chats = await loadLiveChatsOnce()
+                    matchedSnapshot = chats.find((c) => normalizeChatId(c.id) === resolvedChatId)
+                    if (matchedSnapshot?.title) {
+                      resolvedChatTitle = matchedSnapshot.title
+                    }
+                  } catch {
+                    // Proceed to send directly using persisted chatId; CLI will report real errors
+                  }
+                }
+
+                const payload = buildFollowUpDispatchPayload(baseTree, nodeId, {
+                  targetBotName: bot,
+                  referenceNodeIds: effectiveRefIds,
+                  followUpInstruction: cleanFollowUpInstruction
+                })
+
+                try {
+                  await cli.sendToExistingChat(bot, resolvedChatId, payload.subject, payload.body)
+                } catch (sendErr) {
+                  const msg = sendErr instanceof Error ? sendErr.message : String(sendErr)
+                  if (CHAT_NOT_FOUND_ERR_RE.test(msg)) {
+                    const candidate = await healExistingChat(resolvedChatId)
+                    if (candidate) {
+                      resolvedChatId = normalizeChatId(candidate.id)
+                      resolvedChatTitle = candidate.title || resolvedChatTitle
+                      matchedSnapshot = candidate
+                      healed = true
+                      await cli.sendToExistingChat(bot, resolvedChatId, payload.subject, payload.body)
+                    } else {
+                      throw new Error(
+                        `原会话（${resolvedChatId}）不存在或已不可恢复，已停止续发（不会新开会话）：${msg}`
+                      )
+                    }
+                  } else {
+                    throw sendErr
+                  }
+                }
+
+                const baselineVersion =
+                  (matchedSnapshot ? computeChatSourceVersion(matchedSnapshot) : '') ||
+                  computeChatSourceVersion({
+                    lastActivityAt: node.lastActivityAt ?? 0,
+                    lastSaid: node.lastSaid
+                  }) ||
+                  node.distillMeta?.sourceVersion ||
+                  undefined
+
                 resolvedRefIdsByNodeId.set(nodeId, effectiveRefIds)
+                resolvedMetaByNodeId.set(nodeId, {
+                  ...(botId ? { botId } : {}),
+                  isFollowUp: true,
+                  ...(baselineVersion ? { baselineVersion } : {}),
+                  ...(cleanFollowUpInstruction
+                    ? { followUpInstruction: cleanFollowUpInstruction }
+                    : {})
+                })
+                resultByNodeId.set(nodeId, {
+                  nodeId,
+                  ok: true,
+                  chatId: resolvedChatId,
+                  chatTitle: resolvedChatTitle,
+                  botName: bot,
+                  isFollowUp: true,
+                  ...(healed ? { healed: true } : {})
+                })
+              } else {
+                const payload = buildDispatchPayload(baseTree, nodeId, bot, effectiveRefIds)
+                const res = await cli.sendToNewChat(bot, payload.subject, payload.body)
+                if (!res.chatId || !isValidChatId(res.chatId)) {
+                  throw new Error(
+                    `已发送派发消息，但未获取到有效聊窗 ID（收到：${String(res.chatId ?? '空')}）`
+                  )
+                }
+                if (effectiveRefIds.length > 0) {
+                  resolvedRefIdsByNodeId.set(nodeId, effectiveRefIds)
+                }
+                resolvedMetaByNodeId.set(nodeId, {
+                  ...(botId ? { botId } : {}),
+                  isFollowUp: false
+                })
+                resultByNodeId.set(nodeId, {
+                  nodeId,
+                  ok: true,
+                  chatId: normalizeChatId(res.chatId),
+                  chatTitle: res.chatTitle,
+                  botName: bot,
+                  isFollowUp: false
+                })
               }
-              resultByNodeId.set(nodeId, {
-                nodeId,
-                ok: true,
-                chatId: normalizeChatId(res.chatId),
-                chatTitle: res.chatTitle,
-                botName: bot
-              })
             } catch (error) {
               resultByNodeId.set(nodeId, {
                 nodeId,
                 ok: false,
                 botName: bot,
+                isFollowUp,
                 error: error instanceof Error ? error.message : String(error)
               })
             }
@@ -1569,15 +1783,35 @@ export function registerWorkerHandlers(
       const node = updatedTree.nodes[item.nodeId]
       if (!node) continue
       const attachedRefIds = resolvedRefIdsByNodeId.get(item.nodeId)
+      const meta = resolvedMetaByNodeId.get(item.nodeId)
+      const beforeTerminalAncestors = getAncestors(updatedTree, item.nodeId)
+        .filter((anc) => anc.id !== updatedTree.rootId && isTerminalNodeStatus(anc.status))
+        .map((anc) => anc.id)
+
       updatedTree = markNodeDispatched(updatedTree, item.nodeId, {
         botName: item.botName,
+        ...(meta?.botId ? { botId: meta.botId } : {}),
         chatId: item.chatId,
-        chatTitle: item.chatTitle || node.title,
+        chatTitle: item.chatTitle || node.chatTitle || node.title,
         dispatchedAt: now,
-        ...(attachedRefIds && attachedRefIds.length > 0
-          ? { dispatchRefNodeIds: attachedRefIds }
-          : {})
+        isFollowUp: Boolean(meta?.isFollowUp),
+        ...(meta?.baselineVersion ? { dispatchBaselineVersion: meta.baselineVersion } : {}),
+        ...(meta?.followUpInstruction ? { followUpInstruction: meta.followUpInstruction } : {}),
+        ...(attachedRefIds !== undefined ? { dispatchRefNodeIds: attachedRefIds } : {})
       })
+
+      const unlockedAncestorIds = beforeTerminalAncestors.filter((ancId) => {
+        const afterAnc = updatedTree.nodes[ancId]
+        return Boolean(afterAnc && !isTerminalNodeStatus(afterAnc.status))
+      })
+      if (unlockedAncestorIds.length > 0) {
+        item.unlockedAncestorIds = unlockedAncestorIds
+      }
+      const latestDispatchedNode = updatedTree.nodes[item.nodeId]
+      if (latestDispatchedNode?.dispatchCount !== undefined) {
+        item.dispatchCount = latestDispatchedNode.dispatchCount
+      }
+      failedDistillVersions.delete(distillKey(treeId, item.nodeId))
     }
 
     writeTrees[writeIdx] = updatedTree
@@ -2718,8 +2952,12 @@ export function registerWorkerHandlers(
       splitBranches(treeId, sourceText)
     ),
     orca.panels.handle('mindtree.extractParentOptions', (input) => extractParentOptions(input)),
-    orca.panels.handle('mindtree.dispatchNodes', ({ treeId, nodeIds, targetBotName, referenceNodeIds }) =>
-      dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
+    orca.panels.handle(
+      'mindtree.dispatchNodes',
+      ({ treeId, nodeIds, targetBotName, referenceNodeIds, followUpInstruction }) =>
+        followUpInstruction !== undefined
+          ? dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, { followUpInstruction })
+          : dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
     ),
     orca.panels.handle('mindtree.refreshChatting', (input) => refreshChatting(input?.treeId)),
     orca.panels.handle('mindtree.distillConclusion', ({ treeId, nodeId }) =>
