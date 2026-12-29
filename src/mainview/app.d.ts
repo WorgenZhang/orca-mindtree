@@ -148,6 +148,57 @@ export interface NodeFocusViewportResult {
 
 export function computeNodeFocusViewport(input: NodeFocusViewportInput): NodeFocusViewportResult
 
+export const MAX_DISPATCH_REF_SESSIONS: number
+
+export function normalizeDispatchChatId(raw: unknown): string
+export function isValidDispatchChatId(raw: unknown): boolean
+export function isNonCliReferenceBotAgent(agent: unknown): boolean
+export function getDispatchNodeEffectiveChatId(tree: MindTree | null | undefined, node: MindNode | null | undefined): string
+
+export interface DispatchReferenceTreeRow {
+  node: MindNode
+  isRoot: boolean
+  depth: number
+  title: string
+  path: string
+  botName: string
+  chatId: string
+  hasValidChat: boolean
+  isTarget: boolean
+  selectable: boolean
+  hasConclusion: boolean
+  chatClosed: boolean
+  isCrossBot: boolean
+  hasVisibleChildren: boolean
+  isExpanded: boolean
+  matchedSelf: boolean
+  isAncestorContextOnly: boolean
+}
+
+export interface DispatchReferenceTreeResult {
+  rows: DispatchReferenceTreeRow[]
+  totalSelectableCount: number
+  expandableIds: string[]
+}
+
+export function buildDispatchReferenceTreeRows(
+  tree: MindTree | null | undefined,
+  options?: {
+    targetNodeIds?: string[]
+    query?: string
+    onlyWithChat?: boolean
+    collapsedIds?: Set<string> | string[]
+    selectedIds?: Set<string> | string[]
+    targetBotName?: string
+  }
+): DispatchReferenceTreeResult
+
+export function sanitizeDispatchReferenceNodeIds(
+  tree: MindTree | null | undefined,
+  excludeNodeIds: string | string[],
+  referenceNodeIds?: string[]
+): string[]
+
 export type DispatchTargetResolution =
   | {
       ok: true
@@ -170,6 +221,7 @@ export type DispatchRequestPayloadResult =
         treeId: string
         nodeIds: [string]
         targetBotName: string
+        referenceNodeIds?: string[]
       }
     }
   | {
@@ -187,7 +239,8 @@ export function resolveDispatchTarget(
 export function buildDispatchRequestPayload(
   tree: MindTree | null | undefined,
   targetNodeId: string | null | undefined,
-  targetBotName?: string
+  targetBotName?: string,
+  referenceNodeIds?: string[]
 ): DispatchRequestPayloadResult
 
 export interface DispatchModalDocElementLike {
@@ -198,6 +251,14 @@ export interface DispatchModalDocElementLike {
   style: Record<string, string>
   dataset: Record<string, string>
   value?: string
+  type?: string
+  hidden?: boolean
+  disabled?: boolean
+  checked?: boolean
+  placeholder?: string
+  autocomplete?: string
+  title?: string
+  setAttribute?: (name: string, value: string) => void
   append(...nodes: DispatchModalDocElementLike[]): void
   appendChild(node: DispatchModalDocElementLike): DispatchModalDocElementLike
 }
@@ -206,6 +267,18 @@ export interface DispatchModalDocumentLike {
   createElement(tag: string): DispatchModalDocElementLike
 }
 
+export function renderDispatchReferenceTree(
+  doc: DispatchModalDocumentLike,
+  container: DispatchModalDocElementLike,
+  rows: DispatchReferenceTreeRow[],
+  options?: {
+    selectedIds?: Set<string> | string[]
+    totalSelectableCount?: number
+    query?: string
+    onlyWithChat?: boolean
+  }
+): void
+
 export function createDispatchModalElements(
   doc: DispatchModalDocumentLike,
   tree: MindTree,
@@ -213,10 +286,22 @@ export function createDispatchModalElements(
   defaultBotName?: string
 ): {
   wrap: DispatchModalDocElementLike
+  leftCol: DispatchModalDocElementLike
+  rightCol: DispatchModalDocElementLike
   targetField: DispatchModalDocElementLike
   botField: DispatchModalDocElementLike
   botSelect: DispatchModalDocElementLike
+  botHint: DispatchModalDocElementLike
+  refPanel: DispatchModalDocElementLike
+  refCountPill: DispatchModalDocElementLike
+  refSearchInput: DispatchModalDocElementLike
+  onlyChatCheckbox: DispatchModalDocElementLike
+  btnExpandToggle: DispatchModalDocElementLike
+  btnClearRefs: DispatchModalDocElementLike
+  refChipsBar: DispatchModalDocElementLike
+  refTreeBox: DispatchModalDocElementLike
   previewField: DispatchModalDocElementLike
+  previewStats: DispatchModalDocElementLike
   previewBox: DispatchModalDocElementLike
   primaryNode: MindNode
 }

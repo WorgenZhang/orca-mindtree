@@ -3,9 +3,13 @@ import { addChildNode, createTree, decideNode, markNodeDispatched, rejectNode } 
 import type { MindTree, UserPrefs } from '../core/types.ts'
 import { startMainViewServer, type FullStatePayload, type MainViewBackend } from '../server.ts'
 import {
+  buildDispatchReferenceTreeRows,
   buildDispatchRequestPayload,
   createDispatchModalElements,
+  isNonCliReferenceBotAgent,
+  MAX_DISPATCH_REF_SESSIONS,
   resolveDispatchTarget,
+  sanitizeDispatchReferenceNodeIds,
   type DispatchModalDocElementLike,
   type DispatchModalDocumentLike
 } from './app.js'
@@ -196,35 +200,60 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     }
   })
 
-  test('渲染当前节点派发弹窗时绝不展示目标分叉选择列表或复选框，且仅呈现当前节点信息、目标 Bot 与前情提要预览', () => {
-    const { tree, parentId, childAId, childBId, siblingId } = buildTestTree()
+  test('渲染当前节点派发弹窗时绝不展示目标分叉选择列表或复选框，且仅在左侧呈现当前节点只读卡、目标 Bot、参考会话层级树，右侧呈现前情提要预览', () => {
+    const { tree, parentId, dispatchedId } = buildTestTree()
     const doc = createFakeDocument()
     const targetNode = tree.nodes[parentId]
 
-    const { wrap, botSelect, previewBox, primaryNode } = createDispatchModalElements(
-      doc,
-      tree,
-      [targetNode],
-      tree.rootBotName
-    )
+    const {
+      wrap,
+      leftCol,
+      rightCol,
+      targetField,
+      botSelect,
+      botHint,
+      refPanel,
+      refCountPill,
+      refSearchInput,
+      onlyChatCheckbox,
+      btnExpandToggle,
+      btnClearRefs,
+      refChipsBar,
+      refTreeBox,
+      previewStats,
+      previewBox,
+      primaryNode
+    } = createDispatchModalElements(doc, tree, [targetNode], tree.rootBotName)
 
     assert.equal(primaryNode.id, parentId)
+    assert.equal(wrap.className, 'mv-dispatch-grid')
+    assert.equal(leftCol.className, 'mv-dispatch-col-left')
+    assert.equal(rightCol.className, 'mv-dispatch-col-right')
     assert.equal(botSelect.className, 'mv-select')
+    assert.equal(botHint.hidden, true)
     assert.equal(previewBox.className, 'mv-preview-box')
+    assert.equal(refCountPill.textContent, `0 / ${MAX_DISPATCH_REF_SESSIONS}`)
+    assert.equal(refSearchInput.type, 'search')
+    assert.equal(onlyChatCheckbox.type, 'checkbox')
+    assert.equal(btnClearRefs.disabled, true)
+    assert.equal(refChipsBar.hidden, true)
+    assert.ok(btnExpandToggle.textContent === '全部收起' || btnExpandToggle.textContent === '全部展开')
+    assert.equal(previewStats.textContent, '0 字 · 附带 0 个会话')
 
     const allEls = collectElements(wrap as FakeElement)
+    const targetFieldEls = collectElements(targetField as FakeElement)
     const fullText = serializeTreeText(wrap as FakeElement)
 
-    // No branch/sub-chat selection UI, no checkboxes, no batch warning
+    // Regression guard (Item 398): target dispatch section must NEVER render branch-selection checkboxes/cards
     assert.equal(
-      allEls.some((el) => el.tagName === 'input'),
+      targetFieldEls.some((el) => el.tagName === 'input'),
       false,
-      '派发弹窗不得渲染任何复选框/输入框用于选择分支'
+      '当前待派发目标区不得渲染任何复选框/输入框用于选择派发目标分支'
     )
     assert.equal(
       allEls.some((el) => el.className.includes('mv-check-card')),
       false,
-      '派发弹窗不得渲染 mv-check-card 分叉勾选卡片'
+      '派发弹窗不得渲染 mv-check-card 目标分叉勾选卡片'
     )
     assert.equal(
       allEls.some((el) => el.className.includes('mv-dispatch-warn')),
@@ -234,17 +263,36 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     assert.ok(!fullText.includes('选择要派发到独立子聊窗的分叉'))
     assert.ok(!fullText.includes('请至少勾选'))
     assert.ok(!fullText.includes('示例首张'))
-    assert.ok(!fullText.includes('type="checkbox"'))
 
-    // Must NOT leak sibling or child branches into the current-node dispatch UI
-    assert.ok(!fullText.includes(tree.nodes[childAId].title))
-    assert.ok(!fullText.includes(tree.nodes[childBId].title))
-    assert.ok(!fullText.includes(tree.nodes[siblingId].title))
+    // Every input inside the modal belongs strictly to the reference session picker (default unchecked!)
+    const allInputs = allEls.filter((el) => el.tagName === 'input')
+    assert.ok(allInputs.length > 0, '左栏参考会话面板应渲染搜索框与参考会话多选框')
+    for (const inp of allInputs) {
+      assert.ok(
+        inp.className.includes('mv-dispatch-ref-search') ||
+          inp.className.includes('mv-ref-only-chat-chk') ||
+          inp.className.includes('mv-ref-tree-checkbox'),
+        `弹窗内所有 input 必须归属参考会话面板，不应出现目标分叉选择控件：${inp.className}`
+      )
+      if (inp.type === 'checkbox') {
+        assert.equal(Boolean(inp.checked), false, '每次打开弹窗默认空白不预选')
+      }
+    }
 
-    // Must show read-only current node card, target bot selector, and context preview
+    // Current target node and no-chat nodes are strictly disabled in the reference picker; valid chat node is enabled
+    const refCheckboxes = collectElements(refTreeBox as FakeElement).filter(
+      (el) => el.className === 'mv-ref-tree-checkbox'
+    )
+    const currentNodeChk = refCheckboxes.find((el) => el.dataset.refNodeId === parentId)
+    const dispatchedChk = refCheckboxes.find((el) => el.dataset.refNodeId === dispatchedId)
+    assert.ok(currentNodeChk && currentNodeChk.disabled === true, '当前待派发节点在参考树中必须禁选')
+    assert.ok(dispatchedChk && dispatchedChk.disabled === false, '有有效 chatId 的其他节点必须可勾选')
+
+    // Must show single read-only current node card, target bot selector, reference session panel, and preview
     const targetCards = allEls.filter((el) => el.className === 'mv-dispatch-target-card')
     assert.equal(targetCards.length, 1)
     assert.equal(targetCards[0].dataset.nodeId, parentId)
+    assert.ok(serializeTreeText(refPanel as FakeElement).includes('📎 附带参考会话'))
     assert.ok(fullText.includes('当前派发节点'))
     assert.ok(fullText.includes(targetNode.title))
     assert.ok(targetNode.prompt && fullText.includes(targetNode.prompt))
@@ -252,8 +300,8 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     assert.ok(fullText.includes('自动拼接的「前情提要」预览'))
   })
 
-  test('提交派发请求固定仅携带当前节点 ID，且 MainView 静态资源与 /api/dispatch 接口端到端无目标分叉选择区', async () => {
-    const { tree, parentId, childAId, childBId } = buildTestTree()
+  test('提交派发请求固定仅携带当前节点 ID，并支持可选 referenceNodeIds 过滤/去重/上限 8 与端到端 HTTP 预览和派发', async () => {
+    const { tree, parentId, childAId, childBId, dispatchedId } = buildTestTree()
 
     const payload = buildDispatchRequestPayload(tree, parentId, '架构师Bot')
     assert.equal(payload.ok, true)
@@ -264,13 +312,34 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       targetBotName: '架构师Bot'
     })
 
-    // End-to-end check against real MainViewServer static assets and /api/dispatch route
+    // With referenceNodeIds: strictly keeps nodeIds=[parentId] and attaches sanitized referenceNodeIds separately
+    const payloadWithRef = buildDispatchRequestPayload(tree, parentId, '架构师Bot', [
+      parentId,
+      childAId,
+      dispatchedId,
+      dispatchedId
+    ])
+    assert.equal(payloadWithRef.ok, true)
+    if (!payloadWithRef.ok) return
+    assert.deepEqual(payloadWithRef.body, {
+      treeId: tree.id,
+      nodeIds: [parentId],
+      targetBotName: '架构师Bot',
+      referenceNodeIds: [dispatchedId]
+    })
+
+    // End-to-end check against real MainViewServer static assets, /api/dispatch/preview, and /api/dispatch route
     let state: FullStatePayload = {
       trees: [tree],
       prefs: { viewMode: 'mindmap', closeChildChatOnDecide: true, activeTreeId: tree.id },
       settings: { closeChildChatOnDecide: true, enableLocalAiAssist: true }
     }
-    const dispatchedCalls: Array<{ treeId: string; nodeIds: string[]; targetBotName: string }> = []
+    const dispatchedCalls: Array<{
+      treeId: string
+      nodeIds: string[]
+      targetBotName: string
+      referenceNodeIds?: string[]
+    }> = []
 
     const backend: MainViewBackend = {
       async loadState() {
@@ -283,7 +352,8 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       async listBots() {
         return [
           { id: 'b1', name: '架构助手', agent: 'claude', chatCount: 2 },
-          { id: 'b2', name: '架构师Bot', agent: 'claude', chatCount: 1 }
+          { id: 'b2', name: '架构师Bot', agent: 'claude', chatCount: 1 },
+          { id: 'b3', name: '外部助手', agent: 'antigravity', chatCount: 1 }
         ]
       },
       async listChats() {
@@ -296,8 +366,8 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       async splitBranches() {
         return { candidates: [], source: 'heuristic', contextPreview: '' }
       },
-      async dispatchNodes(treeId, nodeIds, targetBotName) {
-        dispatchedCalls.push({ treeId, nodeIds, targetBotName })
+      async dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds) {
+        dispatchedCalls.push({ treeId, nodeIds, targetBotName, referenceNodeIds })
         const t = state.trees.find((item) => item.id === treeId)!
         return {
           tree: t,
@@ -332,6 +402,14 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       assert.ok(!html.includes('id="todo-count-badge"'))
       assert.ok(!html.includes('勾选待聊分叉'))
 
+      const cssRes = await fetch(
+        `${server.baseUrl}/assets/styles.css?token=${encodeURIComponent(server.token)}`
+      )
+      assert.equal(cssRes.status, 200)
+      const cssText = await cssRes.text()
+      assert.ok(cssText.includes('.mv-modal.is-dispatch-wide'))
+      assert.ok(cssText.includes('@media (max-width: 759px)'))
+
       const jsRes = await fetch(
         `${server.baseUrl}/assets/app.js?token=${encodeURIComponent(server.token)}`
       )
@@ -341,6 +419,32 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       assert.ok(!jsText.includes('请至少勾选一个分叉'))
       assert.ok(!jsText.includes('mv-dispatch-warn'))
 
+      // /api/dispatch/preview renders Scheme T1 reference section when referenceNodeIds provided
+      const previewRes = await fetch(`${server.baseUrl}/api/dispatch/preview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.token}`,
+          Origin: server.baseUrl
+        },
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: parentId,
+          targetBotName: '架构师Bot',
+          referenceNodeIds: [dispatchedId]
+        })
+      })
+      assert.equal(previewRes.status, 200)
+      const previewJson = (await previewRes.json()) as { ok: boolean; subject: string; body: string }
+      assert.equal(previewJson.ok, true)
+      assert.ok(previewJson.body.includes('## 📎 附带参考会话（按需读取）'))
+      assert.ok(previewJson.body.includes('`orca_session_id:11111111-1111-4111-8111-111111111111`'))
+      assert.ok(
+        previewJson.body.includes(
+          '`orca agent read orca_session_id:11111111-1111-4111-8111-111111111111 --limit 60 --json`'
+        )
+      )
+
       const dispatchRes = await fetch(`${server.baseUrl}/api/dispatch`, {
         method: 'POST',
         headers: {
@@ -348,7 +452,7 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
           Authorization: `Bearer ${server.token}`,
           Origin: server.baseUrl
         },
-        body: JSON.stringify(payload.body)
+        body: JSON.stringify(payloadWithRef.body)
       })
       assert.equal(dispatchRes.status, 200)
       const dispatchJson = (await dispatchRes.json()) as { ok: boolean; results: Array<{ nodeId: string }> }
@@ -356,6 +460,7 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
       assert.equal(dispatchedCalls.length, 1)
       assert.deepEqual(dispatchedCalls[0].nodeIds, [parentId])
       assert.equal(dispatchedCalls[0].targetBotName, '架构师Bot')
+      assert.deepEqual(dispatchedCalls[0].referenceNodeIds, [dispatchedId])
       assert.ok(!dispatchedCalls[0].nodeIds.includes(childAId))
       assert.ok(!dispatchedCalls[0].nodeIds.includes(childBId))
     } finally {
@@ -363,3 +468,126 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     }
   })
 })
+
+describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展开、上限 8 与非 claude/codex 引擎提示', () => {
+  test('完整父子层级树支持根节点/已关闭/跨Bot/已含定论节点勾选，当前节点与无会话/脏 chatId 节点占位禁选', () => {
+    let tree = createTree({
+      title: '订单中心改造',
+      rootBotName: '架构助手',
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 1_000
+    })
+
+    const noChatParent = addChildNode(tree, tree.rootId, {
+      id: 'n_folder',
+      role: 'decision',
+      title: '核心域拆分',
+      now: 1_100
+    })
+    tree = noChatParent.tree
+
+    const closedGrandchild = addChildNode(tree, 'n_folder', {
+      id: 'n_closed_leaf',
+      role: 'explore',
+      title: '历史分库摸底',
+      now: 1_200
+    })
+    tree = closedGrandchild.tree
+    tree.nodes['n_closed_leaf'].chatId = '11111111-1111-4111-8111-111111111111'
+    tree.nodes['n_closed_leaf'].botName = 'DBA助手'
+    tree.nodes['n_closed_leaf'].chatClosed = true
+    tree.nodes['n_closed_leaf'].conclusion = '1. 结论：订单表按商户号哈希拆 16 库。'
+
+    const dirtyLeaf = addChildNode(tree, 'n_folder', {
+      id: 'n_dirty',
+      role: 'explore',
+      title: '脏ID占位',
+      now: 1_250
+    })
+    tree = dirtyLeaf.tree
+    tree.nodes['n_dirty'].chatId = 'msg_99887766'
+
+    const target = addChildNode(tree, tree.rootId, {
+      id: 'n_target',
+      role: 'implement',
+      title: '实现订单归档脚本',
+      now: 1_300
+    })
+    tree = target.tree
+
+    const full = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_target'],
+      targetBotName: '架构助手'
+    })
+    assert.equal(full.totalSelectableCount, 2, '根节点 + 已关闭跨Bot叶子共 2 个可勾选会话')
+    const byId = new Map(full.rows.map((r) => [r.node.id, r]))
+    assert.equal(byId.get(tree.rootId)?.selectable, true)
+    assert.equal(byId.get(tree.rootId)?.depth, 0)
+    assert.equal(byId.get('n_folder')?.selectable, false)
+    assert.equal(byId.get('n_folder')?.hasValidChat, false)
+    assert.equal(byId.get('n_folder')?.depth, 1)
+    assert.equal(byId.get('n_closed_leaf')?.selectable, true)
+    assert.equal(byId.get('n_closed_leaf')?.depth, 2)
+    assert.equal(byId.get('n_closed_leaf')?.chatClosed, true)
+    assert.equal(byId.get('n_closed_leaf')?.isCrossBot, true)
+    assert.equal(byId.get('n_closed_leaf')?.hasConclusion, true)
+    assert.equal(byId.get('n_dirty')?.selectable, false)
+    assert.equal(byId.get('n_target')?.isTarget, true)
+    assert.equal(byId.get('n_target')?.selectable, false)
+
+    // 折叠 n_folder 后其子节点隐藏
+    const collapsed = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_target'],
+      collapsedIds: new Set(['n_folder'])
+    })
+    assert.ok(!collapsed.rows.some((r) => r.node.id === 'n_closed_leaf'))
+
+    // 关键词搜索命中深层子节点时自动保留祖先路径并自动展开（无视 collapsedIds）
+    const searched = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_target'],
+      query: '分库摸底',
+      collapsedIds: new Set(['n_folder'])
+    })
+    assert.deepEqual(
+      searched.rows.map((r) => r.node.id),
+      [tree.rootId, 'n_folder', 'n_closed_leaf']
+    )
+    assert.equal(searched.rows[1].isAncestorContextOnly, true)
+    assert.equal(searched.rows[1].isExpanded, true)
+
+    // 「仅看有会话」过滤隐藏无会话叶子（n_dirty、n_target），保留维系路径的无会话祖先 n_folder
+    const onlyChat = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_target'],
+      onlyWithChat: true
+    })
+    assert.deepEqual(
+      onlyChat.rows.map((r) => r.node.id),
+      [tree.rootId, 'n_folder', 'n_closed_leaf']
+    )
+    assert.ok(!onlyChat.rows.some((r) => r.node.id === 'n_dirty'))
+    assert.ok(!onlyChat.rows.some((r) => r.node.id === 'n_target'))
+  })
+
+  test('sanitizeDispatchReferenceNodeIds 上限 8 个且去重；isNonCliReferenceBotAgent 精准识别非 claude/codex 引擎且不臆造无元数据 Bot', () => {
+    let tree = createTree({ title: '上限测试', rootBotName: 'BotA', now: 1 })
+    const ids: string[] = []
+    for (let i = 1; i <= 10; i += 1) {
+      const id = `n_${i}`
+      tree = addChildNode(tree, tree.rootId, { id, role: 'explore', title: `节点${i}`, now: i }).tree
+      tree.nodes[id].chatId = `${String(i).padStart(8, '0')}-1111-4111-8111-111111111111`
+      ids.push(id)
+    }
+    const sanitized = sanitizeDispatchReferenceNodeIds(tree, ['n_1'], ids)
+    assert.equal(sanitized.length, MAX_DISPATCH_REF_SESSIONS)
+    assert.deepEqual(sanitized, ['n_2', 'n_3', 'n_4', 'n_5', 'n_6', 'n_7', 'n_8', 'n_9'])
+
+    assert.equal(isNonCliReferenceBotAgent('claude'), false)
+    assert.equal(isNonCliReferenceBotAgent('Claude'), false)
+    assert.equal(isNonCliReferenceBotAgent('codex'), false)
+    assert.equal(isNonCliReferenceBotAgent(''), false)
+    assert.equal(isNonCliReferenceBotAgent(undefined), false)
+    assert.equal(isNonCliReferenceBotAgent('antigravity'), true)
+    assert.equal(isNonCliReferenceBotAgent('custom-web-bot'), true)
+  })
+})
+

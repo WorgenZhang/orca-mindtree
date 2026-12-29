@@ -14,8 +14,10 @@ import {
   MAX_DISPATCH_LOCKED_NODE_POINTS,
   MAX_DISPATCH_PARALLEL_SIBLINGS,
   MAX_DISPATCH_PARENT_BRIEF_CHARS,
+  MAX_DISPATCH_REFERENCE_SESSIONS,
   MAX_DISPATCH_ROOT_BACKGROUND_CHARS,
-  MAX_DISPATCH_ROOT_BACKGROUND_ITEMS
+  MAX_DISPATCH_ROOT_BACKGROUND_ITEMS,
+  resolveDispatchReferenceNodes
 } from './prompts.ts'
 import { buildDemoTrees } from './sample.ts'
 import { addChildNode, createTree, decideNode, resetNodeStatus } from './tree.ts'
@@ -957,3 +959,168 @@ describe('派发主线背景与冗余后门治理（根子树汇总拦截、手�
     assert.ok(body.includes('等共 15 个'))
   })
 })
+
+describe('方案 T1 附带参考会话（标准 orca_session_id + 按需读取指引，零速览正文）', () => {
+  test('在「本次分叉任务」后与「期望回复方式」前插入纯 T1 区块，包含标题/路径/Bot/状态/标准 ID 与读取命令，严禁塞入定论或最新回复速览', () => {
+    let tree = createTree({
+      title: '支付链路重构主线',
+      rootBotName: '架构助手',
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 100
+    })
+    const parent = addChildNode(tree, tree.rootId, {
+      id: 'n_parent',
+      role: 'decision',
+      title: '结算网关',
+      now: 110
+    })
+    tree = parent.tree
+    tree.nodes['n_parent'].chatId = 'chat:11111111-1111-4111-8111-111111111111'
+    tree.nodes['n_parent'].botName = '架构助手'
+    tree.nodes['n_parent'].chatClosed = true
+    tree.nodes['n_parent'].conclusion = 'SECRET_CONCLUSION_NEVER_INLINE_IN_T1'
+    tree.nodes['n_parent'].lastSaid = 'SECRET_LAST_SAID_NEVER_INLINE_IN_T1'
+
+    const crossBot = addChildNode(tree, 'n_parent', {
+      id: 'n_cross',
+      role: 'explore',
+      title: '风控超时摸底',
+      now: 120
+    })
+    tree = crossBot.tree
+    tree.nodes['n_cross'].chatId = 'orca_session_id:22222222-2222-4222-8222-222222222222'
+    tree.nodes['n_cross'].botName = '风控专家Bot'
+    tree.nodes['n_cross'].chatClosed = false
+    tree.nodes['n_cross'].conclusion = 'CROSS_BOT_SECRET_SUMMARY_123'
+    tree.nodes['n_cross'].lastSaid = 'CROSS_BOT_LAST_SAID_456'
+
+    const lockedSib = addChildNode(tree, 'n_parent', {
+      id: 'n_locked',
+      role: 'decision',
+      title: '幂等键规范',
+      now: 125
+    })
+    tree = decideNode(lockedSib.tree, 'n_locked', '统一使用业务订单号加版本号作为幂等键。', 126)
+
+    const target = addChildNode(tree, 'n_parent', {
+      id: 'n_target',
+      role: 'implement',
+      title: '实现回调补偿任务',
+      prompt: '补齐异步回调重试与对账脚本',
+      now: 130
+    })
+    tree = target.tree
+
+    const payload = buildDispatchPayload(tree, 'n_target', '后端助手', [
+      tree.rootId,
+      'n_parent',
+      'n_cross'
+    ])
+
+    const taskIdx = payload.body.indexOf('## 📌 本次分叉任务')
+    const refIdx = payload.body.indexOf('## 📎 附带参考会话（按需读取）')
+    const replyIdx = payload.body.indexOf('## ✅ 期望回复方式')
+    assert.ok(taskIdx > 0, '应包含本次分叉任务区块')
+    assert.ok(refIdx > taskIdx, '附带参考会话区块必须位于「本次分叉任务」之后')
+    assert.ok(replyIdx > refIdx, '附带参考会话区块必须位于「期望回复方式」之前')
+
+    // 原有「已有已锁定定论」标题与内容保持原样
+    assert.ok(payload.body.includes(LOCKED_HEADING))
+
+    const refBlock = payload.body.slice(refIdx, replyIdx)
+    // 包含 3 个附带参考会话：根节点、已关闭父节点、跨 Bot 打开中节点
+    assert.ok(refBlock.includes('**支付链路重构主线**'))
+    assert.ok(refBlock.includes('`orca_session_id:00000000-0000-4000-8000-000000000000`'))
+    assert.ok(
+      refBlock.includes(
+        '`orca agent read orca_session_id:00000000-0000-4000-8000-000000000000 --limit 60 --json`'
+      )
+    )
+
+    assert.ok(refBlock.includes('**结算网关**'))
+    assert.ok(refBlock.includes('路径：支付链路重构主线 → 结算网关'))
+    assert.ok(refBlock.includes('Bot：架构助手'))
+    assert.ok(refBlock.includes('会话状态：已关闭'))
+    assert.ok(refBlock.includes('`orca_session_id:11111111-1111-4111-8111-111111111111`'))
+    assert.ok(
+      refBlock.includes(
+        '`orca agent read orca_session_id:11111111-1111-4111-8111-111111111111 --limit 60 --json`'
+      )
+    )
+
+    assert.ok(refBlock.includes('**风控超时摸底**'))
+    assert.ok(refBlock.includes('路径：支付链路重构主线 → 结算网关 → 风控超时摸底'))
+    assert.ok(refBlock.includes('Bot：风控专家Bot'))
+    assert.ok(refBlock.includes('会话状态：打开中'))
+    assert.ok(refBlock.includes('`orca_session_id:22222222-2222-4222-8222-222222222222`'))
+    assert.ok(
+      refBlock.includes(
+        '`orca agent read orca_session_id:22222222-2222-4222-8222-222222222222 --limit 60 --json`'
+      )
+    )
+    assert.match(refBlock, /按需.*勿.*照抄历史过程/)
+
+    // 严禁在 T1 区块中出现任何速览正文（conclusion / lastSaid）
+    assert.ok(!refBlock.includes('SECRET_CONCLUSION_NEVER_INLINE_IN_T1'))
+    assert.ok(!refBlock.includes('SECRET_LAST_SAID_NEVER_INLINE_IN_T1'))
+    assert.ok(!refBlock.includes('CROSS_BOT_SECRET_SUMMARY_123'))
+    assert.ok(!refBlock.includes('CROSS_BOT_LAST_SAID_456'))
+  })
+
+  test('过滤无效节点/自身/非法 chatId，按 normalizeChatId 去重，严守上限 8 个，且有效数为 0 时完全省略该区块', () => {
+    let tree = createTree({
+      title: '测试过滤与去重',
+      rootBotName: '主线Bot',
+      now: 100
+    })
+    const target = addChildNode(tree, tree.rootId, { id: 'self', role: 'decision', title: '自身节点', now: 101 })
+    tree = target.tree
+    tree.nodes['self'].chatId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+    const dirty = addChildNode(tree, tree.rootId, { id: 'dirty', role: 'explore', title: '脏ID节点', now: 102 })
+    tree = dirty.tree
+    tree.nodes['dirty'].chatId = 'msg_1234567890'
+
+    const emptyChat = addChildNode(tree, tree.rootId, { id: 'empty', role: 'explore', title: '无会话节点', now: 103 })
+    tree = emptyChat.tree
+
+    const dupA = addChildNode(tree, tree.rootId, { id: 'dupA', role: 'explore', title: '重复会话A', now: 104 })
+    tree = dupA.tree
+    tree.nodes['dupA'].chatId = 'chat:11111111-1111-4111-8111-111111111111'
+
+    const dupB = addChildNode(tree, tree.rootId, { id: 'dupB', role: 'explore', title: '重复会话B', now: 105 })
+    tree = dupB.tree
+    tree.nodes['dupB'].chatId = 'orca_session_id:11111111-1111-4111-8111-111111111111'
+
+    const extraIds: string[] = []
+    for (let i = 2; i <= 11; i += 1) {
+      const id = `ref_${i}`
+      tree = addChildNode(tree, tree.rootId, { id, role: 'explore', title: `参考节点${i}`, now: 110 + i }).tree
+      tree.nodes[id].chatId = `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`
+      extraIds.push(id)
+    }
+
+    // 有效数为 0（全为自身/不存在/非法/无会话）时不输出区块
+    const emptyPayload = buildDispatchPayload(tree, 'self', '主线Bot', ['self', 'missing', 'dirty', 'empty'])
+    assert.ok(!emptyPayload.body.includes('## 📎 附带参考会话'))
+    assert.equal(resolveDispatchReferenceNodes(tree, 'self', []).length, 0)
+
+    // 混合去重 + 上限 8 个
+    const resolved = resolveDispatchReferenceNodes(tree, 'self', [
+      'self',
+      'missing',
+      'dirty',
+      'empty',
+      'dupA',
+      'dupB',
+      ...extraIds
+    ])
+    assert.equal(resolved.length, MAX_DISPATCH_REFERENCE_SESSIONS)
+    assert.equal(resolved[0].node.id, 'dupA')
+    assert.ok(!resolved.some((r) => r.node.id === 'dupB'), '相同 normalizeChatId 必须去重')
+    assert.ok(!resolved.some((r) => r.node.id === 'self'), '必须排除自身节点')
+    assert.equal(resolved[7].node.id, 'ref_8')
+    assert.ok(!resolved.some((r) => r.node.id === 'ref_9'), '超过 8 个必须截断')
+  })
+})
+

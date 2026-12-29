@@ -4056,4 +4056,116 @@ describe('MindTree Worker 端到端请求协议', () => {
       await worker.deactivate()
     }
   })
+
+  test('dispatchNodes 支持附带 referenceNodeIds（方案 T1）：写入 dispatchRefNodeIds、批量派发剔除各节点自身且零速览泄漏', async () => {
+    const cli = createMockCli()
+    let chatSeq = 1
+    cli.sendToNewChat = async (botName, subject, body) => {
+      cli.sentNew.push({ botName, subject, body })
+      const id = `90000000-0000-4000-8000-00000000000${chatSeq++}`
+      return { chatId: id, chatTitle: subject, raw: { id } }
+    }
+
+    let tree = createTree({
+      id: 'tree_ref_dispatch',
+      title: '多会话协同派发主线',
+      rootBotName: '架构助手',
+      rootChatId: '00000000-0000-4000-8000-000000000001',
+      now: 1000
+    })
+    const refClosed = addChildNode(tree, tree.rootId, {
+      id: 'n_ref_closed',
+      role: 'explore',
+      title: '历史排查会话',
+      now: 1010
+    })
+    tree = refClosed.tree
+    tree.nodes['n_ref_closed'].chatId = '11111111-1111-4111-8111-111111111111'
+    tree.nodes['n_ref_closed'].botName = '性能助手'
+    tree.nodes['n_ref_closed'].chatClosed = true
+    tree.nodes['n_ref_closed'].conclusion = 'SECRET_DO_NOT_INLINE_IN_REF_BLOCK'
+
+    const targetA = addChildNode(tree, tree.rootId, {
+      id: 'n_batch_a',
+      role: 'decision',
+      title: '方案 A 深聊',
+      now: 1020
+    })
+    tree = targetA.tree
+    const targetB = addChildNode(tree, tree.rootId, {
+      id: 'n_batch_b',
+      role: 'decision',
+      title: '方案 B 深聊',
+      now: 1030
+    })
+    tree = targetB.tree
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            ai: mockAi,
+            now: () => 2000,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+
+      const dispRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_batch_a', 'n_batch_b'],
+        targetBotName: '架构助手',
+        referenceNodeIds: ['n_batch_a', tree.rootId, 'n_ref_closed', 'non_existent']
+      })
+
+      assert.equal(dispRes.results.length, 2)
+      assert.equal(dispRes.results.every((r) => r.ok), true)
+      assert.equal(cli.sentNew.length, 2)
+
+      for (const sent of cli.sentNew) {
+        assert.ok(sent.body.includes('## 📎 附带参考会话（按需读取）'))
+        assert.ok(sent.body.includes('`orca_session_id:00000000-0000-4000-8000-000000000001`'))
+        assert.ok(sent.body.includes('`orca_session_id:11111111-1111-4111-8111-111111111111`'))
+        assert.ok(
+          sent.body.includes(
+            '`orca agent read orca_session_id:11111111-1111-4111-8111-111111111111 --limit 60 --json`'
+          )
+        )
+        assert.ok(!sent.body.includes('SECRET_DO_NOT_INLINE_IN_REF_BLOCK'))
+      }
+
+      // Persisted traceability field on each dispatched node excludes self and invalid IDs
+      assert.deepEqual(dispRes.tree.nodes['n_batch_a'].dispatchRefNodeIds, [
+        tree.rootId,
+        'n_ref_closed'
+      ])
+      assert.deepEqual(dispRes.tree.nodes['n_batch_b'].dispatchRefNodeIds, [
+        tree.rootId,
+        'n_ref_closed'
+      ])
+    } finally {
+      await worker.deactivate()
+    }
+  })
 })

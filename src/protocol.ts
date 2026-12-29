@@ -85,6 +85,7 @@ declare module 'orca' {
         treeId: string
         nodeIds: string[]
         targetBotName: string
+        referenceNodeIds?: string[]
       }
       output: {
         tree: MindTree

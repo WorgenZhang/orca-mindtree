@@ -317,6 +317,7 @@ export function updateNode(
       | 'lastAsked'
       | 'lastActivityAt'
       | 'dispatchedAt'
+      | 'dispatchRefNodeIds'
       | 'distillMeta'
       | 'queueMeta'
     >
@@ -654,7 +655,13 @@ export function resetNodeStatus(
 export function markNodeDispatched(
   tree: MindTree,
   nodeId: string,
-  info: { botName: string; chatId?: string; chatTitle?: string; dispatchedAt?: number }
+  info: {
+    botName: string
+    chatId?: string
+    chatTitle?: string
+    dispatchedAt?: number
+    dispatchRefNodeIds?: string[]
+  }
 ): MindTree {
   const now = info.dispatchedAt ?? Date.now()
   const existing = tree.nodes[nodeId]
@@ -670,6 +677,9 @@ export function markNodeDispatched(
         updatedAt: now
       }
     : undefined
+  const cleanRefIds = Array.isArray(info.dispatchRefNodeIds)
+    ? info.dispatchRefNodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : undefined
   return updateNode(
     tree,
     nodeId,
@@ -680,6 +690,7 @@ export function markNodeDispatched(
       chatClosed: false,
       status: 'chatting',
       dispatchedAt: now,
+      ...(cleanRefIds && cleanRefIds.length > 0 ? { dispatchRefNodeIds: cleanRefIds } : {}),
       queueMeta: undefined,
       ...(resetMeta ? { distillMeta: resetMeta } : {})
     },

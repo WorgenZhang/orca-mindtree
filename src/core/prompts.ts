@@ -5,6 +5,8 @@ import {
 } from './distill.ts'
 import { getAncestors, getDepthFirstNodes } from './tree.ts'
 import {
+  isValidChatId,
+  normalizeChatId,
   normalizeNodeRole,
   ROLE_META,
   type MergeDraftItem,
@@ -18,6 +20,14 @@ export interface DispatchPayload {
   body: string
 }
 
+export interface DispatchReferenceSession {
+  node: MindNode
+  chatId: string
+  lineagePath: string
+  botName?: string
+  chatClosed: boolean
+}
+
 export const MAX_DISPATCH_ROOT_BACKGROUND_ITEMS = 4
 export const MAX_DISPATCH_ROOT_BACKGROUND_CHARS = 360
 export const MAX_DISPATCH_LOCKED_ITEMS = 12
@@ -26,6 +36,7 @@ export const MAX_DISPATCH_LOCKED_NODE_POINTS = 4
 export const MAX_DISPATCH_LOCKED_NODE_ROLLUP_CHARS = 480
 export const MAX_DISPATCH_PARENT_BRIEF_CHARS = 320
 export const MAX_DISPATCH_PARALLEL_SIBLINGS = 8
+export const MAX_DISPATCH_REFERENCE_SESSIONS = 8
 
 const NUMBERED_POINT_LINE_RE = /^\d+[.)、．](?!\d)\s*\S/
 const SUBTREE_SCOPED_POINT_LINE_RE =
@@ -423,13 +434,84 @@ function getExpectedReplyGuidance(
 }
 
 /**
+ * Resolves valid, deduplicated reference sessions attached to a dispatch (Scheme T1):
+ * - Drops missing nodes, the dispatched node itself, and nodes without a valid `chatId`
+ * - Deduplicates by `normalizeChatId(chatId)` preserving caller selection order
+ * - Caps at `MAX_DISPATCH_REFERENCE_SESSIONS` (8)
+ */
+export function resolveDispatchReferenceNodes(
+  tree: MindTree,
+  nodeId: string,
+  referenceNodeIds?: readonly string[]
+): DispatchReferenceSession[] {
+  if (!referenceNodeIds || referenceNodeIds.length === 0) return []
+  const resolved: DispatchReferenceSession[] = []
+  const seenChatIds = new Set<string>()
+
+  for (const refId of referenceNodeIds) {
+    if (typeof refId !== 'string') continue
+    const cleanRefId = refId.trim()
+    if (!cleanRefId || cleanRefId === nodeId) continue
+    const refNode = tree.nodes[cleanRefId]
+    if (!refNode) continue
+
+    const rawChatId =
+      refNode.chatId || (refNode.id === tree.rootId ? tree.rootChatId : undefined)
+    if (!isValidChatId(rawChatId)) continue
+    const cleanChatId = normalizeChatId(rawChatId)
+    if (seenChatIds.has(cleanChatId)) continue
+    seenChatIds.add(cleanChatId)
+
+    const refAncestors = getAncestors(tree, refNode.id)
+    const lineagePath = [...refAncestors.map((a) => a.title), refNode.title].join(' → ')
+    const botName =
+      refNode.botName?.trim() ||
+      (refNode.id === tree.rootId ? tree.rootBotName?.trim() : undefined) ||
+      undefined
+
+    resolved.push({
+      node: refNode,
+      chatId: cleanChatId,
+      lineagePath,
+      ...(botName ? { botName } : {}),
+      chatClosed: Boolean(refNode.chatClosed)
+    })
+
+    if (resolved.length >= MAX_DISPATCH_REFERENCE_SESSIONS) break
+  }
+
+  return resolved
+}
+
+function buildReferenceSessionsSection(refs: readonly DispatchReferenceSession[]): string {
+  const lines: string[] = [
+    '## 📎 附带参考会话（按需读取）',
+    '如需查证关联分叉的历史讨论细节，请按需执行下方命令深读（仅作事实参考，勿整段照抄历史过程）：'
+  ]
+  for (const ref of refs) {
+    const statusLabel = ref.chatClosed ? '已关闭' : '打开中'
+    const metaParts = [`路径：${ref.lineagePath}`]
+    if (ref.botName) {
+      metaParts.push(`Bot：${ref.botName}`)
+    }
+    metaParts.push(`会话状态：${statusLabel}`)
+    metaParts.push(`会话 ID：\`orca_session_id:${ref.chatId}\``)
+    lines.push(`- **${ref.node.title}**（${metaParts.join('｜')}）`)
+    lines.push(`  - 读取命令：\`orca agent read orca_session_id:${ref.chatId} --limit 60 --json\``)
+  }
+  return lines.join('\n')
+}
+
+/**
  * Builds the focused lineage context ("前情提要") sent to a newly spawned Bot child chat
- * so the sub-discussion immediately gets root goal + locked ancestor/sibling decisions.
+ * so the sub-discussion immediately gets root goal + locked ancestor/sibling decisions
+ * + optional Scheme-T1 attached reference session IDs.
  */
 export function buildDispatchPayload(
   tree: MindTree,
   nodeId: string,
-  targetBotName?: string
+  targetBotName?: string,
+  referenceNodeIds?: readonly string[]
 ): DispatchPayload {
   const node = tree.nodes[nodeId]
   if (!node) {
@@ -544,6 +626,11 @@ export function buildDispatchPayload(
     )
   }
   sections.push(questionBlock.join('\n'))
+
+  const referenceSessions = resolveDispatchReferenceNodes(tree, nodeId, referenceNodeIds)
+  if (referenceSessions.length > 0) {
+    sections.push(buildReferenceSessionsSection(referenceSessions))
+  }
 
   sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus }))
 

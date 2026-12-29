@@ -642,6 +642,196 @@ export function formatFinalizeCloseToast(baseText, closeResult) {
   return baseText
 }
 
+export const MAX_DISPATCH_REF_SESSIONS = 8
+
+const INVALID_DISPATCH_CHAT_ID_PREFIX_RE =
+  /^(?:new$|msg_|task_|run_|ctx_|term_|bot:|dispatch:|run:|plugin:|@)/i
+
+const PLACEHOLDER_CONCLUSION_RE =
+  /(?:目前还在推进中，暂未形成明确结论|暂未读取到明确结论，可等对话完成后再提炼)/
+
+export function normalizeDispatchChatId(raw) {
+  let clean = String(raw ?? '').trim()
+  if (clean.startsWith('chat:')) clean = clean.slice('chat:'.length)
+  if (clean.startsWith('orca_session_id:')) clean = clean.slice('orca_session_id:'.length)
+  return clean
+}
+
+export function isValidDispatchChatId(raw) {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed) || INVALID_DISPATCH_CHAT_ID_PREFIX_RE.test(trimmed)) {
+    return false
+  }
+  const normalized = normalizeDispatchChatId(trimmed)
+  if (!normalized || /\s/.test(normalized) || INVALID_DISPATCH_CHAT_ID_PREFIX_RE.test(normalized)) {
+    return false
+  }
+  return true
+}
+
+export function isNonCliReferenceBotAgent(agent) {
+  if (typeof agent !== 'string') return false
+  const clean = agent.trim().toLowerCase()
+  if (!clean) return false
+  return clean !== 'claude' && clean !== 'codex'
+}
+
+export function getDispatchNodeEffectiveChatId(tree, node) {
+  if (!tree || !node) return ''
+  const raw = node.chatId || (node.id === tree.rootId ? tree.rootChatId : '')
+  return typeof raw === 'string' ? raw : ''
+}
+
+export function buildDispatchReferenceTreeRows(tree, options = {}) {
+  if (!tree || !tree.nodes || !tree.rootId || !tree.nodes[tree.rootId]) {
+    return { rows: [], totalSelectableCount: 0, expandableIds: [] }
+  }
+
+  const targetSet = new Set(Array.isArray(options.targetNodeIds) ? options.targetNodeIds : [])
+  const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : ''
+  const onlyWithChat = Boolean(options.onlyWithChat)
+  const collapsedSet =
+    options.collapsedIds instanceof Set
+      ? options.collapsedIds
+      : new Set(Array.isArray(options.collapsedIds) ? options.collapsedIds : [])
+  const targetBotName =
+    typeof options.targetBotName === 'string' ? options.targetBotName.trim() : ''
+
+  // Build defensive extra-children map in case any node has parentId not listed in childrenOrder
+  const extraChildrenByParent = new Map()
+  for (const candidate of Object.values(tree.nodes)) {
+    if (!candidate || !candidate.parentId) continue
+    const parent = tree.nodes[candidate.parentId]
+    if (parent && !(parent.childrenOrder || []).includes(candidate.id)) {
+      const list = extraChildrenByParent.get(candidate.parentId) || []
+      list.push(candidate.id)
+      extraChildrenByParent.set(candidate.parentId, list)
+    }
+  }
+  for (const list of extraChildrenByParent.values()) {
+    list.sort()
+  }
+
+  const visited = new Set()
+  let totalSelectableCount = 0
+
+  function buildNode(id, depth, ancestorTitles) {
+    if (!id || visited.has(id)) return null
+    const node = tree.nodes[id]
+    if (!node) return null
+    visited.add(id)
+
+    const isRoot = id === tree.rootId || node.parentId === null
+    const title = (node.title && String(node.title).trim()) || '未命名节点'
+    const pathTitles = [...ancestorTitles, title]
+    const path = pathTitles.join(' → ')
+    const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
+    const hasValidChat = isValidDispatchChatId(rawChatId)
+    const normalizedChatId = hasValidChat ? normalizeDispatchChatId(rawChatId) : ''
+    const botName =
+      (node.botName && String(node.botName).trim()) ||
+      (isRoot && tree.rootBotName ? String(tree.rootBotName).trim() : '')
+    const isTarget = targetSet.has(id)
+    const selectable = !isTarget && hasValidChat
+    if (selectable) totalSelectableCount += 1
+
+    const rawConclusion = typeof node.conclusion === 'string' ? node.conclusion.trim() : ''
+    const hasConclusion = Boolean(rawConclusion && !PLACEHOLDER_CONCLUSION_RE.test(rawConclusion))
+    const chatClosed = Boolean(node.chatClosed)
+    const isCrossBot = Boolean(botName && targetBotName && botName !== targetBotName)
+
+    const orderedChildren = [...(node.childrenOrder || []), ...(extraChildrenByParent.get(id) || [])]
+    const children = []
+    for (const cid of orderedChildren) {
+      const childEntry = buildNode(cid, depth + 1, pathTitles)
+      if (childEntry) children.push(childEntry)
+    }
+
+    const matchesQuery =
+      !query ||
+      title.toLowerCase().includes(query) ||
+      botName.toLowerCase().includes(query) ||
+      path.toLowerCase().includes(query) ||
+      normalizedChatId.toLowerCase().includes(query)
+    const matchesOnlyChat = !onlyWithChat || hasValidChat
+    const selfMatches = matchesQuery && matchesOnlyChat
+    const hasMatchingDescendant = children.some((c) => c.visible)
+    const visible = selfMatches || hasMatchingDescendant
+    const isAncestorContextOnly = !selfMatches && hasMatchingDescendant
+
+    return {
+      node,
+      isRoot,
+      depth,
+      title,
+      path,
+      botName,
+      chatId: normalizedChatId,
+      hasValidChat,
+      isTarget,
+      selectable,
+      hasConclusion,
+      chatClosed,
+      isCrossBot,
+      children,
+      selfMatches,
+      hasMatchingDescendant,
+      visible,
+      isAncestorContextOnly
+    }
+  }
+
+  const rootEntry = buildNode(tree.rootId, 0, [])
+  if (!rootEntry) {
+    return { rows: [], totalSelectableCount: 0, expandableIds: [] }
+  }
+
+  const rows = []
+  const expandableIds = []
+
+  function flatten(entry) {
+    if (!entry.visible) return
+    const visibleChildren = entry.children.filter((c) => c.visible)
+    const hasVisibleChildren = visibleChildren.length > 0
+    if (hasVisibleChildren) {
+      expandableIds.push(entry.node.id)
+    }
+    // When searching, auto-expand every ancestor that leads to a matching descendant
+    const autoExpanded = Boolean(query && entry.hasMatchingDescendant)
+    const isExpanded = hasVisibleChildren ? autoExpanded || !collapsedSet.has(entry.node.id) : false
+
+    rows.push({
+      node: entry.node,
+      isRoot: entry.isRoot,
+      depth: entry.depth,
+      title: entry.title,
+      path: entry.path,
+      botName: entry.botName,
+      chatId: entry.chatId,
+      hasValidChat: entry.hasValidChat,
+      isTarget: entry.isTarget,
+      selectable: entry.selectable,
+      hasConclusion: entry.hasConclusion,
+      chatClosed: entry.chatClosed,
+      isCrossBot: entry.isCrossBot,
+      hasVisibleChildren,
+      isExpanded,
+      matchedSelf: entry.selfMatches,
+      isAncestorContextOnly: entry.isAncestorContextOnly
+    })
+
+    if (hasVisibleChildren && isExpanded) {
+      for (const child of visibleChildren) {
+        flatten(child)
+      }
+    }
+  }
+
+  flatten(rootEntry)
+  return { rows, totalSelectableCount, expandableIds }
+}
+
 export function resolveDispatchTarget(tree, targetNodeId) {
   if (!tree || !targetNodeId || !tree.nodes || !tree.nodes[targetNodeId]) {
     return {
@@ -691,29 +881,182 @@ export function resolveDispatchTarget(tree, targetNodeId) {
   }
 }
 
-export function buildDispatchRequestPayload(tree, targetNodeId, targetBotName) {
+export function sanitizeDispatchReferenceNodeIds(tree, excludeNodeIds, referenceNodeIds) {
+  if (!tree || !tree.nodes || !Array.isArray(referenceNodeIds) || referenceNodeIds.length === 0) {
+    return []
+  }
+  const excludeSet = new Set(Array.isArray(excludeNodeIds) ? excludeNodeIds : [excludeNodeIds])
+  const out = []
+  const seenChatIds = new Set()
+  for (const rawId of referenceNodeIds) {
+    if (typeof rawId !== 'string') continue
+    const id = rawId.trim()
+    if (!id || excludeSet.has(id)) continue
+    const node = tree.nodes[id]
+    if (!node) continue
+    const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
+    if (!isValidDispatchChatId(rawChatId)) continue
+    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    if (seenChatIds.has(cleanChatId)) continue
+    seenChatIds.add(cleanChatId)
+    out.push(id)
+    if (out.length >= MAX_DISPATCH_REF_SESSIONS) break
+  }
+  return out
+}
+
+export function buildDispatchRequestPayload(tree, targetNodeId, targetBotName, referenceNodeIds) {
   const resolved = resolveDispatchTarget(tree, targetNodeId)
   if (!resolved.ok) return resolved
   const bot = (typeof targetBotName === 'string' && targetBotName.trim()) || resolved.defaultBotName
+  const cleanRefIds = sanitizeDispatchReferenceNodeIds(tree, [resolved.node.id], referenceNodeIds)
   return {
     ok: true,
     node: resolved.node,
     body: {
       treeId: tree.id,
       nodeIds: [resolved.node.id],
-      targetBotName: bot
+      targetBotName: bot,
+      ...(cleanRefIds.length > 0 ? { referenceNodeIds: cleanRefIds } : {})
     }
+  }
+}
+
+export function renderDispatchReferenceTree(doc, container, rows, options = {}) {
+  container.innerHTML = ''
+  const selectedSet =
+    options.selectedIds instanceof Set
+      ? options.selectedIds
+      : new Set(Array.isArray(options.selectedIds) ? options.selectedIds : [])
+  const totalSelectableCount =
+    typeof options.totalSelectableCount === 'number' ? options.totalSelectableCount : 0
+  const hasFilter = Boolean((options.query && String(options.query).trim()) || options.onlyWithChat)
+
+  if (!rows || rows.length === 0) {
+    const empty = doc.createElement('div')
+    empty.className = 'mv-dispatch-ref-empty'
+    empty.textContent = hasFilter
+      ? '没有匹配当前筛选条件的节点，可清空搜索词或取消「仅看有会话」'
+      : '当前脉络暂无可附带的其他节点会话'
+    container.appendChild(empty)
+    return
+  }
+
+  for (const row of rows) {
+    const item = doc.createElement('div')
+    const classes = ['mv-ref-tree-row']
+    if (row.isTarget) classes.push('is-current')
+    else if (!row.hasValidChat) classes.push('is-no-chat')
+    if (row.isAncestorContextOnly) classes.push('is-ancestor-only')
+    if (selectedSet.has(row.node.id)) classes.push('is-selected')
+    item.className = classes.join(' ')
+    item.dataset.nodeId = row.node.id
+    item.dataset.depth = String(row.depth)
+    item.style.paddingLeft = `${8 + row.depth * 16}px`
+    if (typeof item.setAttribute === 'function') {
+      item.setAttribute('role', 'treeitem')
+      if (row.hasVisibleChildren) {
+        item.setAttribute('aria-expanded', String(row.isExpanded))
+      }
+    }
+
+    if (row.hasVisibleChildren) {
+      const toggleBtn = doc.createElement('button')
+      toggleBtn.type = 'button'
+      toggleBtn.className = 'mv-ref-tree-toggle'
+      toggleBtn.dataset.toggleNodeId = row.node.id
+      toggleBtn.textContent = row.isExpanded ? '▾' : '▸'
+      toggleBtn.title = row.isExpanded ? '收起子节点' : '展开子节点'
+      item.appendChild(toggleBtn)
+    } else {
+      const spacer = doc.createElement('span')
+      spacer.className = 'mv-ref-tree-spacer'
+      spacer.textContent = ''
+      item.appendChild(spacer)
+    }
+
+    const chk = doc.createElement('input')
+    chk.type = 'checkbox'
+    chk.className = 'mv-ref-tree-checkbox'
+    chk.dataset.refNodeId = row.node.id
+    chk.checked = selectedSet.has(row.node.id)
+    chk.disabled = !row.selectable
+    item.appendChild(chk)
+
+    const roleMeta = getRoleMeta(row.node.role, row.isRoot)
+    const main = doc.createElement('div')
+    main.className = 'mv-ref-tree-main'
+    main.title = row.path
+
+    const iconSpan = doc.createElement('span')
+    iconSpan.className = 'mv-ref-tree-role-icon'
+    iconSpan.textContent = roleMeta.icon
+    main.appendChild(iconSpan)
+
+    const titleSpan = doc.createElement('span')
+    titleSpan.className = 'mv-ref-tree-title'
+    titleSpan.textContent = row.title
+    main.appendChild(titleSpan)
+    item.appendChild(main)
+
+    const badges = doc.createElement('div')
+    badges.className = 'mv-ref-tree-badges'
+    if (row.isTarget) {
+      const curBadge = doc.createElement('span')
+      curBadge.className = 'mv-ref-badge is-current'
+      curBadge.textContent = '当前'
+      badges.appendChild(curBadge)
+    } else if (!row.hasValidChat) {
+      const noChatBadge = doc.createElement('span')
+      noChatBadge.className = 'mv-ref-badge is-no-chat'
+      noChatBadge.textContent = '无会话'
+      badges.appendChild(noChatBadge)
+    } else {
+      if (row.botName) {
+        const botBadge = doc.createElement('span')
+        botBadge.className = row.isCrossBot ? 'mv-ref-badge is-bot is-cross-bot' : 'mv-ref-badge is-bot'
+        botBadge.textContent = row.isCrossBot ? `跨Bot·${row.botName}` : row.botName
+        botBadge.title = row.isCrossBot ? `跨 Bot 会话：${row.botName}` : `所属 Bot：${row.botName}`
+        badges.appendChild(botBadge)
+      }
+      const statusBadge = doc.createElement('span')
+      statusBadge.className = row.chatClosed ? 'mv-ref-badge is-closed' : 'mv-ref-badge is-open'
+      statusBadge.textContent = row.chatClosed ? '已关闭' : '打开中'
+      badges.appendChild(statusBadge)
+      if (row.hasConclusion) {
+        const concBadge = doc.createElement('span')
+        concBadge.className = 'mv-ref-badge is-has-conclusion'
+        concBadge.textContent = '已含定论'
+        badges.appendChild(concBadge)
+      }
+    }
+    item.appendChild(badges)
+    container.appendChild(item)
+  }
+
+  if (totalSelectableCount === 0 && !hasFilter) {
+    const hint = doc.createElement('div')
+    hint.className = 'mv-dispatch-ref-footnote'
+    hint.textContent = '当前暂无其他带有效会话的节点可勾选（派发或绑定主线聊窗后即可作为参考附带）'
+    container.appendChild(hint)
   }
 }
 
 export function createDispatchModalElements(doc, tree, targetNodes, defaultBotName) {
   const isSingle = targetNodes.length === 1
   const primaryNode = targetNodes[0]
+  const targetNodeIds = targetNodes.map((n) => n.id)
+  const fallbackBot = defaultBotName || tree.rootBotName || ''
 
   const wrap = doc.createElement('div')
-  wrap.style.display = 'flex'
-  wrap.style.flexDirection = 'column'
-  wrap.style.gap = '12px'
+  wrap.className = 'mv-dispatch-grid'
+
+  // Left Column (~52%): compact target + bot selector on top, full-height reference session tree below
+  const leftCol = doc.createElement('div')
+  leftCol.className = 'mv-dispatch-col-left'
+
+  const topCompact = doc.createElement('div')
+  topCompact.className = 'mv-dispatch-top-compact'
 
   const targetField = doc.createElement('div')
   targetField.className = 'mv-field'
@@ -732,7 +1075,7 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
       `<div class="mv-dispatch-target-head">` +
       `<span class="mv-role-pill ${nodeRoleMeta.badgeClass}">${nodeRoleMeta.icon} ${nodeRoleMeta.shortLabel}</span>` +
       `<span>${escapeHtml(node.title)}</span></div>` +
-      (node.prompt ? `<div class="mv-muted">${escapeHtml(node.prompt)}</div>` : '')
+      (node.prompt ? `<div class="mv-muted mv-dispatch-target-prompt">${escapeHtml(node.prompt)}</div>` : '')
     targetList.appendChild(card)
   }
   targetField.appendChild(targetList)
@@ -742,25 +1085,149 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   botField.innerHTML = `<label class="mv-label">派发目标 Bot（默认继承主线，支持跨 Bot 派发）</label>`
   const botSelect = doc.createElement('select')
   botSelect.className = 'mv-select'
-  const fallbackBot = defaultBotName || tree.rootBotName || ''
   botSelect.innerHTML = `<option value="${escapeHtml(fallbackBot)}">${escapeHtml(fallbackBot)}${
     fallbackBot === tree.rootBotName ? '（主线默认）' : ''
   }</option>`
   botField.appendChild(botSelect)
 
+  const botHint = doc.createElement('div')
+  botHint.className = 'mv-dispatch-bot-hint'
+  botHint.hidden = true
+  botField.appendChild(botHint)
+
+  topCompact.append(targetField, botField)
+
+  // Reference sessions tree panel (full height in left column)
+  const refPanel = doc.createElement('div')
+  refPanel.className = 'mv-dispatch-ref-panel'
+
+  const refHead = doc.createElement('div')
+  refHead.className = 'mv-dispatch-ref-head'
+  const refTitleWrap = doc.createElement('div')
+  refTitleWrap.className = 'mv-dispatch-ref-title-wrap'
+  const refTitle = doc.createElement('label')
+  refTitle.className = 'mv-label'
+  refTitle.textContent = '📎 附带参考会话（按父子层级多选，可选）'
+  refTitleWrap.appendChild(refTitle)
+
+  const refCountPill = doc.createElement('span')
+  refCountPill.className = 'mv-pill mv-pill-muted mv-dispatch-ref-count'
+  refCountPill.textContent = `0 / ${MAX_DISPATCH_REF_SESSIONS}`
+  refHead.append(refTitleWrap, refCountPill)
+
+  const refToolbar = doc.createElement('div')
+  refToolbar.className = 'mv-dispatch-ref-toolbar'
+
+  const refSearchInput = doc.createElement('input')
+  refSearchInput.type = 'search'
+  refSearchInput.className = 'mv-input mv-dispatch-ref-search'
+  refSearchInput.placeholder = '搜索节点标题、Bot 或路径…'
+  refSearchInput.autocomplete = 'off'
+
+  const refControls = doc.createElement('div')
+  refControls.className = 'mv-dispatch-ref-controls'
+
+  const onlyChatLabel = doc.createElement('label')
+  onlyChatLabel.className = 'mv-dispatch-ref-filter'
+  const onlyChatCheckbox = doc.createElement('input')
+  onlyChatCheckbox.type = 'checkbox'
+  onlyChatCheckbox.className = 'mv-ref-only-chat-chk'
+  const onlyChatSpan = doc.createElement('span')
+  onlyChatSpan.textContent = '仅看有会话'
+  onlyChatLabel.append(onlyChatCheckbox, onlyChatSpan)
+
+  const refActionsRight = doc.createElement('div')
+  refActionsRight.className = 'mv-dispatch-ref-actions'
+
+  const btnExpandToggle = doc.createElement('button')
+  btnExpandToggle.type = 'button'
+  btnExpandToggle.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnExpandToggle.textContent = '全部收起'
+
+  const btnClearRefs = doc.createElement('button')
+  btnClearRefs.type = 'button'
+  btnClearRefs.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnClearRefs.textContent = '清空'
+  btnClearRefs.disabled = true
+
+  refActionsRight.append(btnExpandToggle, btnClearRefs)
+  refControls.append(onlyChatLabel, refActionsRight)
+  refToolbar.append(refSearchInput, refControls)
+
+  const refChipsBar = doc.createElement('div')
+  refChipsBar.className = 'mv-dispatch-ref-chips'
+  refChipsBar.hidden = true
+
+  const refTreeBox = doc.createElement('div')
+  refTreeBox.className = 'mv-dispatch-ref-tree'
+  if (typeof refTreeBox.setAttribute === 'function') {
+    refTreeBox.setAttribute('role', 'tree')
+    refTreeBox.setAttribute('aria-label', '附带参考会话层级树')
+  }
+
+  const initialTreeData = buildDispatchReferenceTreeRows(tree, {
+    targetNodeIds,
+    targetBotName: fallbackBot
+  })
+  renderDispatchReferenceTree(doc, refTreeBox, initialTreeData.rows, {
+    selectedIds: new Set(),
+    totalSelectableCount: initialTreeData.totalSelectableCount
+  })
+  if (initialTreeData.expandableIds.length === 0) {
+    btnExpandToggle.disabled = true
+  }
+
+  refPanel.append(refHead, refToolbar, refChipsBar, refTreeBox)
+  leftCol.append(topCompact, refPanel)
+
+  // Right Column (~48%): full-height context preview
+  const rightCol = doc.createElement('div')
+  rightCol.className = 'mv-dispatch-col-right'
+
   const previewField = doc.createElement('div')
-  previewField.className = 'mv-field'
-  previewField.innerHTML = `<label class="mv-label">${
-    isSingle ? '自动拼接的「前情提要」预览' : '自动拼接的「前情提要」预览（首张新建分叉）'
-  }</label>`
+  previewField.className = 'mv-field mv-dispatch-preview-field'
+
+  const previewHead = doc.createElement('div')
+  previewHead.className = 'mv-dispatch-preview-head'
+  const previewLabel = doc.createElement('label')
+  previewLabel.className = 'mv-label'
+  previewLabel.textContent = isSingle
+    ? '自动拼接的「前情提要」预览'
+    : '自动拼接的「前情提要」预览（首张新建分叉）'
+  const previewStats = doc.createElement('span')
+  previewStats.className = 'mv-dispatch-preview-stats'
+  previewStats.textContent = '0 字 · 附带 0 个会话'
+  previewHead.append(previewLabel, previewStats)
+
   const previewBox = doc.createElement('div')
   previewBox.className = 'mv-preview-box'
   previewBox.textContent = '正在生成前情提要预览…'
-  previewField.appendChild(previewBox)
+  previewField.append(previewHead, previewBox)
+  rightCol.appendChild(previewField)
 
-  wrap.append(targetField, botField, previewField)
+  wrap.append(leftCol, rightCol)
 
-  return { wrap, targetField, botField, botSelect, previewField, previewBox, primaryNode }
+  return {
+    wrap,
+    leftCol,
+    rightCol,
+    targetField,
+    botField,
+    botSelect,
+    botHint,
+    refPanel,
+    refCountPill,
+    refSearchInput,
+    onlyChatCheckbox,
+    btnExpandToggle,
+    btnClearRefs,
+    refChipsBar,
+    refTreeBox,
+    previewField,
+    previewStats,
+    previewBox,
+    primaryNode
+  }
 }
 
 function byId(id) {
@@ -3523,7 +3990,7 @@ function closeModal() {
     }
   }
   dom.modalBackdrop.hidden = true
-  dom.modalDialog.classList.remove('is-wide')
+  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide')
   dom.modalDialog.innerHTML = ''
 }
 
@@ -3540,7 +4007,7 @@ function openModal(title, bodyNode, footerNodes) {
       // ignore
     }
   }
-  dom.modalDialog.classList.remove('is-wide')
+  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide')
   dom.modalDialog.innerHTML = ''
 
   const head = document.createElement('div')
@@ -4473,27 +4940,262 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   const isSingle = targetNodes.length === 1
   const fixedNodeIds = targetNodes.map((n) => n.id)
   const fallbackBot = defaultBotName || latestTree.rootBotName
-  const { wrap, botSelect, previewBox, primaryNode } = createDispatchModalElements(
-    document,
-    latestTree,
-    targetNodes,
-    fallbackBot
-  )
+  const {
+    wrap,
+    botSelect,
+    botHint,
+    refCountPill,
+    refSearchInput,
+    onlyChatCheckbox,
+    btnExpandToggle,
+    btnClearRefs,
+    refChipsBar,
+    refTreeBox,
+    previewStats,
+    previewBox,
+    primaryNode
+  } = createDispatchModalElements(document, latestTree, targetNodes, fallbackBot)
+
+  // Always start blank on every modal open (zero pre-selection)
+  const selectedRefIds = []
+  const collapsedIds = new Set()
+  let searchQuery = ''
+  let onlyWithChat = false
+  let loadedBots = Array.isArray(state.botsCache) ? [...state.botsCache] : []
+  let previewSeq = 0
+  let modalClosed = false
+  let lastExpandableIds = []
+
+  const getCurrentTargetBot = () => botSelect.value || fallbackBot
+
+  const updateBotHint = () => {
+    const selectedName = getCurrentTargetBot()
+    const botMeta = loadedBots.find((b) => b.name === selectedName)
+    const agent = botMeta && typeof botMeta.agent === 'string' ? botMeta.agent.trim() : ''
+    if (isNonCliReferenceBotAgent(agent)) {
+      botHint.textContent = `💡 提示：该 Bot（${agent}）可能不支持自动命令行读取参考会话。`
+      botHint.hidden = false
+    } else {
+      botHint.textContent = ''
+      botHint.hidden = true
+    }
+  }
+
+  const getToggleTargetIds = (expandableIds) => {
+    const nonRoot = expandableIds.filter((id) => id !== latestTree.rootId)
+    return nonRoot.length > 0 ? nonRoot : expandableIds
+  }
+
+  const syncRefHeaderAndChips = () => {
+    const count = selectedRefIds.length
+    refCountPill.textContent = `${count} / ${MAX_DISPATCH_REF_SESSIONS}`
+    refCountPill.className =
+      count >= MAX_DISPATCH_REF_SESSIONS
+        ? 'mv-pill mv-dispatch-ref-count is-limit'
+        : count > 0
+          ? 'mv-pill mv-dispatch-ref-count is-active'
+          : 'mv-pill mv-pill-muted mv-dispatch-ref-count'
+    btnClearRefs.disabled = count === 0
+
+    refChipsBar.innerHTML = ''
+    refChipsBar.hidden = count === 0
+    for (const refId of selectedRefIds) {
+      const refNode = latestTree.nodes[refId]
+      if (!refNode) continue
+      const chip = document.createElement('span')
+      chip.className = 'mv-ref-chip'
+      chip.dataset.refNodeId = refId
+      const chipText = document.createElement('span')
+      chipText.className = 'mv-ref-chip-label'
+      chipText.textContent = refNode.title
+      chipText.title = refNode.title
+      const removeBtn = document.createElement('button')
+      removeBtn.type = 'button'
+      removeBtn.className = 'mv-ref-chip-remove'
+      removeBtn.dataset.removeRefNodeId = refId
+      removeBtn.textContent = '×'
+      removeBtn.title = `移除参考会话「${refNode.title}」`
+      removeBtn.setAttribute('aria-label', `移除参考会话 ${refNode.title}`)
+      chip.append(chipText, removeBtn)
+      refChipsBar.appendChild(chip)
+    }
+  }
+
+  const syncRefTree = () => {
+    const treeData = buildDispatchReferenceTreeRows(latestTree, {
+      targetNodeIds: fixedNodeIds,
+      query: searchQuery,
+      onlyWithChat,
+      collapsedIds,
+      selectedIds: new Set(selectedRefIds),
+      targetBotName: getCurrentTargetBot()
+    })
+    lastExpandableIds = treeData.expandableIds
+    renderDispatchReferenceTree(document, refTreeBox, treeData.rows, {
+      selectedIds: new Set(selectedRefIds),
+      totalSelectableCount: treeData.totalSelectableCount,
+      query: searchQuery,
+      onlyWithChat
+    })
+
+    const toggleTargets = getToggleTargetIds(lastExpandableIds)
+    const hasSearch = Boolean(searchQuery.trim())
+    btnExpandToggle.disabled = toggleTargets.length === 0 || hasSearch
+    const anyCollapsed =
+      collapsedIds.has(latestTree.rootId) || toggleTargets.some((id) => collapsedIds.has(id))
+    btnExpandToggle.textContent = anyCollapsed ? '全部展开' : '全部收起'
+  }
 
   const updatePreview = async () => {
+    const mySeq = ++previewSeq
+    const refSnapshot = [...selectedRefIds]
+    const targetBot = getCurrentTargetBot()
     try {
       const p = await apiRequest('/api/dispatch/preview', {
         body: {
           treeId: latestTree.id,
           nodeId: primaryNode.id,
-          targetBotName: botSelect.value || fallbackBot
+          targetBotName: targetBot,
+          ...(refSnapshot.length > 0 ? { referenceNodeIds: refSnapshot } : {})
         }
       })
-      previewBox.textContent = `标题：${p.subject}\n\n${p.body}`
+      if (modalClosed || mySeq !== previewSeq) return
+      const fullPreview = `标题：${p.subject}\n\n${p.body}`
+      previewBox.textContent = fullPreview
+      previewStats.textContent = `${fullPreview.length} 字 · 附带 ${refSnapshot.length} 个会话`
     } catch (err) {
+      if (modalClosed || mySeq !== previewSeq) return
       previewBox.textContent = `预览生成失败：${err.message}`
+      previewStats.textContent = `0 字 · 附带 ${refSnapshot.length} 个会话`
     }
   }
+
+  const toggleRefSelection = (refNodeId, desiredChecked) => {
+    const existingIdx = selectedRefIds.indexOf(refNodeId)
+    const shouldCheck = typeof desiredChecked === 'boolean' ? desiredChecked : existingIdx < 0
+
+    if (!shouldCheck) {
+      if (existingIdx >= 0) {
+        selectedRefIds.splice(existingIdx, 1)
+        syncRefHeaderAndChips()
+        syncRefTree()
+        void updatePreview()
+      }
+      return
+    }
+
+    if (existingIdx >= 0) return
+
+    const refNode = latestTree.nodes[refNodeId]
+    const rawChatId = getDispatchNodeEffectiveChatId(latestTree, refNode)
+    if (!refNode || fixedNodeIds.includes(refNodeId) || !isValidDispatchChatId(rawChatId)) {
+      syncRefTree()
+      return
+    }
+
+    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    const duplicateNodeId = selectedRefIds.find((id) => {
+      const n = latestTree.nodes[id]
+      const cid = getDispatchNodeEffectiveChatId(latestTree, n)
+      return isValidDispatchChatId(cid) && normalizeDispatchChatId(cid) === cleanChatId
+    })
+    if (duplicateNodeId) {
+      const dupTitle = latestTree.nodes[duplicateNodeId]?.title || '已选节点'
+      showToast(`该会话已通过「${dupTitle}」附带，无需重复选择`)
+      syncRefTree()
+      return
+    }
+
+    if (selectedRefIds.length >= MAX_DISPATCH_REF_SESSIONS) {
+      showToast(`最多附带 ${MAX_DISPATCH_REF_SESSIONS} 个参考会话`, true)
+      syncRefTree()
+      return
+    }
+
+    selectedRefIds.push(refNodeId)
+    syncRefHeaderAndChips()
+    syncRefTree()
+    void updatePreview()
+  }
+
+  refTreeBox.addEventListener('click', (e) => {
+    const toggleBtn = e.target.closest?.('button.mv-ref-tree-toggle')
+    if (toggleBtn) {
+      e.stopPropagation()
+      const toggleId = toggleBtn.dataset.toggleNodeId
+      if (!toggleId) return
+      if (collapsedIds.has(toggleId)) collapsedIds.delete(toggleId)
+      else collapsedIds.add(toggleId)
+      syncRefTree()
+      return
+    }
+
+    if (e.target.closest?.('input.mv-ref-tree-checkbox')) {
+      return
+    }
+
+    const row = e.target.closest?.('.mv-ref-tree-row')
+    if (!row) return
+    const refId = row.dataset.nodeId
+    if (!refId) return
+    const chk = row.querySelector('input.mv-ref-tree-checkbox')
+    if (!chk || chk.disabled) return
+    toggleRefSelection(refId, !chk.checked)
+  })
+
+  refTreeBox.addEventListener('change', (e) => {
+    const chk = e.target.closest?.('input.mv-ref-tree-checkbox')
+    if (!chk || chk.disabled) return
+    const refId = chk.dataset.refNodeId
+    if (!refId) return
+    toggleRefSelection(refId, chk.checked)
+  })
+
+  refChipsBar.addEventListener('click', (e) => {
+    const removeBtn = e.target.closest?.('button.mv-ref-chip-remove')
+    if (!removeBtn) return
+    const refId = removeBtn.dataset.removeRefNodeId
+    if (refId) toggleRefSelection(refId, false)
+  })
+
+  refSearchInput.addEventListener('input', () => {
+    searchQuery = refSearchInput.value || ''
+    syncRefTree()
+  })
+
+  onlyChatCheckbox.addEventListener('change', () => {
+    onlyWithChat = Boolean(onlyChatCheckbox.checked)
+    syncRefTree()
+  })
+
+  btnExpandToggle.addEventListener('click', () => {
+    const toggleTargets = getToggleTargetIds(lastExpandableIds)
+    if (toggleTargets.length === 0) return
+    const anyCollapsed =
+      collapsedIds.has(latestTree.rootId) || toggleTargets.some((id) => collapsedIds.has(id))
+    if (anyCollapsed) {
+      collapsedIds.clear()
+    } else {
+      for (const id of toggleTargets) {
+        collapsedIds.add(id)
+      }
+    }
+    syncRefTree()
+  })
+
+  btnClearRefs.addEventListener('click', () => {
+    if (selectedRefIds.length === 0) return
+    selectedRefIds.length = 0
+    syncRefHeaderAndChips()
+    syncRefTree()
+    void updatePreview()
+  })
+
+  botSelect.addEventListener('change', () => {
+    updateBotHint()
+    syncRefTree()
+    void updatePreview()
+  })
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -4510,12 +5212,22 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     btnSend.textContent =
       fixedNodeIds.length > 1 ? `⏳ 正在顺序派发 ${fixedNodeIds.length} 个子聊窗…` : '派发中…'
     try {
-      const targetBot = botSelect.value || fallbackBot
+      const targetBot = getCurrentTargetBot()
+      const attachedRefIds = sanitizeDispatchReferenceNodeIds(
+        latestTree,
+        fixedNodeIds,
+        selectedRefIds
+      )
       const payload = isSingle
-        ? buildDispatchRequestPayload(latestTree, primaryNode.id, targetBot)
+        ? buildDispatchRequestPayload(latestTree, primaryNode.id, targetBot, attachedRefIds)
         : {
             ok: true,
-            body: { treeId: latestTree.id, nodeIds: fixedNodeIds, targetBotName: targetBot }
+            body: {
+              treeId: latestTree.id,
+              nodeIds: fixedNodeIds,
+              targetBotName: targetBot,
+              ...(attachedRefIds.length > 0 ? { referenceNodeIds: attachedRefIds } : {})
+            }
           }
       if (!payload.ok) {
         showToast(payload.message, true)
@@ -4528,11 +5240,13 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       const okCount = res.results.filter((r) => r.ok).length
       const failItems = res.results.filter((r) => !r.ok)
       closeModal()
+      const refSuffix =
+        attachedRefIds.length > 0 ? `（附带 ${attachedRefIds.length} 个参考会话）` : ''
       if (failItems.length === 0) {
         showToast(
           isSingle
-            ? `🚀 已派发「${primaryNode.title}」给「${targetBot}」`
-            : `🚀 已派发 ${okCount} 个子聊窗给「${targetBot}」`
+            ? `🚀 已派发「${primaryNode.title}」给「${targetBot}」${refSuffix}`
+            : `🚀 已派发 ${okCount} 个子聊窗给「${targetBot}」${refSuffix}`
         )
       } else if (isSingle) {
         showToast(`派发失败：${failItems[0].error || '未知错误'}`, true)
@@ -4551,22 +5265,34 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     wrap,
     [btnCancel, btnSend]
   )
+  dom.modalDialog.classList.add('is-dispatch-wide')
+  activeModalCleanup = () => {
+    modalClosed = true
+    previewSeq += 1
+  }
+
+  syncRefHeaderAndChips()
+  syncRefTree()
+  updateBotHint()
   void updatePreview()
 
   const bots = await ensureBotsLoaded()
-  if (bots.length > 0) {
-    const preferredBot = bots.some((b) => b.name === fallbackBot)
+  if (modalClosed) return
+  loadedBots = Array.isArray(bots) ? bots : []
+  if (loadedBots.length > 0) {
+    const preferredBot = loadedBots.some((b) => b.name === fallbackBot)
       ? fallbackBot
       : latestTree.rootBotName
     botSelect.innerHTML = ''
-    for (const b of bots) {
+    for (const b of loadedBots) {
       const opt = document.createElement('option')
       opt.value = b.name
       opt.textContent = b.name === latestTree.rootBotName ? `${b.name}（主线默认）` : b.name
       if (b.name === preferredBot) opt.selected = true
       botSelect.appendChild(opt)
     }
-    botSelect.addEventListener('change', () => void updatePreview())
+    updateBotHint()
+    syncRefTree()
     void updatePreview()
   }
 }

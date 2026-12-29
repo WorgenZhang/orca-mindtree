@@ -23,7 +23,7 @@ import {
   OPTION_EXTRACT_MESSAGE_MAX_CHARS
 } from './core/distill.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
-import { buildDispatchPayload } from './core/prompts.ts'
+import { buildDispatchPayload, resolveDispatchReferenceNodes } from './core/prompts.ts'
 import {
   applyAutoDistillResult,
   applyChatStatusRefresh,
@@ -1472,7 +1472,12 @@ export function registerWorkerHandlers(
     return toCleanJson(freshResult)
   }
 
-  async function dispatchNodes(treeId: string, nodeIds: string[], targetBotName: string) {
+  async function dispatchNodes(
+    treeId: string,
+    nodeIds: string[],
+    targetBotName: string,
+    referenceNodeIds?: string[]
+  ) {
     const settings = await readSettings(orca)
     const state = await loadStoredState(orca, settings)
     const treeIdx = state.trees.findIndex((t) => t.id === treeId)
@@ -1487,6 +1492,9 @@ export function registerWorkerHandlers(
     }
 
     const validNodeIds = nodeIds.filter((id) => Boolean(baseTree.nodes[id]) && id !== baseTree.rootId)
+    const rawRefIds = Array.isArray(referenceNodeIds)
+      ? referenceNodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined
 
     // Group dispatches by target bot: same-Bot sends run strictly serially to prevent
     // concurrent `sendToNewChat` `beforeIds` snapshot races and chatId cross-binding;
@@ -1501,17 +1509,23 @@ export function registerWorkerHandlers(
     }
 
     const resultByNodeId = new Map<string, DispatchNodeResult>()
+    const resolvedRefIdsByNodeId = new Map<string, string[]>()
     await Promise.all(
       Array.from(groupsByBot.entries()).map(([bot, idsForBot]) =>
         enqueueForBot(bot, async () => {
           for (const nodeId of idsForBot) {
             try {
-              const payload = buildDispatchPayload(baseTree, nodeId, bot)
+              const resolvedRefs = resolveDispatchReferenceNodes(baseTree, nodeId, rawRefIds)
+              const effectiveRefIds = resolvedRefs.map((ref) => ref.node.id)
+              const payload = buildDispatchPayload(baseTree, nodeId, bot, effectiveRefIds)
               const res = await cli.sendToNewChat(bot, payload.subject, payload.body)
               if (!res.chatId || !isValidChatId(res.chatId)) {
                 throw new Error(
                   `已发送派发消息，但未获取到有效聊窗 ID（收到：${String(res.chatId ?? '空')}）`
                 )
+              }
+              if (effectiveRefIds.length > 0) {
+                resolvedRefIdsByNodeId.set(nodeId, effectiveRefIds)
               }
               resultByNodeId.set(nodeId, {
                 nodeId,
@@ -1551,11 +1565,15 @@ export function registerWorkerHandlers(
       if (!item.ok) continue
       const node = updatedTree.nodes[item.nodeId]
       if (!node) continue
+      const attachedRefIds = resolvedRefIdsByNodeId.get(item.nodeId)
       updatedTree = markNodeDispatched(updatedTree, item.nodeId, {
         botName: item.botName,
         chatId: item.chatId,
         chatTitle: item.chatTitle || node.title,
-        dispatchedAt: now
+        dispatchedAt: now,
+        ...(attachedRefIds && attachedRefIds.length > 0
+          ? { dispatchRefNodeIds: attachedRefIds }
+          : {})
       })
     }
 
@@ -2529,8 +2547,8 @@ export function registerWorkerHandlers(
       splitBranches(treeId, sourceText)
     ),
     orca.panels.handle('mindtree.extractParentOptions', (input) => extractParentOptions(input)),
-    orca.panels.handle('mindtree.dispatchNodes', ({ treeId, nodeIds, targetBotName }) =>
-      dispatchNodes(treeId, nodeIds, targetBotName)
+    orca.panels.handle('mindtree.dispatchNodes', ({ treeId, nodeIds, targetBotName, referenceNodeIds }) =>
+      dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
     ),
     orca.panels.handle('mindtree.refreshChatting', (input) => refreshChatting(input?.treeId)),
     orca.panels.handle('mindtree.distillConclusion', ({ treeId, nodeId }) =>

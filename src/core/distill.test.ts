@@ -11,9 +11,11 @@ import {
   isSupersededHistoricalEntry,
   mergeDistilledConclusions,
   normalizeDistilledConclusion,
+  sanitizeChatHistoryMessage,
   trimSentenceCleanly
 } from './distill.ts'
 import { distillConclusionHeuristic } from './heuristics.ts'
+import { buildDispatchPayload } from './prompts.ts'
 import { addChildNode, createTree, decideNode, rejectNode } from './tree.ts'
 
 const LABELED_LINE_RE = /^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/
@@ -1465,4 +1467,60 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     assert.ok(!localRoot.includes('二级汇总完成'), 'L2 已定案中间层绝不重复累加')
     assert.ok(!localRoot.includes('远端代理草案'), '已否决分支内部节点绝不穿透')
   })
+
+  test('自动提炼防串味：sanitizeChatHistoryMessage 彻底剥离「## 📎 附带参考会话」区块且保留原有「已有已锁定定论」与任务正文规则', () => {
+    let tree = createTree({
+      title: '消息网关升级主线',
+      rootBotName: '架构助手',
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 100
+    })
+    const locked = addChildNode(tree, tree.rootId, {
+      id: 'n_locked',
+      role: 'decision',
+      title: '传输协议选型',
+      now: 110
+    })
+    tree = decideNode(locked.tree, 'n_locked', '1. 方案：统一采用 SSE 单向推送并支持断线补发。', 120)
+
+    const refNode = addChildNode(tree, tree.rootId, {
+      id: 'n_ref',
+      role: 'explore',
+      title: '历史压测排查记录',
+      now: 130
+    })
+    tree = refNode.tree
+    tree.nodes['n_ref'].chatId = '99999999-9999-4999-8999-999999999999'
+    tree.nodes['n_ref'].botName = '性能专家Bot'
+    tree.nodes['n_ref'].chatClosed = true
+
+    const cur = addChildNode(tree, tree.rootId, {
+      id: 'n_cur',
+      role: 'implement',
+      title: '落地心跳保活机制',
+      prompt: '每隔 25 秒发送注释帧防止代理断连',
+      now: 140
+    })
+    tree = cur.tree
+
+    const dispatchPayload = buildDispatchPayload(tree, 'n_cur', '后端助手', ['n_ref', tree.rootId])
+    const wrappedTransportMsg = [
+      '──── From: plugin:mindtree (chat) ────',
+      `Subject: ${dispatchPayload.subject}`,
+      '',
+      dispatchPayload.body
+    ].join('\n')
+
+    const sanitized = sanitizeChatHistoryMessage('user', wrappedTransportMsg)
+    assert.ok(sanitized.includes('落地心跳保活机制'), '必须完整保留本次分叉任务正文')
+    assert.ok(sanitized.includes('每隔 25 秒发送注释帧防止代理断连'), '必须保留任务说明')
+    assert.ok(!sanitized.includes('已有已锁定定论'), '原有「已有已锁定定论」剥离规则必须继续生效')
+    assert.ok(!sanitized.includes('SSE 单向推送'), '已锁定定论正文不应泄漏')
+    assert.ok(!sanitized.includes('附带参考会话'), '必须彻底剥离「## 📎 附带参考会话」标题')
+    assert.ok(!sanitized.includes('历史压测排查记录'), '附带参考节点标题绝不能串味进入提炼上下文')
+    assert.ok(!sanitized.includes('orca_session_id:99999999'), '附带会话 ID 必须被剥离')
+    assert.ok(!sanitized.includes('orca agent read'), '读取指引命令必须被剥离')
+    assert.ok(!sanitized.includes('期望回复方式'), '原有「期望回复方式」剥离规则必须继续生效')
+  })
 })
+

@@ -90,7 +90,8 @@ export interface MainViewBackend {
   dispatchNodes(
     treeId: string,
     nodeIds: string[],
-    targetBotName: string
+    targetBotName: string,
+    referenceNodeIds?: string[]
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
   refreshChatting(treeId?: string): Promise<{
     tree?: MindTree
@@ -1128,13 +1129,16 @@ export async function startMainViewServer(
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const targetBotName =
           typeof body.targetBotName === 'string' ? body.targetBotName : undefined
+        const referenceNodeIds = Array.isArray(body.referenceNodeIds)
+          ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
+          : undefined
         const current = await backend.loadState()
         const tree = current.trees.find((t) => t.id === treeId)
         if (!tree) {
           sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
           return
         }
-        const payload = buildDispatchPayload(tree, nodeId, targetBotName)
+        const payload = buildDispatchPayload(tree, nodeId, targetBotName, referenceNodeIds)
         sendJson(res, 200, { ok: true, ...payload })
         return
       }
@@ -1146,7 +1150,10 @@ export async function startMainViewServer(
           ? body.nodeIds.filter((id): id is string => typeof id === 'string')
           : []
         const targetBotName = typeof body.targetBotName === 'string' ? body.targetBotName : ''
-        const result = await backend.dispatchNodes(treeId, nodeIds, targetBotName)
+        const referenceNodeIds = Array.isArray(body.referenceNodeIds)
+          ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
+          : undefined
+        const result = await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return

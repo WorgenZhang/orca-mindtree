@@ -8,6 +8,8 @@ import { sanitizeChatHistoryMessage } from './core/distill.ts'
 import {
   BRANCH_ROLE_ORDER,
   getRoleMeta,
+  isValidChatId,
+  normalizeChatId,
   ROLE_META,
   type BotChatInfo,
   type BotInfo,
@@ -153,32 +155,7 @@ export function buildAugmentedEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   }
 }
 
-const INVALID_CHAT_ID_PREFIX_RE =
-  /^(?:new$|msg_|task_|run_|ctx_|term_|bot:|dispatch:|run:|plugin:|@)/i
-
-export function normalizeChatId(raw: string): string {
-  let clean = raw.trim()
-  if (clean.startsWith('chat:')) clean = clean.slice('chat:'.length)
-  if (clean.startsWith('orca_session_id:')) clean = clean.slice('orca_session_id:'.length)
-  return clean
-}
-
-/**
- * Validates that a candidate string represents a real Orca bot chat ID rather than
- * an orchestration message ID (`msg_...`), task/run/dispatch ID, bot handle, or `new`.
- */
-export function isValidChatId(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false
-  const trimmed = raw.trim()
-  if (!trimmed || /\s/.test(trimmed) || INVALID_CHAT_ID_PREFIX_RE.test(trimmed)) {
-    return false
-  }
-  const normalized = normalizeChatId(trimmed)
-  if (!normalized || /\s/.test(normalized) || INVALID_CHAT_ID_PREFIX_RE.test(normalized)) {
-    return false
-  }
-  return true
-}
+export { isValidChatId, normalizeChatId }
 
 export function stripChatSenderPrefix(title: string): string {
   return title.trim().replace(/^plugin:[^:\s]+:\s*/i, '').trim()
