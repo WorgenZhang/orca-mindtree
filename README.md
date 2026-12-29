@@ -88,7 +88,7 @@
 3. 也可以直接用终端一条命令安装（无需等待市场索引刷新，立即可用）：
 
 ```bash
-# 从 GitHub 仓库安装最新正式版标签（v0.1.3）
+# 从 GitHub 仓库安装最新正式版标签（v0.1.4）
 orca plugin install WorgenZhang/orca-mindtree
 
 # 按终端输出的指纹完成授权（将 <fingerprint> 替换为实际输出）
@@ -102,7 +102,7 @@ orca plugin update
 
 如果你偏好离线包或指定版本包：
 
-1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.3.tar.gz` 或 `orca-mindtree-v0.1.3.zip`）；
+1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.4.tar.gz` 或 `orca-mindtree-v0.1.4.zip`）；
 2. 解压到本地目录，例如 `/path/to/orca-mindtree`；
 3. 在终端执行安装并按提示授权：
 
@@ -155,7 +155,7 @@ orca plugin validate .
 orca plugin inspect .
 orca plugin check .
 
-# 运行全部单元测试（195 条用例）
+# 运行全部单元测试（197 条用例）
 orca plugin test .
 
 # TypeScript 类型检查（需先 npm install 安装开发依赖）
@@ -165,6 +165,11 @@ npm run typecheck
 ---
 
 ## 更新日志
+
+### v0.1.4（2026-12-29）
+- **修复配对服务器（如 WSL host）工作区下无法打开主窗口大视图（#1）**：
+  - 自动识别当前激活工作区是否运行在配对服务器（WSL / 远程 Orca Server）上，同时兼容配对服务器报错的反应式兜底捕获。
+  - 当激活工作区位于配对服务器时，不再向该工作区重复发起必然失败的桌面建页签请求，而是优先自动切换到当前脉络对应的本地 Bot 工作区（依次回退到其他本地 Bot → 本地 Git 工作区 → 其他本地文件夹）并打开/复用主窗口大视图，在侧栏 toast 与命令反馈中清晰告知切换结果；若无可用本地工作区，则给出明确的中文引导提示。
 
 ### v0.1.3（2026-12-29）
 - **补齐 Orca 插件市场官方视觉资产**：新增深邃星夜玻璃风格市场封面图（`assets/cover.png`，`1600×1000`）与同源脉络分叉品牌方形小图标（`assets/icon.png`，`512×512`），并在 `orca-plugin.json` 中正式配置 `icon` 与 `cover` 字段，同时更新 README 顶部展示。
