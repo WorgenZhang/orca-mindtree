@@ -138,6 +138,8 @@ declare module 'orca' {
         url: string
         reused: boolean
         browserPageId?: string
+        fallbackWorkspaceName?: string
+        fallbackWorkspaceActivated?: boolean
       }
     }
     'mindtree.getMainViewStatus': {

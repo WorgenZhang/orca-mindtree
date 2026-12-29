@@ -4161,4 +4161,225 @@ describe('MindTree Worker 端到端请求协议', () => {
       await worker.deactivate()
     }
   })
+
+  test('当前工作区位于配对服务器（WSL host）时，openMainView 自动切换本地工作区打开/复用大视图，无本地工作区时给出清晰引导', async () => {
+    const demoTrees = buildDemoTrees(1000)
+    const targetTree = demoTrees[0]
+    const cli = createMockCli()
+
+    let worktreeRows: Array<{
+      worktreeId: string
+      selector: string
+      displayName?: string
+      workspaceKind?: string
+      botName?: string
+      hostId?: string
+      environmentId?: string
+      environmentName?: string
+      isActive?: boolean
+      isArchived?: boolean
+      isPairedServer?: boolean
+    }> = [
+      {
+        worktreeId: 'wsl-repo::/home/dev/app',
+        selector: 'id:wsl-repo::/home/dev/app',
+        displayName: 'wsl-app',
+        workspaceKind: 'git',
+        hostId: 'runtime:wsl-ubuntu',
+        environmentId: 'relayed-wsl:ubuntu',
+        environmentName: 'Ubuntu',
+        isActive: true,
+        isArchived: false,
+        isPairedServer: true
+      },
+      {
+        worktreeId: 'folder:bot-other',
+        selector: 'folder:bot-other',
+        displayName: '前端助手',
+        botName: '前端助手',
+        workspaceKind: 'folder-workspace',
+        hostId: 'local',
+        environmentId: 'local',
+        environmentName: 'local',
+        isActive: false,
+        isArchived: false,
+        isPairedServer: false
+      },
+      {
+        worktreeId: 'folder:bot-root-match',
+        selector: 'folder:bot-root-match',
+        displayName: targetTree.rootBotName,
+        botName: targetTree.rootBotName,
+        workspaceKind: 'folder-workspace',
+        hostId: 'local',
+        environmentId: 'local',
+        environmentName: 'local',
+        isActive: false,
+        isArchived: false,
+        isPairedServer: false
+      }
+    ]
+
+    let allowActivate = true
+    const createCalls: Array<{
+      url: string
+      worktreeSelector?: string
+      focus?: boolean
+      fallbackToActive?: boolean
+    }> = []
+
+    const wslCli: OrcaCli = {
+      ...cli,
+      async listWorktrees(opts?: { environment?: string }) {
+        if (opts?.environment === 'local') {
+          return worktreeRows.filter((w) => !w.isPairedServer)
+        }
+        return [...worktreeRows]
+      },
+      async getActiveWorktree() {
+        return worktreeRows.find((w) => w.isActive) ?? null
+      },
+      async activateWorktree(worktreeId: string) {
+        cli.activatedWorktrees.push(worktreeId)
+        cli.callOrder.push(`activate:${worktreeId}`)
+        return allowActivate
+      },
+      async createBrowserTab(url, options) {
+        createCalls.push({ url, ...options })
+        if (!options?.worktreeSelector || options.worktreeSelector === 'id:wsl-repo::/home/dev/app') {
+          throw new Error('此工作区在配对服务器上运行，请使用该服务器的浏览器标签页')
+        }
+        const res = await cli.createBrowserTab(url, options)
+        const lastTab = cli.browserTabs.at(-1)
+        if (lastTab && options.worktreeSelector) {
+          lastTab.worktreeId = options.worktreeSelector.replace(/^id:/, '')
+        }
+        return res
+      }
+    }
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: demoTrees,
+            prefs: {
+              viewMode: 'mindmap',
+              closeChildChatOnDecide: false,
+              activeTreeId: targetTree.id
+            }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli: wslCli,
+            ai: mockAi,
+            now: () => 2000,
+            backgroundSync: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Active is WSL paired server, no existing tab -> picks matching rootBotName local Bot workspace, activates first, opens tab there
+      const opened = await worker.request('mindtree.openMainView', {
+        treeId: targetTree.id,
+        theme: 'dark'
+      })
+      assert.equal(opened.ok, true)
+      assert.equal(opened.reused, false)
+      assert.equal(opened.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(opened.fallbackWorkspaceActivated, true)
+      assert.equal(createCalls.length, 1, '绝不应先向配对服务器工作区发起必然失败的 createBrowserTab')
+      assert.equal(createCalls[0].worktreeSelector, 'folder:bot-root-match')
+      assert.deepEqual(cli.callOrder.slice(0, 2), ['activate:folder:bot-root-match', 'create:page-1'])
+
+      // 2. User is back on WSL workspace and clicks openMainView again -> reuses existing local tab & switches workspace
+      cli.callOrder.length = 0
+      const reused = await worker.request('mindtree.openMainView', {
+        treeId: targetTree.id,
+        theme: 'dark'
+      })
+      assert.equal(reused.reused, true)
+      assert.equal(reused.browserPageId, 'page-1')
+      assert.equal(reused.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(reused.fallbackWorkspaceActivated, true)
+      assert.deepEqual(cli.callOrder, ['activate:folder:bot-root-match', 'switch:page-1'])
+
+      // 3. No existing tab and local workspace cannot be activated -> creates tab with fallbackToActive: false and reports activated=false
+      cli.browserTabs.length = 0
+      createCalls.length = 0
+      allowActivate = false
+      const bgOpened = await worker.request('mindtree.openMainView', { treeId: targetTree.id })
+      assert.equal(bgOpened.reused, false)
+      assert.equal(bgOpened.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(bgOpened.fallbackWorkspaceActivated, false)
+      assert.equal(createCalls.at(-1)?.worktreeSelector, 'folder:bot-root-match')
+      assert.equal(createCalls.at(-1)?.fallbackToActive, false)
+
+      // 4. Command palette message reflects fallback workspace guidance
+      const cmdMsg = await worker.command('mindtree.openMainView')
+      assert.match(String(cmdMsg), /配对服务器/)
+      assert.match(String(cmdMsg), new RegExp(targetTree.rootBotName))
+
+      // 5. No local workspace exists at all -> throws clear Chinese guidance error
+      cli.browserTabs.length = 0
+      worktreeRows = [worktreeRows[0]]
+      await assert.rejects(
+        () => worker.request('mindtree.openMainView', { treeId: targetTree.id }),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          assert.match(msg, /配对服务器/)
+          assert.match(msg, /Ubuntu/)
+          assert.match(msg, /本地工作区/)
+          return true
+        }
+      )
+
+      // 6. Reactive fallback: even if activeWs lacks isPairedServer flag, catching Orca's paired-server error still switches to a local workspace
+      allowActivate = true
+      worktreeRows = [
+        {
+          worktreeId: 'wsl-repo::/home/dev/app',
+          selector: 'id:wsl-repo::/home/dev/app',
+          displayName: 'wsl-app',
+          isActive: true,
+          isArchived: false,
+          isPairedServer: false
+        },
+        {
+          worktreeId: 'folder:bot-local-reactive',
+          selector: 'folder:bot-local-reactive',
+          displayName: '本地兜底助手',
+          botName: '本地兜底助手',
+          hostId: 'local',
+          environmentId: 'local',
+          isActive: false,
+          isArchived: false,
+          isPairedServer: false
+        }
+      ]
+      createCalls.length = 0
+      const reactive = await worker.request('mindtree.openMainView', { treeId: targetTree.id })
+      assert.equal(reactive.ok, true)
+      assert.equal(reactive.fallbackWorkspaceName, '本地兜底助手')
+      assert.equal(reactive.fallbackWorkspaceActivated, true)
+      assert.equal(createCalls.length, 2)
+      assert.equal(createCalls[1].worktreeSelector, 'folder:bot-local-reactive')
+    } finally {
+      await worker.deactivate()
+    }
+  })
 })

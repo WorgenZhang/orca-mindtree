@@ -5,9 +5,12 @@ import {
   CHAT_NOT_FOUND_REASON_RE,
   createOrcaCli,
   formatWorktreeSelector,
+  isPairedServerBrowserError,
   isValidChatId,
   matchChatForNode,
   normalizeChatId,
+  rankLocalFallbackWorktrees,
+  type ActiveWorktreeInfo,
   type CloseChatResult,
   type OrcaCli
 } from './cli.ts'
@@ -2385,10 +2388,144 @@ export function registerWorkerHandlers(
     }
   }
 
+  async function activateWorkspaceById(targetWorktreeId: string): Promise<boolean> {
+    if (orca.grantedCapabilities?.includes('workspace:write') && orca.host?.has?.('workspace.open')) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId: targetWorktreeId })
+        return true
+      } catch {
+        // Fall through to CLI activation
+      }
+    }
+    if (cli.activateWorktree) {
+      try {
+        return await cli.activateWorktree(targetWorktreeId)
+      } catch (err) {
+        orca.log(
+          `跨工作区切换大视图所在工作区失败（${targetWorktreeId}）：${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+    return false
+  }
+
+  function buildPairedServerUnavailableError(
+    activeWs: ActiveWorktreeInfo | null,
+    detail?: string
+  ): Error {
+    const wsLabel = activeWs?.displayName?.trim() ? `「${activeWs.displayName.trim()}」` : ''
+    const envName = activeWs?.environmentName?.trim()
+    const envLabel = envName && envName !== 'local' ? `（${envName}）` : ''
+    const suffix = detail ? `（${detail}）` : ''
+    return new Error(
+      `当前工作区${wsLabel}运行在配对服务器${envLabel}上，本地大视图无法直接打开在配对服务器工作区；请先在 Orca 中切换到任意本地工作区后再打开大视图${suffix}`
+    )
+  }
+
+  async function openMainViewInLocalFallback(params: {
+    targetUrl: string
+    activeWs: ActiveWorktreeInfo | null
+    initialWorktrees: readonly ActiveWorktreeInfo[]
+    preferredBotName?: string
+  }): Promise<{
+    ok: true
+    url: string
+    reused: false
+    browserPageId?: string
+    fallbackWorkspaceName: string
+    fallbackWorkspaceActivated: boolean
+  }> {
+    const excludeActiveId = params.activeWs?.worktreeId
+    const filterCandidates = (rows: readonly ActiveWorktreeInfo[]) =>
+      rankLocalFallbackWorktrees(
+        excludeActiveId ? rows.filter((w) => w.worktreeId !== excludeActiveId) : rows,
+        params.preferredBotName
+      )
+
+    let candidates = filterCandidates(params.initialWorktrees)
+    if (candidates.length === 0 && cli.listWorktrees) {
+      const localRows = await cli.listWorktrees({ environment: 'local' })
+      candidates = filterCandidates(localRows)
+    }
+    if (candidates.length === 0) {
+      throw buildPairedServerUnavailableError(params.activeWs, '未找到可用的本地工作区')
+    }
+
+    const maxAttempts = Math.min(candidates.length, 3)
+    const attemptedCreateIds = new Set<string>()
+    let lastError: unknown = null
+
+    for (let i = 0; i < maxAttempts; i += 1) {
+      const candidate = candidates[i]
+      const activated = await activateWorkspaceById(candidate.worktreeId)
+      if (!activated) continue
+      attemptedCreateIds.add(candidate.worktreeId)
+      try {
+        const created = await cli.createBrowserTab(params.targetUrl, {
+          worktreeSelector: candidate.selector,
+          focus: true,
+          fallbackToActive: true
+        })
+        return {
+          ok: true as const,
+          url: params.targetUrl,
+          reused: false as const,
+          ...(created.browserPageId ? { browserPageId: created.browserPageId } : {}),
+          fallbackWorkspaceName: candidate.displayName || candidate.botName || candidate.worktreeId,
+          fallbackWorkspaceActivated: true
+        }
+      } catch (err) {
+        lastError = err
+        orca.log(
+          `在本地工作区「${candidate.displayName || candidate.worktreeId}」打开大视图失败：${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+
+    // No candidate could be activated programmatically; still try creating the tab in a local workspace
+    // without falling back to the remote active workspace.
+    for (let i = 0; i < maxAttempts; i += 1) {
+      const candidate = candidates[i]
+      if (attemptedCreateIds.has(candidate.worktreeId)) continue
+      try {
+        const created = await cli.createBrowserTab(params.targetUrl, {
+          worktreeSelector: candidate.selector,
+          focus: true,
+          fallbackToActive: false
+        })
+        return {
+          ok: true as const,
+          url: params.targetUrl,
+          reused: false as const,
+          ...(created.browserPageId ? { browserPageId: created.browserPageId } : {}),
+          fallbackWorkspaceName: candidate.displayName || candidate.botName || candidate.worktreeId,
+          fallbackWorkspaceActivated: false
+        }
+      } catch (err) {
+        lastError = err
+      }
+    }
+
+    const detail =
+      lastError && !isPairedServerBrowserError(lastError)
+        ? lastError instanceof Error
+          ? lastError.message
+          : String(lastError)
+        : undefined
+    throw buildPairedServerUnavailableError(params.activeWs, detail)
+  }
+
   async function openMainViewSerialized(input?: {
     treeId?: string
     theme?: 'light' | 'dark'
-  }): Promise<{ ok: true; url: string; reused: boolean; browserPageId?: string }> {
+  }): Promise<{
+    ok: true
+    url: string
+    reused: boolean
+    browserPageId?: string
+    fallbackWorkspaceName?: string
+    fallbackWorkspaceActivated?: boolean
+  }> {
     const server = await ensureMainViewServer()
     const current = await loadFullState()
 
@@ -2396,6 +2533,9 @@ export function registerWorkerHandlers(
     if (resolvedTreeId && !current.trees.some((t) => t.id === resolvedTreeId)) {
       resolvedTreeId = current.trees[0]?.id
     }
+    const resolvedTree = resolvedTreeId
+      ? current.trees.find((t) => t.id === resolvedTreeId)
+      : current.trees[0]
 
     if (resolvedTreeId && current.prefs.activeTreeId !== resolvedTreeId) {
       await saveFullState(current.trees, {
@@ -2409,14 +2549,18 @@ export function registerWorkerHandlers(
       theme: input?.theme
     })
 
-    const activeWs = await cli.getActiveWorktree()
+    const allWorktrees = cli.listWorktrees ? await cli.listWorktrees() : []
+    const activeWs = cli.listWorktrees
+      ? (allWorktrees.find((w) => w.isActive === true) ?? null)
+      : await cli.getActiveWorktree()
     const worktreeSelector = activeWs?.selector
+    const activeIsPairedServer = Boolean(activeWs?.isPairedServer)
 
     let tabs = [] as Awaited<ReturnType<OrcaCli['listBrowserTabs']>>
     try {
       tabs = await cli.listBrowserTabs('all')
     } catch {
-      if (worktreeSelector) {
+      if (worktreeSelector && !activeIsPairedServer) {
         try {
           tabs = await cli.listBrowserTabs(worktreeSelector)
         } catch {
@@ -2425,8 +2569,16 @@ export function registerWorkerHandlers(
       }
     }
 
+    const pairedWorktreeIds = new Set(
+      allWorktrees.filter((w) => w.isPairedServer).map((w) => w.worktreeId)
+    )
+    const reusableTabs =
+      pairedWorktreeIds.size > 0
+        ? tabs.filter((t) => !t.worktreeId || !pairedWorktreeIds.has(t.worktreeId))
+        : tabs
+
     const match = selectReusableMindTreeTab(
-      tabs,
+      reusableTabs,
       server.baseUrl,
       activeWs?.worktreeId,
       resolvedTreeId
@@ -2441,25 +2593,9 @@ export function registerWorkerHandlers(
         targetWorktreeId && activeWs?.worktreeId && targetWorktreeId !== activeWs.worktreeId
       )
 
+      let switchedWorkspace = false
       if (needsWorkspaceSwitch && targetWorktreeId) {
-        let switchedWorkspace = false
-        if (orca.grantedCapabilities?.includes('workspace:write') && orca.host?.has?.('workspace.open')) {
-          try {
-            await orca.host.call('workspace.open', { workspaceId: targetWorktreeId })
-            switchedWorkspace = true
-          } catch {
-            // Fall through to CLI activation
-          }
-        }
-        if (!switchedWorkspace && cli.activateWorktree) {
-          try {
-            await cli.activateWorktree(targetWorktreeId)
-          } catch (err) {
-            orca.log(
-              `跨工作区切换大视图所在工作区失败（${targetWorktreeId}）：${err instanceof Error ? err.message : String(err)}`
-            )
-          }
-        }
+        switchedWorkspace = await activateWorkspaceById(targetWorktreeId)
       }
 
       if (
@@ -2476,23 +2612,53 @@ export function registerWorkerHandlers(
         await cli.navigateBrowserTab(pageId, targetUrl, { worktreeSelector: targetWorktreeSelector })
         await cli.switchBrowserTab(pageId, { worktreeSelector: targetWorktreeSelector, focus: true })
       }
+      const reusedWs = targetWorktreeId
+        ? allWorktrees.find((w) => w.worktreeId === targetWorktreeId)
+        : undefined
       return {
         ok: true as const,
         url: targetUrl,
         reused: true,
-        browserPageId: pageId
+        browserPageId: pageId,
+        ...(activeIsPairedServer && targetWorktreeId
+          ? {
+              fallbackWorkspaceName: reusedWs?.displayName || reusedWs?.botName || targetWorktreeId,
+              fallbackWorkspaceActivated: switchedWorkspace
+            }
+          : {})
       }
     }
 
-    const created = await cli.createBrowserTab(targetUrl, {
-      worktreeSelector,
-      focus: true
-    })
-    return {
-      ok: true as const,
-      url: targetUrl,
-      reused: false,
-      ...(created.browserPageId ? { browserPageId: created.browserPageId } : {})
+    if (activeIsPairedServer) {
+      return openMainViewInLocalFallback({
+        targetUrl,
+        activeWs,
+        initialWorktrees: allWorktrees,
+        preferredBotName: resolvedTree?.rootBotName
+      })
+    }
+
+    try {
+      const created = await cli.createBrowserTab(targetUrl, {
+        worktreeSelector,
+        focus: true
+      })
+      return {
+        ok: true as const,
+        url: targetUrl,
+        reused: false,
+        ...(created.browserPageId ? { browserPageId: created.browserPageId } : {})
+      }
+    } catch (err) {
+      if (isPairedServerBrowserError(err)) {
+        return openMainViewInLocalFallback({
+          targetUrl,
+          activeWs,
+          initialWorktrees: allWorktrees,
+          preferredBotName: resolvedTree?.rootBotName
+        })
+      }
+      throw err
     }
   }
 
@@ -2518,6 +2684,11 @@ export function registerWorkerHandlers(
   // Command palette entry: 脉络 · 在主窗口打开大视图
   const cmdSub = orca.commands.register('mindtree.openMainView', async () => {
     const res = await openMainView()
+    if (res.fallbackWorkspaceName) {
+      return res.fallbackWorkspaceActivated
+        ? `当前工作区在配对服务器上，已切换到本地工作区「${res.fallbackWorkspaceName}」${res.reused ? '中的「脉络 · MindTree」大视图' : '并打开「脉络 · MindTree」大视图'}`
+        : `当前工作区在配对服务器上，大视图已打开在本地工作区「${res.fallbackWorkspaceName}」，请切换到该本地工作区查看`
+    }
     return res.reused ? '已切换到主窗口中的「脉络 · MindTree」大视图' : '已在当前主窗口打开「脉络 · MindTree」大视图'
   })
 
