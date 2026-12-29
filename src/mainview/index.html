@@ -220,6 +220,51 @@
               <div id="insp-parent-hint" class="mv-muted" hidden></div>
             </div>
 
+            <section id="plan" class="mv-field" hidden aria-label="主线方案">
+              <div class="mv-field-head">
+                <label class="mv-label" for="plan-body">方案正文 · Markdown</label>
+                <button type="button" id="plan-reload" class="mv-link-btn">重新加载</button>
+              </div>
+              <textarea id="plan-body" class="mv-textarea" rows="10" maxlength="60000" placeholder="写下目标、已定方案、待确认事项与验证进度…"></textarea>
+              <label class="mv-label" for="plan-summary">卡片摘要 · 单独编辑，最多 120 字</label>
+              <input id="plan-summary" class="mv-input" maxlength="120" placeholder="留空时显示编辑提示" />
+              <div class="mv-field-head">
+                <span id="plan-version" class="mv-muted"></span>
+                <button type="button" id="plan-save" class="mv-btn mv-btn-primary mv-btn-sm" title="⌘ / Ctrl + S">保存修改</button>
+              </div>
+              <div id="plan-origin" class="mv-muted"></div>
+              <details id="plan-tools">
+                <summary>提炼方案</summary>
+                <div class="mv-field">
+                  <div id="plan-binding">
+                    <div class="mv-field-head"><strong id="plan-owner"></strong><button type="button" id="plan-open" class="mv-link-btn">打开原窗 ↗</button></div>
+                    <details><summary id="plan-title"></summary><div id="plan-full"></div></details>
+                    <button type="button" class="mv-link-btn" id="plan-inspect">只读本机历史并核对范围</button>
+                    <div id="plan-range" class="mv-muted"></div>
+                  </div>
+                  <label for="plan-bot" class="mv-label">执行 Bot · 独立新聊窗</label>
+                  <select class="mv-select" id="plan-bot"></select>
+                  <label id="plan-option"><input type="checkbox" id="plan-chat"> 增量更新时从原窗最近 40 条中选取最多 12 条有效消息</label>
+                  <span class="mv-muted" id="plan-notice"></span>
+                  <div class="mv-field-head">
+                    <button type="button" id="plan-prepare" class="mv-btn mv-btn-primary mv-btn-sm">开始提炼</button>
+                    <button type="button" id="plan-summaryOnly" class="mv-btn mv-btn-subtle mv-btn-sm">仅从正文生成摘要</button>
+                  </div>
+                  <div id="plan-source" class="mv-muted"></div>
+                  <button type="button" id="plan-check" class="mv-btn mv-btn-subtle mv-btn-sm" hidden>重新读取这次回复</button>
+                  <button type="button" id="plan-discard" class="mv-link-btn" hidden>放弃本次提炼</button>
+                  <div id="plan-candidate" hidden>
+                    <strong>候选内容 · 尚未写入</strong>
+                    <div id="plan-preview"></div>
+                    <div class="mv-field-head">
+                      <button type="button" id="plan-adopt" class="mv-btn mv-btn-primary mv-btn-sm">确认替换并保存修改</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+              <div id="plan-status" class="mv-muted" role="status" aria-live="polite"></div>
+            </section>
+
             <!-- Branch Prompt / Constraints -->
             <div id="insp-prompt-wrap" class="mv-field" hidden>
               <label for="insp-prompt" class="mv-label">分叉任务说明（派发时附带）</label>
@@ -244,7 +289,7 @@
             <div class="mv-field">
               <div class="mv-field-head">
                 <div class="mv-field-head-left">
-                  <label for="insp-conclusion" class="mv-label">定论 / 核心记录</label>
+                  <label id="core-label" for="insp-conclusion" class="mv-label">定论 / 核心记录</label>
                   <span id="insp-conclusion-count" class="mv-pill mv-pill-muted" hidden></span>
                   <span id="insp-distill-status" class="mv-distill-badge" hidden>✨ 自动提炼中…</span>
                 </div>
@@ -257,6 +302,7 @@
                   ✨ 提炼定论
                 </button>
               </div>
+              <div id="core-hint" class="mv-muted" hidden>旧核心记录供查阅，与正文和卡片摘要分开保存。</div>
               <div id="insp-pending-banner" class="mv-pending-banner" hidden>
                 <div class="mv-pending-banner-head">
                   <span class="mv-pending-banner-title">✨ 已自动提炼出更新版核心记录</span>

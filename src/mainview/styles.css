@@ -3297,3 +3297,25 @@ html.dark .mv-outline-row.is-drop-valid {
   color: var(--mv-danger);
   font-weight: 500;
 }
+
+/* Root plan editor */
+#plan { flex: none; border-block: 1px solid var(--mv-border); padding: 12px 0; gap: 8px; overflow-wrap: anywhere; }
+#plan-body { font: 13px/1.65 ui-monospace, monospace; min-height: 160px; }
+#plan summary { cursor: pointer; font-weight: 550; padding-block: 5px; }
+#plan details { font-size: 12px; line-height: 1.55; }
+#plan details .mv-field { gap: 9px; padding: 8px 0; }
+#plan pre { max-height: 330px; overflow: auto; white-space: pre-wrap; background: var(--mv-bg); border: 1px solid var(--mv-border); border-radius: 8px; padding: 10px; font: 12px/1.65 ui-monospace, monospace; }
+#plan-status.is-error { color: var(--mv-danger); }
+#plan :empty:not(textarea, input, select) { display: none; }
+#plan-preview article { border: 1px solid var(--mv-border); border-radius: 9px; padding: 10px; margin-top: 10px; display: grid; gap: 7px; min-width: 0; }
+#plan-preview article label { font-weight: 600; cursor: pointer; }
+#plan-preview article pre { margin: 0; max-height: 130px; }
+#plan-preview article textarea { min-height: 76px; width: 100%; }
+#plan-preview article div { white-space: pre-wrap; overflow-wrap: anywhere; }
+#plan-preview article button { justify-self: end; }
+#plan-binding { padding: 8px 10px; border: 1px solid var(--mv-border); border-radius: 8px; display: grid; gap: 4px; min-width: 0; }
+#plan-binding details { min-width: 0; }
+#plan-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+#plan-full, #plan-range, #plan-status { overflow-wrap: anywhere; white-space: pre-wrap; }
+#plan-binding .mv-field-head, #plan-tools .mv-field-head { flex-wrap: wrap; }
+#plan [hidden] { display: none !important; }

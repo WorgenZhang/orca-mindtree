@@ -1909,7 +1909,7 @@ async function apiRequest(path, options = {}) {
       res = await fetch(path, fetchOpts)
       break
     } catch (err) {
-      if (attempt === 0 && isNetworkFetchError(err)) {
+      if (!options.noRetry && attempt === 0 && isNetworkFetchError(err)) {
         await new Promise((r) => window.setTimeout(r, 900))
         continue
       }
@@ -1946,7 +1946,7 @@ function syncUrlActiveTree(treeId) {
 }
 
 function triggerAssetVersionReload(nextVersion) {
-  if (!nextVersion || assetReloadScheduled) return
+  if (!nextVersion || assetReloadScheduled || [...planDrafts.values()].some(dirtyPlan)) return
   if (dragReparent.phase === 'dragging') {
     pendingReloadVersion = nextVersion
     return
@@ -1964,6 +1964,7 @@ function triggerAssetVersionReload(nextVersion) {
   showToast('检测到脉络插件已更新，正在自动刷新大视图…')
   void flushPendingNodePatch().finally(() => {
     window.setTimeout(() => {
+      if ([...planDrafts.values()].some(dirtyPlan)) { assetReloadScheduled = false; return }
       try {
         const nextUrl = new URL(window.location.href)
         nextUrl.searchParams.set('v', nextVersion)
@@ -1995,6 +1996,14 @@ function applyServerState(payload, opts = {}) {
     deferredServerState = { payload, opts }
     return
   }
+  const livePlans = new Set(payload.trees.map(planIdentity))
+  for (const [identity, draft] of planDrafts) {
+    if (livePlans.has(identity)) continue
+    cancelPreview(draft)
+    planDrafts.delete(identity)
+    cardSummaries.delete(identity)
+  }
+  for (const card of payload.planCards || []) cardSummaries.set(card.identity, card.summary)
   state.trees = [...payload.trees].sort((a, b) => b.updatedAt - a.updatedAt)
   if (payload.layouts && typeof payload.layouts === 'object') {
     state.layouts = payload.layouts
@@ -2815,7 +2824,9 @@ function renderMindMap(tree) {
       : ''
 
     let noteHtml = ''
-    if (node.conclusion && node.conclusion.trim()) {
+    if (isRootNode) {
+      noteHtml = '<div class="mv-node-note"><span class="mv-node-note-text">' + escapeHtml(cardSummary(tree) || '点击编辑主线方案') + '</span></div>'
+    } else if (node.conclusion && node.conclusion.trim()) {
       const cleanNote = node.conclusion.trim()
       const lineCount = countConclusionLines(cleanNote)
       const displayNote =
@@ -3003,7 +3014,9 @@ function renderOutline(tree) {
       : ''
 
     let detailHtml = ''
-    if (node.conclusion && node.conclusion.trim()) {
+    if (isRootRow) {
+      detailHtml = '<div class="mv-outline-conclusion">' + escapeHtml(cardSummary(tree) || '点击编辑主线方案') + '</div>'
+    } else if (node.conclusion && node.conclusion.trim()) {
       const cleanConclusion = node.conclusion.trim()
       const lineCount = countConclusionLines(cleanConclusion)
       const isBulletBlock = cleanConclusion.includes('\n') || cleanConclusion.startsWith('- ')
@@ -3327,10 +3340,324 @@ async function handleResetNodeStatus(tree, nodeId) {
   }
 }
 
+// Each root has its own draft. SSE tree updates never replace this editor.
+const cardSummaries = new Map()
+function planIdentity(tree) { return JSON.stringify([tree.id, tree.rootId, tree.createdAt]) }
+function cardSummary(tree) { return cardSummaries.get(planIdentity(tree)) || '' }
+function selectedChanges(preview) {
+  return (preview?.candidate || []).flatMap((row, index) =>
+    row.confirmed && !row.dropped ? [{ index, confirmed: true, text: row.text }] : [])
+}
+function drawChanges(p) {
+  const preview = p.preview
+  const list = planEl('preview')
+  const rows = preview?.candidate
+  if (list.rows === rows) return
+  list.rows = rows
+  list.replaceChildren()
+  if (!rows) return
+  for (const row of rows) {
+    if (row.dropped) continue
+    const block = document.createElement('article')
+    const label = document.createElement('label')
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.checked = !!row.confirmed
+    check.onchange = () => { row.confirmed = check.checked; drawPlan(p) }
+    const target = row.target === 'FIRST' ? '完整方案正文' : row.target === 'CARD' ? '卡片摘要' : row.target === 'NEW' ? '文末新增' : '替换 ' + row.target
+    label.append(check, ' ' + target + ' · ' + row.status)
+    const before = document.createElement('pre')
+    before.textContent = '原文 · ' + (row.before || '无')
+    const edit = document.createElement('textarea')
+    edit.className = 'mv-textarea'
+    edit.rows = row.target === 'FIRST' ? 14 : 3
+    edit.setAttribute('aria-label', target + '建议文本')
+    edit.maxLength = row.target === 'FIRST' ? 60000 : row.target === 'CARD' ? 120 : 2000
+    edit.value = row.text
+    edit.oninput = () => {
+      row.text = edit.value
+      row.confirmed = check.checked = false
+      drawPlan(p)
+    }
+    const quote = document.createElement('div')
+    quote.textContent = '依据 · ' + row.ref + ' ' + ({ U: '用户', A: '助手', D: '已保存正文' })[row.ref[0]] + '「' + row.quote + '」'
+    const drop = document.createElement('button')
+    drop.className = 'mv-link-btn'
+    drop.textContent = '放弃此项'
+    drop.onclick = () => { row.dropped = true; block.remove(); drawPlan(p) }
+    if (row.target === 'FIRST') block.append(label, edit, drop)
+    else block.append(label, before, row.target === 'NEW' ? '写入时加【' + row.status + '】' : '建议文本', edit, quote, drop)
+    list.append(block)
+  }
+}
+const planDrafts = new Map()
+const planEl = id => document.getElementById('plan-' + id)
+let visiblePlan
+function dirtyPlan(p) { return p.doc && (p.value !== p.doc.markdown || p.summary !== (p.doc.summary || '')) }
+function cancelPreview(p) {
+  if (p.preview?.request) void planRequest(p, 'cancel', { request: p.preview.request }).catch(() => {})
+  p.preview = null
+  p.message = ''
+  p.error = false
+}
+function drawPlan(p) {
+  if (visiblePlan !== p) return
+  const busy = Boolean(p.busy)
+  const dirty = dirtyPlan(p)
+  const preview = p.preview
+  const body = planEl('body')
+  if (body.value !== p.value) body.value = p.value
+  body.disabled = !p.doc
+  body.readOnly = ['read', 'save', 'adopt'].includes(p.busy)
+  const summary = planEl('summary')
+  if (summary.value !== p.summary) summary.value = p.summary
+  summary.disabled = body.disabled
+  summary.readOnly = body.readOnly
+  planEl('summaryOnly').disabled = busy || !p.doc?.markdown.trim() || dirty || !p.botId
+  planEl('reload').disabled = busy
+  planEl('save').disabled = !dirty || busy
+  planEl('version').textContent = p.doc ? (dirty ? '未保存 · ' : '已保存 · ') + p.value.length + ' 字符' : '尚未载入'
+  planEl('origin').textContent = p.doc?.source ? '上次采用 · ' + p.doc.source : ''
+  planEl('status').textContent = p.message || ''
+  planEl('status').classList.toggle('is-error', !!p.error)
+  const bot = planEl('bot')
+  if (bot.dataset.tree !== p.identity || bot.dataset.list !== JSON.stringify(p.bots)) {
+    bot.dataset.tree = p.identity
+    bot.dataset.list = JSON.stringify(p.bots)
+    bot.replaceChildren(new Option('请选择可用 Bot', ''))
+    for (const b of p.bots) {
+      const opt = new Option(b.name + (b.name === p.owner ? ' · 主线绑定' : '') + (b.paused ? ' · 暂停' : ''), b.id)
+      opt.disabled = b.paused
+      bot.add(opt)
+    }
+  }
+  bot.value = p.botId
+  bot.disabled = busy
+  const first = !p.doc?.markdown.trim()
+  const o = p.origin
+  const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
+  planEl('owner').textContent = '来源 · ' + (p.owner || '未绑定') + (p.chatId ? ' · ' + p.chatId.slice(-8) : '')
+  planEl('open').disabled = !p.hasChat
+  planEl('inspect').disabled = !p.hasChat || !p.doc || busy || p.inspecting
+  planEl('inspect').textContent = p.inspecting ? '正在核对…' : o ? '重新核对本机历史' : '只读本机历史并核对范围'
+  planEl('title').textContent = o?.title || (p.hasChat ? '绑定原窗' : '请先绑定主线聊窗')
+  planEl('title').title = planEl('full').textContent = o?.title || ''
+  planEl('range').textContent = o ? date(o.start) + ' 至 ' + date(o.end) + ' · ' + o.count + ' 条文字 · ' +
+    (o.gaps.join('、') || '本地可见文字完整') + (first && o.segments > 1 ? ' · 分 ' + o.segments + ' 段后汇总' : '') : p.originError || (p.hasChat ? '核对范围会只读本机 Orca 会话数据库，不发送消息。' : '')
+  planEl('option').hidden = first
+  planEl('chat').disabled = busy || !p.hasChat
+  planEl('chat').checked = p.withChat
+  planEl('notice').textContent = (first ? '首次将标题和本机可读原窗文字按顺序发送，长历史会新建多个独立聊窗后汇总。' : '增量建议需勾选近期消息，同时发送标题和已保存正文。生成摘要只发已保存正文。') +
+    '所选 Bot 可能使用云端并保留会话。采纳后才写入。'
+  planEl('summaryOnly').hidden = first
+  planEl('prepare').disabled = busy || !p.doc || dirty || !p.botId || p.inspecting || (first ? !o : !p.withChat || !p.hasChat)
+  planEl('prepare').textContent = dirty ? '请先保存修改' : busy && preview ? '提炼中…' : first ? '生成完整正文' : '生成增量建议'
+  planEl('source').textContent = (preview?.source || '') + (preview?.chatId ? ' · 提炼会话 ' + preview.chatId.slice(-8) : '')
+  planEl('check').hidden = !preview?.chatId || !!preview?.candidate || busy
+  drawChanges(p)
+  planEl('preview').inert = busy
+  const count = selectedChanges(preview).length
+  planEl('adopt').disabled = busy || dirty || !count
+  planEl('adopt').textContent = first ? '采纳并保存正文' : '确认保存勾选项 (' + count + ')'
+  planEl('candidate').hidden = !preview?.candidate?.some(row => !row.dropped)
+  planEl('discard').hidden = !preview
+  planEl('discard').disabled = busy && p.busy !== 'send' && p.busy !== 'result'
+}
+async function planRequest(p, action, fields = {}) {
+  const answer = await apiRequest('/api/plan', { noRetry: true, body: {
+    action, treeId: p.treeId, rootId: p.rootId, revision: p.doc?.revision, ...fields
+  } })
+  return answer.result
+}
+async function planAction(p, action) {
+  if (!p || p.busy) return
+  if (action === 'read' && p.preview) cancelPreview(p)
+  let preview = p.preview
+  const binding = p.binding
+  if (action === 'adopt' && (dirtyPlan(p) || !preview?.candidate)) return
+  if (action === 'adopt' && !selectedChanges(preview).length) return
+  p.error = false
+  p.busy = action
+  p.message = ({ read: '正在读取正文…', save: '正在保存…', prepare: '正在本机整理材料…', summaryOnly: '正在整理正文…',
+    send: '正在新建独立聊窗…', result: '正在读取回复…', adopt: '正在核对版本与材料…' })[action]
+  drawPlan(p)
+  try {
+    if (action === 'read' || action === 'save' || action === 'adopt') {
+      const response = await planRequest(p, action, action === 'adopt'
+        ? { request: preview.request, selected: selectedChanges(preview) } : { summary: action === 'save' ? p.summary : undefined, markdown: action === 'save' ? p.value : undefined })
+      p.doc = response.doc
+      p.value = p.doc.markdown
+      p.summary = p.doc.summary || ''
+      cardSummaries.set(p.identity, p.summary)
+      if (visiblePlan === p) render()
+      p.preview = null
+      p.origin = null
+      p.message = action === 'read' ? '' : '已保存修改'
+    } else {
+      if (action !== 'result') {
+        cancelPreview(p)
+        preview = null
+        const result = await planRequest(p, 'prepare', { historyHash: p.origin?.hash, botId: p.botId, summaryOnly: action === 'summaryOnly', withChat: action === 'prepare' && p.withChat })
+        if (binding !== p.binding || dirtyPlan(p) || visiblePlan !== p ||
+            !window.confirm(result.source + '\n所选 Bot 可能使用云端并保留消息。确认发送上述材料？')) {
+          await planRequest(p, 'cancel', { request: result.request })
+          p.message = '已取消，未发送。'
+          return
+        }
+        p.preview = preview = { request: result.request, source: result.source }
+        p.busy = 'send'
+        p.message = '正在新建独立聊窗并发送…'
+        drawPlan(p)
+        const sent = await planRequest(p, 'send', { request: preview.request })
+        if (p.preview !== preview) return
+        Object.assign(preview, sent)
+      }
+      p.busy = 'result'
+      let until = Date.now() + 600000
+      do {
+        if (p.preview !== preview) return
+        p.message = (preview.progress || '等待 Bot 回复') + '… 修改正文或离开主线将停止后续读取。'
+        drawPlan(p)
+        const result = await planRequest(p, 'result', { request: preview.request })
+        if (p.preview !== preview) return
+        if (result.progress) { Object.assign(preview, result); until = Date.now() + 600000 }
+        if (!result.pending) {
+          preview.candidate = result.candidate
+          p.message = '逐项核对。编辑后请重新勾选，未勾选的内容不会写入。'
+          if (!result.candidate.length) p.message = '没有新增依据或改动，原文保持不变。'
+          return
+        }
+        if (Date.now() >= until) break
+        await new Promise(resolve => setTimeout(resolve, 3000))
+      } while (true)
+      throw new Error('尚未收到完成回执，可稍后重新读取，无需再发。')
+    }
+  } catch (error) {
+    if (preview && p.preview !== preview) return
+    p.error = true
+    p.message = error.message + (p.busy === 'send' ? ' 请先核对独立聊窗，避免重复发送。' : '')
+  } finally {
+    p.busy = ''
+    drawPlan(p)
+  }
+}
+async function loadOrigin(p) {
+  const binding = p.binding
+  if (!p.hasChat || !p.doc || p.inspecting) return
+  p.inspecting = true
+  drawPlan(p)
+  try {
+    const result = await planRequest(p, 'origin')
+    if (binding !== p.binding) return
+    p.origin = result.origin
+    p.originError = ''
+  } catch (e) {
+    if (binding !== p.binding) return
+    p.origin = null
+    p.originError = e.message
+  } finally { p.inspecting = false; drawPlan(p) }
+}
+async function loadPlanBots(p) {
+  try {
+    const { bots } = await apiRequest('/api/bots')
+    if (p.preview || p.busy && p.busy !== 'read') return
+    p.bots = bots
+    if (!bots.some(b => !b.paused && b.id === p.botId)) {
+      p.botId = bots.find(b => !b.paused && b.name === p.owner)?.id || ''
+    }
+    if (!bots.some(b => !b.paused)) throw new Error('未找到可用 Bot，请检查后重新展开。')
+  } catch (error) {
+    p.error = true
+    p.message = error.message
+  }
+  drawPlan(p)
+}
+function showPlan(tree) {
+  if (visiblePlan && (!tree || visiblePlan.identity !== planIdentity(tree)) && visiblePlan.preview && !visiblePlan.preview.candidate)
+    cancelPreview(visiblePlan)
+  const section = document.getElementById('plan')
+  section.hidden = !tree
+  document.getElementById('core-hint').hidden = !tree
+  if (!tree) { visiblePlan = null; return }
+  const root = tree.nodes[tree.rootId]
+  const identity = planIdentity(tree)
+  const owner = tree.rootBotName || root.botName
+  const binding = JSON.stringify([owner, tree.rootChatId || root.chatId])
+  let p = planDrafts.get(identity)
+  if (!p) {
+    p = { identity, binding, rootId: tree.rootId, treeId: tree.id, owner,
+      hasChat: !!(tree.rootChatId || root.chatId), bots: [], botId: '', withChat: false, value: '', summary: '' }
+    planDrafts.set(identity, p)
+  } else if (p.binding !== binding) {
+    cancelPreview(p)
+    Object.assign(p, { binding, owner, origin: null, originError: '', hasChat: !!(tree.rootChatId || root.chatId), withChat: false, botId: '', bots: [] })
+    if (planEl('tools').open) void loadPlanBots(p)
+  }
+  if (visiblePlan !== p) {
+    visiblePlan = p
+    planEl('tools').open = !!p.preview
+    if (!p.doc) void planAction(p, 'read')
+  }
+  p.chatId = tree.rootChatId || root.chatId
+  p.hasChat = !!p.chatId
+  drawPlan(p)
+}
+function wirePlan() {
+  const body = planEl('body')
+  planEl('inspect').onclick = () => void loadOrigin(visiblePlan)
+  planEl('open').onclick = () => { const t = getActiveTree(); if (t && t.id === visiblePlan.treeId) void handleOpenNodeChat(t, t.rootId) }
+  planEl('summary').oninput = () => {
+    visiblePlan.summary = planEl('summary').value
+    cancelPreview(visiblePlan)
+    drawPlan(visiblePlan)
+  }
+  body.oninput = () => {
+    const p = visiblePlan
+    p.value = body.value
+    cancelPreview(p)
+    drawPlan(p)
+  }
+  body.onkeydown = e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      planEl('save').click()
+    }
+  }
+  planEl('summary').onkeydown = body.onkeydown
+  planEl('tools').ontoggle = () => {
+    if (visiblePlan && planEl('tools').open && !visiblePlan.preview) void loadPlanBots(visiblePlan)
+  }
+  planEl('bot').onchange = () => {
+    visiblePlan.botId = planEl('bot').value
+    cancelPreview(visiblePlan)
+    drawPlan(visiblePlan)
+  }
+  planEl('chat').onchange = () => {
+    visiblePlan.withChat = planEl('chat').checked
+    cancelPreview(visiblePlan)
+    drawPlan(visiblePlan)
+  }
+  planEl('discard').onclick = () => {
+    cancelPreview(visiblePlan)
+    visiblePlan.message = '已停止读取。已发出或在途的消息无法撤回。'
+    drawPlan(visiblePlan)
+  }
+  planEl('reload').onclick = () => {
+    if (!dirtyPlan(visiblePlan) || window.confirm('丢弃未保存的修改，加载已保存的正文？')) void planAction(visiblePlan, 'read')
+  }
+  for (const [id, action] of Object.entries({ save: 'save', summaryOnly: 'summaryOnly', prepare: 'prepare', check: 'result', adopt: 'adopt' })) {
+    planEl(id).onclick = () => void planAction(visiblePlan, action)
+  }
+  window.addEventListener('beforeunload', event => {
+    if ([...planDrafts.values()].some(dirtyPlan)) { event.preventDefault(); event.returnValue = true }
+  })
+}
+
 function renderInspector(tree) {
   const node = getSelectedNode(tree)
   if (!tree || !node || !state.drawerOpen) {
     closeDecisionMenu()
+    showPlan(null)
     dom.inspector.hidden = true
     return
   }
@@ -3451,6 +3778,8 @@ function renderInspector(tree) {
     }
   }
 
+  showPlan(isRoot ? tree : null)
+  document.getElementById('core-label').textContent = isRoot ? '旧核心记录' : '定论 / 核心记录'
   dom.inspPromptWrap.hidden = isRoot
   if (!isRoot) {
     dom.inspPrompt.placeholder =
@@ -3506,7 +3835,8 @@ function renderInspector(tree) {
   const hasOwnDialogue = hasBoundChat || Boolean(node.lastSaid && node.lastSaid.trim())
   const subtree2B = countEligibleSubtreeConclusionsLocal(tree, node.id)
   const hasSubtree2B = subtree2B.total > 0
-  dom.btnInspDistill.hidden = !hasOwnDialogue && !hasSubtree2B
+  dom.inspConclusion.closest('.mv-field').hidden = isRoot && !hasSubtree2B && !node.conclusion?.trim() && !showPendingBanner
+  dom.btnInspDistill.hidden = !hasSubtree2B && (isRoot || !hasOwnDialogue)
   if (hasOwnDialogue && hasSubtree2B) {
     dom.btnInspDistill.title =
       '按后代最底层有效子节点 1 对 1 各提炼 1 条核心结论（如有独立自身对话最多补充 1 条）'
@@ -3568,6 +3898,7 @@ function render() {
     dom.emptyState.hidden = false
     dom.mindmapView.hidden = true
     dom.outlineView.hidden = true
+    showPlan(null)
     dom.inspector.hidden = true
     return
   }
@@ -4059,19 +4390,19 @@ async function handleDistillConclusion() {
       showToast(
         res.source === 'ai'
           ? '✨ AI 已综合后代子树定案归纳核心结论，可随时手改'
-          : '✨ 已综合后代子树定案提炼核心结论，可随时手改'
+          : '本地规则汇总了后代定案，请核对后使用'
       )
     } else if (hasSubtree2B && hasOwnDialogue) {
       showToast(
         res.source === 'ai'
           ? '✨ AI 已综合当前对话与子树定案重炼核心结论，可随时手改'
-          : '✨ 已综合当前对话与子树定案提炼核心结论，可随时手改'
+          : '本地规则汇总了对话和子树定案，请核对后使用'
       )
     } else {
       showToast(
         res.source === 'ai'
-          ? '✨ AI 已基于全量对话重炼核心结论，可随时手改'
-          : '✨ 已基于对话内容提炼核心结论，可随时手改'
+          ? '✨ AI 已基于可读材料重炼核心结论，可随时手改'
+          : '本地规则摘录，请核对原文，可随时手改'
       )
     }
   } catch (err) {
@@ -5841,7 +6172,7 @@ function openRenameTreeModal(tree) {
 
 function openConfirmDeleteTreeModal(tree) {
   const msg = document.createElement('div')
-  msg.textContent = `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
+  msg.textContent = `确定要连同方案正文删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -5860,6 +6191,7 @@ function openConfirmDeleteTreeModal(tree) {
       const res = await apiRequest('/api/trees/delete', { body: { treeId: tree.id } })
       applyServerState(res.state, { autoFit: true })
       closeModal()
+      planDrafts.delete(JSON.stringify([tree.id, tree.rootId, tree.createdAt]))
       showToast('已删除该脉络')
     } catch (err) {
       showToast(`删除失败：${err.message}`, true)
@@ -5942,6 +6274,7 @@ function connectSse() {
 /* ==================== Event Wiring ==================== */
 
 function wireEvents() {
+  wirePlan()
   const bump = () => {
     state.lastInteractionAt = Date.now()
   }

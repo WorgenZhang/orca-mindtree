@@ -184,7 +184,7 @@ async function hydrateFromStorage(): Promise<void> {
   }
 }
 
-async function persistState(): Promise<void> {
+async function persistState(removedTree?: MindTree): Promise<void> {
   if (state.activeTreeId) {
     state.prefs.activeTreeId = state.activeTreeId
   } else {
@@ -199,9 +199,11 @@ async function persistState(): Promise<void> {
   try {
     await orca.plugin.request('mindtree.saveState', {
       trees: cleanTrees,
-      prefs: cleanPrefs
+      prefs: cleanPrefs,
+      ...(removedTree ? { removedTree: { id: removedTree.id, rootId: removedTree.rootId, createdAt: removedTree.createdAt } } : {})
     })
-  } catch {
+  } catch (error) {
+    if (removedTree) throw error
     // Fallback to direct storage write (e.g. during static panel checks without worker)
     await orca.storage.set(
       STORAGE_KEY,
@@ -682,7 +684,7 @@ function openConfirmDeleteTreeModal(tree: MindTree): void {
   const msg = document.createElement('div')
   msg.className = 'mt-muted-text'
   msg.style.color = 'var(--mt-fg)'
-  msg.textContent = `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
+  msg.textContent = `确定要连同方案正文删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -701,8 +703,14 @@ function openConfirmDeleteTreeModal(tree: MindTree): void {
     }
     render()
     closeModal()
-    await persistState()
-    showToast('已删除该脉络')
+    try {
+      await persistState(tree)
+      showToast('已删除该脉络')
+    } catch {
+      await hydrateFromStorage()
+      render()
+      showToast('未能确认删除结果，请刷新核对脉络和方案正文。')
+    }
   })
 
   openModal('删除脉络', msg, [btnCancel, btnDel])

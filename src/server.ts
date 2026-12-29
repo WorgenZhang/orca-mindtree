@@ -53,6 +53,7 @@ export const MAINVIEW_LAYOUT_OPTIONS: LayoutOptions = {
 }
 
 export interface FullStatePayload {
+  planCards?: { identity: string; summary: string }[]
   trees: MindTree[]
   prefs: UserPrefs
   settings: MindTreeSettings
@@ -67,6 +68,8 @@ export interface NodeCloseChatResult extends CloseChatResult {
 }
 
 export interface MainViewBackend {
+  plan?(input: Record<string, unknown>): Promise<unknown>
+  removePlan?(tree: MindTree): Promise<void>
   loadState(): Promise<FullStatePayload>
   saveState(trees: MindTree[], prefs: UserPrefs): Promise<FullStatePayload>
   listBots(): Promise<BotInfo[]>
@@ -491,6 +494,20 @@ export async function startMainViewServer(
         return
       }
 
+      if (method === 'POST' && url.pathname === '/api/plan' && backend.plan) {
+        if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+          sendJson(res, 415, { ok: false, error: '需要 JSON 请求。' })
+          return
+        }
+        const input = await readJsonBody(req)
+        try {
+          sendJson(res, 200, { ok: true, result: await backend.plan(input) })
+        } catch (error) {
+          sendJson(res, 409, { ok: false, error: error instanceof Error ? error.message : '正文操作失败。' })
+        }
+        return
+      }
+
       if (method === 'POST' && url.pathname === '/api/state') {
         const body = await readJsonBody(req)
         const trees = Array.isArray(body.trees) ? (body.trees as MindTree[]) : []
@@ -587,6 +604,8 @@ export async function startMainViewServer(
           nextPrefs.activeTreeId = nextTrees[0]?.id
         }
         const saved = await backend.saveState(nextTrees, nextPrefs)
+        const removed = current.trees.find(t => t.id === treeId)
+        if (removed) await backend.removePlan?.(removed)
         sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
         return
       }

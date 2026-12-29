@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { createPlanService } from './plans.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAiAssist, type AiAssist, type AiDistillResult } from './ai.ts'
 import {
@@ -7,6 +8,7 @@ import {
   formatWorktreeSelector,
   isPairedServerBrowserError,
   isValidChatId,
+  isPlanChat,
   matchChatForNode,
   normalizeChatId,
   rankLocalFallbackWorktrees,
@@ -546,11 +548,13 @@ export function registerWorkerHandlers(
           return
         }
 
-        const cleanConclusion = distilled.conclusion.trim()
+        const chatOnlyFallback = task.nodeId === latestTree.rootId && distilled.source === 'heuristic' && !liveSubtreeVersion
+        const cleanConclusion = chatOnlyFallback ? '' : distilled.conclusion.trim()
         if (!cleanConclusion) {
           // AI unavailable/timed out while node already has content: NEVER overwrite old conclusion
           failedDistillVersions.set(key, task.combinedVersion)
-          const reason = distilled.error || '自动提炼暂不可用，已保留原核心记录'
+          const reason = chatOnlyFallback ? '仅有聊天材料，请使用方案正文的 Bot 提炼。' :
+            distilled.error || '自动提炼暂不可用，已保留原核心记录'
           orca.log(`分叉「${latestNode.title}」自动提炼跳过覆盖：${reason}`)
           const nextMeta: NodeDistillMeta = {
             ...(latestNode.distillMeta ?? {}),
@@ -929,12 +933,20 @@ export function registerWorkerHandlers(
     }
   }
 
+  async function planCards(trees: MindTree[]) {
+    return Promise.all(trees.map(async tree => {
+      const identity = JSON.stringify([tree.id, tree.rootId, tree.createdAt])
+      return { identity, summary: await plans.summary(tree) }
+    }))
+  }
+
   async function loadFullState(): Promise<FullStatePayload> {
     const settings = await readSettings(orca)
     const state = await loadStoredState(orca, settings)
     scheduleBackgroundSync(state.trees)
     return toCleanJson({
       trees: state.trees,
+      planCards: await planCards(state.trees),
       prefs: state.prefs,
       settings
     })
@@ -2287,6 +2299,10 @@ export function registerWorkerHandlers(
       throw new Error('插件正在关闭，提炼已中止。')
     }
 
+    if (nodeId === tree.rootId && distilled.source === 'heuristic' && !computeSubtreeSourceVersion(workingTree, nodeId)) {
+      throw new Error('仅有聊天材料，本地规则不能确认主线定论。请使用「方案正文」中的 Bot 提炼，或手动编辑核心记录。')
+    }
+
     const key = distillKey(treeId, nodeId)
     failedDistillVersions.delete(key)
 
@@ -2461,11 +2477,23 @@ export function registerWorkerHandlers(
     }
   }
 
+  const plans = createPlanService(orca.storage, cli, async id => {
+    if (disposed) throw new Error('插件正在重启。')
+    return (await loadStoredState(orca, await readSettings(orca))).trees.find(t => t.id === id)
+  }, serializeStatePatch, nowFn)
+
   const backend: MainViewBackend = {
+    plan: async input => {
+      const result = await plans.handle(input)
+      if (mainViewServer && (input.action === 'save' || input.action === 'adopt'))
+        mainViewServer.broadcastState(await loadFullState())
+      return result
+    },
+    removePlan: plans.remove,
     loadState: loadFullState,
     saveState: saveFullState,
     listBots: () => cli.listBots(),
-    listChats: (botName, includeClosed) => cli.listChats(botName, includeClosed ?? true),
+    listChats: async (botName, includeClosed) => (await cli.listChats(botName, includeClosed ?? true)).filter(c => !isPlanChat(c)),
     openChat: (botName, chatId, focus, context) =>
       openChatWithHeal(botName, chatId, focus ?? true, context),
     closeChat: (botName, chatId, context) => closeChatWithHeal(botName, chatId, context),
@@ -2929,8 +2957,13 @@ export function registerWorkerHandlers(
   // Panel RPC handlers
   const panelSubs = [
     orca.panels.handle('mindtree.loadState', () => loadFullState()),
-    orca.panels.handle('mindtree.saveState', async ({ trees, prefs }) => {
+    orca.panels.handle('mindtree.saveState', async ({ trees, prefs, removedTree }) => {
+      // Only an explicit deletion can remove a document. A stale full-state save cannot.
+      const removed = removedTree && !trees.some(t => t.id === removedTree.id)
+        ? (await loadFullState()).trees.find(t => t.id === removedTree.id &&
+          t.rootId === removedTree.rootId && t.createdAt === removedTree.createdAt) : undefined
       await saveFullState(trees, prefs)
+      if (removed) await plans.remove(removed)
       return { ok: true as const }
     }),
     orca.panels.handle('mindtree.listBots', async () => {
@@ -2938,7 +2971,7 @@ export function registerWorkerHandlers(
       return toCleanJson({ bots })
     }),
     orca.panels.handle('mindtree.listChats', async ({ botName, includeClosed }) => {
-      const chats = await cli.listChats(botName, includeClosed ?? true)
+      const chats = (await cli.listChats(botName, includeClosed ?? true)).filter(c => !isPlanChat(c))
       return toCleanJson({ botName, chats })
     }),
     orca.panels.handle('mindtree.openChat', async ({ botName, chatId, focus, treeId, nodeId }) => {
@@ -2986,6 +3019,7 @@ export function registerWorkerHandlers(
     waitForIdleDistills,
     async dispose(): Promise<void> {
       disposed = true
+      plans.dispose()
       clearAllPendingCascades()
       parentOptionsCache.clear()
       distillQueue.length = 0

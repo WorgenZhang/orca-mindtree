@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { readPlanHistory, type PlanHistory } from './history.ts'
+import { PLAN_MARKER, PLAN_SUBJECT } from './core/plan.ts'
 import { sanitizeChatHistoryMessage } from './core/distill.ts'
 import {
   BRANCH_ROLE_ORDER,
@@ -142,9 +144,12 @@ export interface OrcaCli {
   listChatRuntimeStates?(): Promise<Record<string, ChatRuntimeState>>
   listAutomations?(): Promise<ChatAutomationInfo[]>
   listWaitingBotItems?(botName: string): Promise<WaitingBotItemInfo[]>
+  readPlanHistory?(id: string): Promise<PlanHistory>
+  readPlanAnswer?(chatId: string, messageId: string): Promise<string | undefined>
+  sendPlanChat?(bot: string, subject: string, body: string, beforeSend: () => Promise<void>): Promise<{ chatId: string; messageId?: string }>
   readChatHistory?(
     chatId: string,
-    options?: { limit?: number; maxChars?: number }
+    options?: { limit?: number; maxChars?: number; verbatim?: boolean }
   ): Promise<ChatHistoryResult>
   openChat(botName: string, chatId: string, focus?: boolean): Promise<void>
   closeChat(botName: string, chatId: string): Promise<CloseChatResult>
@@ -227,6 +232,10 @@ export function buildAugmentedEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
 
 export { isValidChatId, normalizeChatId }
 
+export function isPlanChat(chat: BotChatInfo): boolean {
+  return chat.title.includes(PLAN_SUBJECT) || Boolean(chat.lastAsked?.includes(PLAN_MARKER))
+}
+
 export function stripChatSenderPrefix(title: string): string {
   return title.trim().replace(/^plugin:[^:\s]+:\s*/i, '').trim()
 }
@@ -263,6 +272,7 @@ export function matchChatForNode(input: NodeChatMatchInput): BotChatInfo | undef
 
   const candidates = chats.filter((c) => {
     if (!isValidChatId(c.id)) return false
+    if (isPlanChat(c)) return false
     if (!isRoot && c.home) return false
     return true
   })
@@ -934,7 +944,7 @@ export function createOrcaCli(options?: {
 
   async function readChatHistory(
     chatId: string,
-    opts?: { limit?: number; maxChars?: number }
+    opts?: { limit?: number; maxChars?: number; verbatim?: boolean }
   ): Promise<ChatHistoryResult> {
     if (!isValidChatId(chatId)) {
       throw new Error(`无效的聊窗 ID（${chatId}），无法读取对话历史。`)
@@ -962,10 +972,11 @@ export function createOrcaCli(options?: {
     for (const entry of rawEntries) {
       if (!entry || typeof entry !== 'object') continue
       if (entry.kind !== 'message') continue
+      if (opts?.verbatim && (entry.hidden || entry.subagent || entry.from || entry.root === false)) continue
       if (entry.role !== 'user' && entry.role !== 'assistant') continue
       const rawText = typeof entry.text === 'string' ? entry.text : ''
       if (!rawText.trim()) continue
-      const cleaned = sanitizeChatHistoryMessage(entry.role, rawText, opts?.maxChars)
+      const cleaned = opts?.verbatim ? rawText : sanitizeChatHistoryMessage(entry.role, rawText, opts?.maxChars)
       if (!cleaned) continue
       messages.push({ role: entry.role, text: cleaned })
     }
@@ -1103,6 +1114,43 @@ export function createOrcaCli(options?: {
     return first
   }
 
+  // Some bots reply by mail and leave only NO_REPLY in the transcript.
+  async function readPlanAnswer(chatId: string, messageId: string): Promise<string | undefined> {
+    // Only inspect mail addressed to this plugin. Never enumerate dispatch or agent inboxes.
+    if (!messageId || !isValidChatId(chatId)) return
+    type Mail = { from_handle: string; to_handle: string; thread_id: string; body: string }
+    const data = await callOrcaJson([
+      'orchestration', 'inbox', '--terminal', senderHandle, '--full', '--json', '--limit', '24'
+    ]) as { result: { messages: Mail[] } }
+    const replies = data.result.messages.filter(m =>
+      m.thread_id === messageId && m.from_handle === 'orca_session_id:' + chatId && m.to_handle === senderHandle)
+    if (replies.length > 1) throw new Error('收到多条回信，请检查提炼会话。')
+    return replies[0]?.body
+  }
+
+  // Only an exact, unique new chat may supply a plan. Never guess by recency.
+  async function sendPlanChat(bot: string, subject: string, body: string, beforeSend: () => Promise<void>) {
+    const before = new Set((await listChats(bot, true)).map(chat => chat.id))
+    // A managed Orca agent already has a verified caller. Standalone plugin workers
+    // use the same plugin sender as the existing branch dispatch path.
+    const sender = process.env.ORCA_AGENT_SESSION_ID ? [] : ['--from', senderHandle]
+    const receipt = await withTempBodyFile(body, async file => {
+      await beforeSend()
+      return callOrcaJson([
+        'orchestration', 'send', ...sender, '--to', 'bot:' + bot,
+        '--chat', 'new', '--type', 'question', '--subject', subject,
+        '--body-file', file, '--json', '--full'
+      ])
+    })
+    const id = extractChatIdFromSendReceipt(receipt)
+    const matches = (await listChats(bot, true)).filter(chat =>
+      !before.has(chat.id) && !chat.home && isValidChatId(chat.id) &&
+      (id ? id === chat.id : chat.title.endsWith(subject)))
+    if (matches.length !== 1) throw new Error('已发出但无法唯一确认独立聊窗，请先检查 Bot，勿重复发送。')
+    const message = (receipt as { result?: { message?: { id?: string; from_handle?: string } } })?.result?.message
+    return { chatId: matches[0].id, messageId: message?.from_handle === senderHandle ? message.id : undefined }
+  }
+
   async function sendToNewChat(
     botName: string,
     subject: string,
@@ -1145,7 +1193,7 @@ export function createOrcaCli(options?: {
     if (!chatId) {
       const findCreatedChat = async (includeClosed: boolean): Promise<BotChatInfo | undefined> => {
         const after = await listChats(botName, includeClosed)
-        const validNonHome = after.filter((c) => !c.home && isValidChatId(c.id))
+        const validNonHome = after.filter((c) => !c.home && !isPlanChat(c) && isValidChatId(c.id))
         const newlyCreated = validNonHome.filter((c) => !beforeIds.has(c.id))
         const candidates = newlyCreated.length > 0 ? newlyCreated : validNonHome
         const needleLong = cleanSubject.slice(0, 24)
@@ -1511,6 +1559,9 @@ export function createOrcaCli(options?: {
     listAutomations,
     listWaitingBotItems,
     readChatHistory,
+    sendPlanChat,
+    readPlanAnswer,
+    readPlanHistory,
     openChat,
     closeChat,
     sendToNewChat,

@@ -32,6 +32,7 @@ declare module 'orca' {
     }
     'mindtree.saveState': {
       input: {
+        removedTree?: Pick<MindTree, 'id' | 'rootId' | 'createdAt'>
         trees: MindTree[]
         prefs: UserPrefs
       }

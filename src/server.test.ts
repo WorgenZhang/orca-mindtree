@@ -85,6 +85,26 @@ function createInMemoryBackend(initialTrees: MindTree[] = []): {
 }
 
 describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => {
+  test('方案接口沿用主窗口鉴权，仅接收同源 JSON，拒绝请求不读历史', async () => {
+    const {backend} = createInMemoryBackend()
+    let calls = 0
+    backend.plan = async () => { calls++; return {} }
+    const server = await startMainViewServer(backend)
+    try {
+      const post = (headers: Record<string,string>) => fetch(server.baseUrl + '/api/plan', {
+        method:'POST', headers, body: JSON.stringify({action:'origin'})
+      })
+      const auth = {Authorization:'Bearer ' + server.token}
+      const json = {'Content-Type':'application/json'}
+      assert.equal((await post(json)).status,401)
+      assert.equal((await post({...auth,...json,Origin:'https://example.org'})).status,403)
+      assert.equal((await post(auth)).status,415)
+      assert.equal(calls,0)
+      assert.equal((await post({...auth,...json})).status,200)
+      assert.equal(calls,1)
+    } finally { await server.close() }
+  })
+
   test('严格校验高熵随机 token 与 Origin，拒绝未授权访问与跨站请求', async () => {
     const { backend } = createInMemoryBackend(buildDemoTrees(1_798_372_800_000))
     const server = await startMainViewServer(backend)
