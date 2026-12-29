@@ -3,8 +3,13 @@
   "manifestVersion": 2,
   "id": "mindtree",
   "name": "脉络 · MindTree",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "把复杂方案拆成可视化决策树：按「问明白 / 定方案 / 改功能」派发独立 Bot 子聊窗深聊对比、自动提炼大白话结论、锁定定案后一键合回主线。",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "脉络 · MindTree 插件封面图：深色星夜玻璃风格展示 Orca 可视化 AI 决策树工作区，涵盖主线目标分叉探索、一键派发多 Bot 并行执行、单行结论提炼锁定与否决剪枝"
+  },
   "author": {
     "name": "WorgenZhang",
     "url": "https://github.com/WorgenZhang"

@@ -1,5 +1,7 @@
 # 脉络 · MindTree
 
+![脉络 · MindTree 封面图](assets/cover.png)
+
 > **English Overview**  
 > **MindTree** (`脉络 · MindTree`) is an [Orca](https://onorca.dev) plugin that turns sprawling single-thread AI Bot conversations into an interactive visual decision tree. Split complex topics into focused sub-chats (`Explore`, `Decide`, `Implement`), track live multi-Bot progress across a wide main-window canvas synced with the right sidebar, auto-distill concise conclusions that converge cleanly up the tree, and merge locked decisions back into your main thread in one click.  
 > **Install:** Search `脉络 · MindTree` in the Orca Community Plugin Marketplace, run `orca plugin install WorgenZhang/orca-mindtree`, or grab a ready-to-use package from [GitHub Releases](https://github.com/WorgenZhang/orca-mindtree/releases).
@@ -86,7 +88,7 @@
 3. 也可以直接用终端一条命令安装（无需等待市场索引刷新，立即可用）：
 
 ```bash
-# 从 GitHub 仓库安装最新正式版标签（v0.1.2）
+# 从 GitHub 仓库安装最新正式版标签（v0.1.3）
 orca plugin install WorgenZhang/orca-mindtree
 
 # 按终端输出的指纹完成授权（将 <fingerprint> 替换为实际输出）
@@ -100,7 +102,7 @@ orca plugin update
 
 如果你偏好离线包或指定版本包：
 
-1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.2.tar.gz` 或 `orca-mindtree-v0.1.2.zip`）；
+1. 前往 [Releases 页面](https://github.com/WorgenZhang/orca-mindtree/releases) 下载对应版本的安装包（如 `orca-mindtree-v0.1.3.tar.gz` 或 `orca-mindtree-v0.1.3.zip`）；
 2. 解压到本地目录，例如 `/path/to/orca-mindtree`；
 3. 在终端执行安装并按提示授权：
 
@@ -163,6 +165,9 @@ npm run typecheck
 ---
 
 ## 更新日志
+
+### v0.1.3（2026-12-29）
+- **补齐 Orca 插件市场官方视觉资产**：新增深邃星夜玻璃风格市场封面图（`assets/cover.png`，`1600×1000`）与同源脉络分叉品牌方形小图标（`assets/icon.png`，`512×512`），并在 `orca-plugin.json` 中正式配置 `icon` 与 `cover` 字段，同时更新 README 顶部展示。
 
 ### v0.1.2（2026-12-29）
 - **派发 Bot 支持按层级多选其他节点会话作为参考上下文**：派发弹窗升级为宽屏双栏布局，左栏按父子层级树自由勾选同棵脉络下最多 8 个其他节点的会话（支持关键词搜索、「仅看有会话」筛选、展开/收起、跨 Bot 标注与同会话去重，并对可能不支持 CLI 读取会话的外部 Bot 给出提示），右栏实时预览拼接后的前情提要与字数/会话统计；派发消息内附带参考会话 ID 与按需读取命令，既补足上下文又不往提示词里硬灌整段历史。
