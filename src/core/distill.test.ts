@@ -11,6 +11,7 @@ import {
   isSupersededHistoricalEntry,
   mergeDistilledConclusions,
   normalizeDistilledConclusion,
+  normalizeSingleNodeConclusion,
   sanitizeChatHistoryMessage,
   trimSentenceCleanly
 } from './distill.ts'
@@ -40,6 +41,27 @@ function assertCleanLabeledLines(text: string, minLines = 1, maxLines = 24): str
     assert.ok(!isIncompleteDistillFragment(body), `严禁出现截断残句或无谓语半句：${line}`)
   })
   return lines
+}
+
+function assertSingleNodePlainLine(text: string, maxChars = 132): string {
+  const lines = text.split('\n').filter(Boolean)
+  assert.equal(lines.length, 1, `单节点必须严格只输出 1 条结论，实际 ${lines.length} 条：\n${text}`)
+  const line = lines[0].trim()
+  assert.ok(line.length >= 6, `单节点结论不应为空或过短：${line}`)
+  assert.ok(line.length <= maxChars, `单节点结论应极简克制（<= ${maxChars} 字），实际 ${line.length} 字：${line}`)
+  assert.ok(!/^\d+[.)、．]\s*/.test(line), `单节点结论不应带序号前缀：${line}`)
+  assert.ok(
+    !/^(?:结论|定论|核心结论|方案|改动|改动点|原因|建议|留意|注意|下一步|背景|现状|进展|取舍)[：:]/.test(
+      line
+    ),
+    `单节点结论不应带标签前缀：${line}`
+  )
+  assert.ok(!/^[-*•·]\s+/.test(line), `单节点结论不应带项目符号：${line}`)
+  assert.ok(!line.includes('**'), `不应残留加粗标记：${line}`)
+  assert.ok(!line.includes('###'), `不应残留 Markdown 标题：${line}`)
+  assert.ok(!line.includes('---'), `不应残留 Markdown 分隔线：${line}`)
+  assert.ok(!isIncompleteDistillFragment(line), `严禁出现截断残句或无谓语半句：${line}`)
+  return line
 }
 
 describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术剥离、残句拦截与多子节点公平覆盖', () => {
@@ -91,9 +113,9 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       assert.ok(!normalized.includes(forbidden), `提炼结果不应残留「${forbidden}」：\n${normalized}`)
     }
 
-    // Local heuristic fallback on the exact same noisy child reply keeps only core substance
+    // Local heuristic fallback on the exact same noisy child reply keeps only core substance in strictly 1 line
     const heuristicRes = distillConclusionHeuristic(mixedInput, '自动级联提炼')
-    assertCleanLabeledLines(heuristicRes, 1, 2)
+    assertSingleNodePlainLine(heuristicRes, 100)
     assert.match(heuristicRes, /新增了父节点自底向上级联重炼和手改冲突保护/)
     assert.ok(!heuristicRes.includes('1A'))
     assert.ok(!heuristicRes.includes('热更新'))
@@ -115,10 +137,9 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     ].join('\n')
 
     const fromMultiLine = distillConclusionHeuristic(multiLineReply, '点击节点自动聚焦')
-    const multiLines = assertCleanLabeledLines(fromMultiLine, 2, 3)
+    assertSingleNodePlainLine(fromMultiLine, 100)
     assert.match(fromMultiLine, /平滑居中并锁定最小可读缩放下限/)
     assert.match(fromMultiLine, /扣除右侧|减去右侧详情面板宽度/)
-    assert.ok(multiLines.every((l) => /^(\d+)\. 改动点：/.test(l)))
     assert.ok(!fromMultiLine.includes('Antigravity'))
     assert.ok(!fromMultiLine.includes('Gemini'))
     assert.ok(!fromMultiLine.includes('改好了'))
@@ -129,7 +150,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     const flattenedReply =
       '改好了：已按你的要求用 Antigravity 的 Gemini 模型完成排查，已经彻底解决并热更新到本机插件。 --- ### ✨ 改了什么 - 修复了同 Bot 并发派发导致聊窗 ID 串绑的根因，改为同 Bot 严格串行派发。'
     const fromFlattened = distillConclusionHeuristic(flattenedReply, '修复并发派发串绑')
-    assertCleanLabeledLines(fromFlattened, 1, 2)
+    assertSingleNodePlainLine(fromFlattened, 100)
     assert.match(fromFlattened, /修复了同 Bot 并发派发导致聊窗 ID 串绑的根因/)
     assert.ok(!fromFlattened.includes('Antigravity'))
     assert.ok(!fromFlattened.includes('Gemini'))
@@ -178,7 +199,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     ].join('\n')
 
     const heuristicClean = distillConclusionHeuristic(replyWithFragments, '统一提炼口径')
-    assertCleanLabeledLines(heuristicClean, 1, 2)
+    assertSingleNodePlainLine(heuristicClean, 100)
     assert.match(heuristicClean, /三条提炼路径统一走同一套语义抓取与去噪规则/)
     assert.ok(!heuristicClean.includes('不管是分叉聊完'))
     assert.ok(!heuristicClean.includes('插件会自动去'))
@@ -725,7 +746,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     assert.equal(heuristicRepeated, heuristicMerged, '本地兜底带子树重复提炼必须严格幂等')
   })
 
-  test('Item 407 · 单节点精简验证：15～20 条长对话叶子节点经 AI 话痨输出后处理、本地兜底与多轮增量合并均严格 <= 4 条', async () => {
+  test('Item 407 · 单节点严格 1 条精简验证：15～20 条长对话叶子节点经 AI 话痨输出后处理、本地兜底与多轮增量合并均严格 1 条极简大白话', async () => {
     const longPoints = Array.from(
       { length: 18 },
       (_, i) => `- **改动项${i + 1}**：完成了第 ${i + 1} 个子模块的接口参数校验与错误兜底优化。`
@@ -736,20 +757,19 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       { role: 'assistant' as const, text: longReply }
     ]
 
-    // 1. Prompt explicitly restricts single nodes to 2-3 items (max 4)
+    // 1. Prompt explicitly restricts single nodes to strictly 1 concise plain-language line
     const prompt = buildDistillPrompt({
       nodeTitle: '接口校验专项优化',
       lastSaid: longReply,
       messages: longMessages
     })
-    assert.match(prompt, /2～3 条（最多不超过 4 条）/)
+    assert.match(prompt, /严格只输出 1 条单行极简大白话/)
 
-    // 2. Local heuristic fallback on 18-point single node strictly caps at <= 4 lines
+    // 2. Local heuristic fallback on 18-point single node strictly converges to 1 concise line
     const localRes = distillConclusionHeuristic(longReply, '接口校验专项优化', longMessages)
-    const localLines = assertCleanLabeledLines(localRes, 2, 4)
-    assert.ok(localLines.length <= 4, `单节点本地兜底必须 <= 4 条，实际 ${localLines.length} 条`)
+    assertSingleNodePlainLine(localRes, 100)
 
-    // 3. AI path guardrail: even if talkative model outputs all 18 lines, post-processing strictly caps at <= 4
+    // 3. AI path guardrail: even if talkative model outputs all 18 lines, post-processing strictly converges to 1 line
     const verboseModelOutput = Array.from(
       { length: 18 },
       (_, i) => `${i + 1}. 改动点：完成了第 ${i + 1} 个子模块的接口参数校验与错误兜底优化。`
@@ -764,10 +784,9 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       enableAi: true
     })
     assert.equal(aiFresh.source, 'ai')
-    const aiFreshLines = assertCleanLabeledLines(aiFresh.conclusion, 2, 4)
-    assert.ok(aiFreshLines.length <= 4, `单节点 AI 首版必须 <= 4 条，实际 ${aiFreshLines.length} 条`)
+    assertSingleNodePlainLine(aiFresh.conclusion, 100)
 
-    // 4. Multi-round single-node incremental merge stays <= 4 lines (no snowballing) and idempotent
+    // 4. Multi-round single-node incremental merge stays strictly 1 concise line (no snowballing) and idempotent
     let prev = aiFresh.conclusion
     for (let round = 1; round <= 3; round += 1) {
       const roundText = [
@@ -781,8 +800,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
         previousConclusion: prev,
         enableAi: true
       })
-      const mergedLines = assertCleanLabeledLines(aiMerged.conclusion, 2, 4)
-      assert.ok(mergedLines.length <= 4, `单节点第 ${round} 轮 AI 增量合并必须 <= 4 条`)
+      assertSingleNodePlainLine(aiMerged.conclusion, 132)
       prev = aiMerged.conclusion
     }
 
@@ -793,8 +811,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       undefined,
       localRes
     )
-    const localMergedLines = assertCleanLabeledLines(localMerged1, 2, 4)
-    assert.ok(localMergedLines.length <= 4, '单节点本地兜底增量合并必须 <= 4 条')
+    assertSingleNodePlainLine(localMerged1, 132)
     const localMergedRepeat = distillConclusionHeuristic(
       '补充支持灰度环境独立配置开关与超时告警阈值。',
       '接口校验专项优化',
@@ -1079,7 +1096,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     assert.match(v4Ai.conclusion, /已否决「冷数据归档」/)
   })
 
-  test('Item 410 · 单节点多轮迭代真合并（V1 → V2 → V3 + 早期独立结论 B）：AI 合并、mergeDistilledConclusions 与本地兜底均淘汰 V1/V2 仅留 V3 + B 且 <= 4 条', async () => {
+  test('Item 410 · 单节点多轮迭代真合并（V1 → V2 → V3 + 早期独立结论 B）：AI 合并、mergeDistilledConclusions 与本地兜底均淘汰 V1/V2 仅留 V3 + B 且严格 1 条', async () => {
     const turn1 = [
       '鉴权层统一采用短生命周期 JWT 搭配无感刷新令牌。',
       '缓存策略采用本地内存 LRU，过期时间设为 5 分钟。'
@@ -1097,10 +1114,9 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       { role: 'assistant' as const, text: turn3 }
     ]
 
-    // 1. 本地兜底：全量多轮首提炼 -> 淘汰 V1(内存 LRU / 5 分钟) 与 V2(SQLite / 15 分钟)，仅留 V3(Redis / 30 分钟) + 早期独立结论 B(JWT)
+    // 1. 本地兜底：全量多轮首提炼 -> 淘汰 V1(内存 LRU / 5 分钟) 与 V2(SQLite / 15 分钟)，仅留 V3(Redis / 30 分钟) + 早期独立结论 B(JWT)，严格 1 条
     const freshLocal = distillConclusionHeuristic(turn3, '缓存与鉴权设计', multiTurnMessages)
-    const freshLocalLines = assertCleanLabeledLines(freshLocal, 2, 4)
-    assert.equal(freshLocalLines.length, 2, '多轮改版应收敛为独立结论 B + 最终版 V3 共 2 条')
+    assertSingleNodePlainLine(freshLocal, 100)
     assert.match(freshLocal, /短生命周期 JWT/, '未被推翻的早期独立结论 B 必须完整保留')
     assert.match(freshLocal, /Redis 分布式集群.*30 分钟/, '必须保留最终版本 V3')
     assert.ok(!freshLocal.includes('本地内存 LRU'), '被取代的中间版本 V1 必须淘汰')
@@ -1109,8 +1125,9 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     assert.ok(!freshLocal.includes('15 分钟'), '被取代的 V2 参数必须淘汰')
     assert.ok(!freshLocal.includes('API Error'), '上游 429/503 报错噪声必须过滤')
 
-    // 2. 本地兜底：逐轮增量提炼（R1 -> R2 -> R3），每轮都严格去旧留新、不堆叠旧版本
+    // 2. 本地兜底：逐轮增量提炼（R1 -> R2 -> R3），每轮都严格去旧留新、始终保持严格 1 条
     const incR1 = distillConclusionHeuristic(turn1, '缓存与鉴权设计', [{ role: 'assistant', text: turn1 }])
+    assertSingleNodePlainLine(incR1, 100)
     const incR2 = distillConclusionHeuristic(
       turn2,
       '缓存与鉴权设计',
@@ -1121,14 +1138,13 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       undefined,
       incR1
     )
-    assertCleanLabeledLines(incR2, 2, 4)
+    assertSingleNodePlainLine(incR2, 132)
     assert.match(incR2, /短生命周期 JWT/)
     assert.match(incR2, /SQLite 本地持久化.*15 分钟/)
     assert.ok(!incR2.includes('本地内存 LRU'), 'R2 增量合并必须淘汰 V1')
 
     const incR3 = distillConclusionHeuristic(turn3, '缓存与鉴权设计', multiTurnMessages, undefined, incR2)
-    const incR3Lines = assertCleanLabeledLines(incR3, 2, 4)
-    assert.equal(incR3Lines.length, 2)
+    assertSingleNodePlainLine(incR3, 132)
     assert.match(incR3, /短生命周期 JWT/, 'R3 后独立结论 B 仍须完整保留')
     assert.match(incR3, /Redis 分布式集群.*30 分钟/, 'R3 后必须以最终版 V3 为准')
     assert.ok(!incR3.includes('本地内存 LRU'))
@@ -1138,7 +1154,7 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     const incR3Repeat = distillConclusionHeuristic(turn3, '缓存与鉴权设计', multiTurnMessages, undefined, incR3)
     assert.equal(incR3Repeat, incR3)
 
-    // 3. 历史上旧版「只追加不合并」已堆积 [V1, V2, B] -> 迎来 V3 时 1 条新结论同时淘汰 V1 和 V2（多对一淘汰）
+    // 3. 历史上旧版「只追加不合并」已堆积 [V1, V2, B] -> 迎来 V3 时 1 条新结论同时淘汰 V1 和 V2（多对一淘汰）并收敛为严格 1 条
     const legacyAppendOnlyHistory = [
       '1. 方案：缓存策略采用本地内存 LRU，过期时间设为 5 分钟。',
       '2. 方案：缓存策略改为 SQLite 本地持久化，过期时间调整为 15 分钟。',
@@ -1150,14 +1166,13 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       '1. 方案：缓存策略最终采用 Redis 分布式集群，过期时间定为 30 分钟。',
       { preferIncomingOnMatch: true }
     )
-    const mergedDirectLines = assertCleanLabeledLines(mergedDirect, 2, 4)
-    assert.equal(mergedDirectLines.length, 2, '1 条 V3 必须同时淘汰旧历史里的 V1 和 V2，只留 V3 + B')
+    assertSingleNodePlainLine(mergedDirect, 132)
     assert.match(mergedDirect, /Redis 分布式集群.*30 分钟/)
     assert.match(mergedDirect, /短生命周期 JWT/)
     assert.ok(!mergedDirect.includes('本地内存 LRU'))
     assert.ok(!mergedDirect.includes('SQLite'))
 
-    // 4. AI 路径增量真合并：即便模型用完全精炼的新措辞重写 V3 并保留 B，后处理也绝不把 V1/V2 从历史捞回来
+    // 4. AI 路径增量真合并：即便模型吐出多条或用新措辞重写 V3 并保留 B，后处理均严格收口为 1 条且绝不把 V1/V2 从历史捞回来
     let capturedPrompt = ''
     const aiConsolidate = createAiAssist({
       invokeModel: async (prompt) => {
@@ -1176,9 +1191,8 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
       enableAi: true
     })
     assert.equal(aiRes.source, 'ai')
-    assert.match(capturedPrompt, /单节点真合并铁律|去旧留新/)
-    const aiLines = assertCleanLabeledLines(aiRes.conclusion, 2, 4)
-    assert.equal(aiLines.length, 2, 'AI 真合并后严禁捞回被淘汰的 V1/V2')
+    assert.match(capturedPrompt, /单节点增量真合并铁律|去旧留新/)
+    assertSingleNodePlainLine(aiRes.conclusion, 132)
     assert.match(aiRes.conclusion, /短生命周期 JWT/)
     assert.match(aiRes.conclusion, /Redis 分布式集群/)
     assert.ok(!aiRes.conclusion.includes('本地内存 LRU'))
@@ -1521,6 +1535,134 @@ describe('脉络提炼质量专项（Item 395）：语义抓取、过程话术�
     assert.ok(!sanitized.includes('orca_session_id:99999999'), '附带会话 ID 必须被剥离')
     assert.ok(!sanitized.includes('orca agent read'), '读取指引命令必须被剥离')
     assert.ok(!sanitized.includes('期望回复方式'), '原有「期望回复方式」剥离规则必须继续生效')
+  })
+
+  test('专项：子节点严格单条极简大白话（AI 多条收敛、剔除背景留意次要项、本地兜底去噪、父节点兼容新格式单条子节点 1 对 1 汇总）', async () => {
+    // ① 即便 AI 无视 Prompt 吐出 4 条含背景/核心/留意/下一步的编号列表，单节点后处理严格剔除次要项并收敛为 1 条极简大白话
+    const talkativeAi = createAiAssist({
+      invokeModel: async () =>
+        [
+          '1. 背景：之前插件更新后老用户偶尔看不到新按钮，我们排查了缓存机制。',
+          '2. 原因：定位到已打开的大视图页签命中浏览器强缓存且 URL 缺少资源版本号。',
+          '3. 留意：首次升级后老页签需要重连一次。',
+          '4. 下一步：后续可以再观察一周用户反馈。'
+        ].join('\n')
+    })
+
+    const singleAiRes = await talkativeAi.distillConclusion({
+      nodeTitle: '旧页签不刷新根因',
+      lastSaid: '定位到已打开的大视图页签命中浏览器强缓存且 URL 缺少资源版本号。',
+      messages: [
+        { role: 'assistant', text: '定位到已打开的大视图页签命中浏览器强缓存且 URL 缺少资源版本号。' }
+      ],
+      enableAi: true
+    })
+    assert.equal(singleAiRes.source, 'ai')
+    const singleLine = assertSingleNodePlainLine(singleAiRes.conclusion, 100)
+    assert.match(singleLine, /命中浏览器强缓存且 URL 缺少资源版本号/)
+    assert.ok(!singleLine.includes('之前插件更新后'), '次要背景铺垫应被剔除')
+    assert.ok(!singleLine.includes('首次升级后老页签需要重连一次'), '次要留意边角应被剔除')
+    assert.ok(!singleLine.includes('观察一周'), '次要下一步应被剔除')
+
+    // 显式调用 normalizeSingleNodeConclusion / normalizeDistilledConclusion({ singleNode: true }) 行为完全一致
+    const directSingle = normalizeSingleNodeConclusion(
+      '1. 背景：先对比了三种方案。\n2. 结论：选中外框已改成亮紫色，不再和「聊着呢」撞色。\n3. 留意：记得刷新页签。'
+    )
+    assert.equal(
+      directSingle,
+      normalizeDistilledConclusion(
+        '1. 背景：先对比了三种方案。\n2. 结论：选中外框已改成亮紫色，不再和「聊着呢」撞色。\n3. 留意：记得刷新页签。',
+        { singleNode: true }
+      )
+    )
+    assert.equal(directSingle, '选中外框已改成亮紫色，不再和「聊着呢」撞色。')
+
+    // ② 本地启发式兜底遇到含背景铺垫 + 核心结论 + 次要留意/下一步的多段回复：严格输出 1 条且过滤无关内容
+    const noisySingleReply = [
+      '### 背景说明',
+      '经过压测对比，我们看了三种缓存结构和五套监控面板。',
+      '### 最终方案',
+      '- 选定 ClickHouse 存行为日志并按天分区，查询延迟降到毫秒级。',
+      '### 留意',
+      '- 后续上线前别忘了通知值班同学观察一周。'
+    ].join('\n')
+    const localSingle = distillConclusionHeuristic(noisySingleReply, '日志存储选型', [
+      { role: 'assistant', text: noisySingleReply }
+    ])
+    assertSingleNodePlainLine(localSingle, 100)
+    assert.match(localSingle, /选定 ClickHouse 存行为日志并按天分区/)
+    assert.ok(!localSingle.includes('经过压测对比'), '本地兜底应过滤纯铺垫背景')
+    assert.ok(!localSingle.includes('通知值班同学'), '本地兜底应过滤次要留意事项')
+
+    // ③ 父节点汇总多个采用「新格式单条纯大白话（无 1. 结论：前缀）」的子节点：仍严格 1 叶子 1 条多行汇总不被误伤
+    let parentTree = createTree({
+      title: '前端体验升级总脉络',
+      rootBotName: '架构助手',
+      now: 9000
+    })
+    const plainLeafSpecs: Array<{
+      id: string
+      role: 'implement' | 'decision' | 'explore'
+      title: string
+      conclusion: string
+    }> = [
+      {
+        id: 'pl_1',
+        role: 'implement',
+        title: '选中外框配色',
+        conclusion: '选中外框改成亮紫色，不再和「聊着呢」状态色撞色。'
+      },
+      {
+        id: 'pl_2',
+        role: 'decision',
+        title: '推送通道选型',
+        conclusion: '推送通道选用 SSE 单向流加 HTTP 上行，运维简单且天然支持断线续传。'
+      },
+      {
+        id: 'pl_3',
+        role: 'explore',
+        title: '老页签缓存根因',
+        conclusion: '定位到旧页签命中强缓存且 URL 缺少资源版本号导致未加载新版。'
+      }
+    ]
+    let ts = 9100
+    for (const spec of plainLeafSpecs) {
+      parentTree = addChildNode(parentTree, parentTree.rootId, {
+        id: spec.id,
+        role: spec.role,
+        title: spec.title,
+        now: ts++
+      }).tree
+      parentTree = decideNode(parentTree, spec.id, spec.conclusion, ts++)
+    }
+    parentTree = addChildNode(parentTree, parentTree.rootId, {
+      id: 'pl_rej',
+      role: 'decision',
+      title: '长轮询方案',
+      now: ts++
+    }).tree
+    parentTree = rejectNode(parentTree, 'pl_rej', '空转请求过多', ts++)
+
+    const parentLineage = buildDistillLineageContext(parentTree, parentTree.rootId)
+    assert.equal(parentLineage.descendants.length, 4)
+
+    const parentPrompt = buildDistillPrompt({
+      nodeTitle: parentTree.title,
+      lastSaid: '',
+      messages: [],
+      lineage: parentLineage
+    })
+    assert.match(parentPrompt, /不设总条数硬上限、不设总字数上限/)
+    assert.match(parentPrompt, /选中外框改成亮紫色/)
+    assert.match(parentPrompt, /SSE 单向流加 HTTP 上行/)
+
+    const parentLocal = distillConclusionHeuristic('', parentTree.title, [], parentLineage)
+    const parentLines = assertCleanLabeledLines(parentLocal, 4, 4)
+    assert.equal(parentLines.length, 4, '父节点汇总 4 个新格式单条子节点必须仍完整保留 4 条 1 叶子 1 条')
+    assert.match(parentLocal, /「选中外框配色」.*亮紫色/)
+    assert.match(parentLocal, /「推送通道选型」.*SSE 单向流/)
+    assert.match(parentLocal, /「老页签缓存根因」.*强缓存/)
+    assert.match(parentLocal, /已否决「长轮询方案」（空转请求过多）/)
   })
 })
 

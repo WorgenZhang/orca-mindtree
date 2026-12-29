@@ -328,13 +328,16 @@ export interface DistilledEntry {
   preserve?: boolean
 }
 
-export const MAX_SINGLE_NODE_DISTILL_SENTENCES = 4
-export const MAX_FRESH_DISTILL_SENTENCES = 4
-export const MAX_FRESH_DISTILL_CHARS = 360
-export const MAX_MERGED_DISTILL_SENTENCES = 4
-export const MAX_MERGED_DISTILL_HARD_CAP = 4
-export const MAX_MERGED_DISTILL_CHARS = 360
-export const MAX_MERGED_DISTILL_BODY_CHARS = 76
+export const MAX_SINGLE_NODE_DISTILL_SENTENCES = 1
+export const MAX_SINGLE_NODE_FRESH_CHARS = 90
+export const MAX_SINGLE_NODE_MERGED_CHARS = 120
+export const MAX_SINGLE_NODE_CLAUSES = 3
+export const MAX_FRESH_DISTILL_SENTENCES = 1
+export const MAX_FRESH_DISTILL_CHARS = 90
+export const MAX_MERGED_DISTILL_SENTENCES = 1
+export const MAX_MERGED_DISTILL_HARD_CAP = 1
+export const MAX_MERGED_DISTILL_CHARS = 120
+export const MAX_MERGED_DISTILL_BODY_CHARS = 90
 
 const PLACEHOLDER_CONCLUSION_RE =
   /(?:目前还在推进中，暂未形成明确结论|暂未读取到明确结论，可等对话完成后再提炼)/
@@ -1508,21 +1511,300 @@ export function consolidateSingleNodeEntries(entries: readonly DistilledEntry[])
   return out
 }
 
+const SINGLE_NODE_SECONDARY_LABELS = new Set(['背景', '现状', '留意', '下一步', '进展'])
+const SINGLE_NODE_FRAMING_LEAD_RE =
+  /^(?:经过.{1,10}(?:压测|对比|排查|调研|分析)|之前|原本|此前|目前现状|下面|具体如下|本次主要|这里有|我们看了)/
+
+function isSecondarySingleNodeEntry(entry: DistilledEntry): boolean {
+  const tag = entry.label ?? entry.sectionHint
+  if (tag && SINGLE_NODE_SECONDARY_LABELS.has(tag)) return true
+  if (!tag && SINGLE_NODE_FRAMING_LEAD_RE.test(entry.body.trim())) return true
+  return false
+}
+
+/**
+ * Splits a single-node conclusion into independent semantic clauses on top-level
+ * sentence/semicolon boundaries (`；`, `;`, `。`, `！`, `？`, `!`, `?`) while strictly
+ * respecting nested brackets/quotes (`「」『』（）()【】`) and never producing fragments.
+ */
+function splitClausesRespectingPairs(text: string): string[] {
+  const trimmed = text.trim()
+  if (!trimmed) return []
+
+  const openToClose: Record<string, string> = {
+    '「': '」',
+    '『': '』',
+    '（': '）',
+    '(': ')',
+    '【': '】'
+  }
+  const closeSet = new Set(Object.values(openToClose))
+  const sepSet = new Set(['；', ';', '。', '！', '？', '!', '?'])
+
+  const rawSegments: string[] = []
+  const stack: string[] = []
+  let start = 0
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (openToClose[ch]) {
+      stack.push(openToClose[ch])
+    } else if (closeSet.has(ch) && stack.length > 0 && stack[stack.length - 1] === ch) {
+      stack.pop()
+    } else if (stack.length === 0 && sepSet.has(ch)) {
+      const piece = trimmed.slice(start, i + 1).trim()
+      if (piece) rawSegments.push(piece)
+      start = i + 1
+    }
+  }
+  if (start < trimmed.length) {
+    const tail = trimmed.slice(start).trim()
+    if (tail) rawSegments.push(tail)
+  }
+
+  if (rawSegments.length <= 1) return [trimmed]
+
+  const cleanedSegments: string[] = []
+  for (const seg of rawSegments) {
+    const core = seg.replace(/[。.；;，,]+$/, '').trim()
+    if (core.length < 6 || hasUnbalancedPairs(core) || isIncompleteDistillFragment(core)) {
+      return [trimmed]
+    }
+    cleanedSegments.push(seg)
+  }
+  return cleanedSegments
+}
+
+function expandSingleNodeEntries(entries: readonly DistilledEntry[]): DistilledEntry[] {
+  const expanded: DistilledEntry[] = []
+  for (const entry of entries) {
+    const body = entry.body.trim()
+    if (!body) continue
+    if (extractLeadingNodeScope(body)) {
+      expanded.push(entry)
+      continue
+    }
+    const clauses = splitClausesRespectingPairs(body)
+    if (clauses.length <= 1) {
+      expanded.push(entry)
+      continue
+    }
+    for (let i = 0; i < clauses.length; i += 1) {
+      const sub = extractLabeledDistillLine(clauses[i])
+      const clauseBody = sub.body || clauses[i].trim()
+      if (!clauseBody || clauseBody.length < 4) continue
+      expanded.push({
+        label: i === 0 ? entry.label ?? sub.label : sub.label ?? entry.label,
+        body: clauseBody,
+        sectionHint: entry.sectionHint,
+        preserve: entry.preserve
+      })
+    }
+  }
+  return expanded
+}
+
+function isHistoricalClauseCoveredByIncoming(
+  histBody: string,
+  fullIncomingText: string
+): boolean {
+  const histAscii = extractDistinctiveAsciiTokens(histBody)
+  const histQuoted = extractQuotedTerms(histBody)
+  const histCjk = extractCjkNonGenericBigrams(histBody)
+  const totalUnits = histAscii.size + histQuoted.size + histCjk.size
+  if (totalUnits < 2) return false
+
+  const incLower = fullIncomingText.toLowerCase()
+  const incAscii = extractDistinctiveAsciiTokens(fullIncomingText)
+  const incQuoted = extractQuotedTerms(fullIncomingText)
+  const incCjk = extractCjkNonGenericBigrams(fullIncomingText)
+
+  let matchedAscii = 0
+  for (const token of histAscii) {
+    if (incAscii.has(token) || incLower.includes(token)) matchedAscii += 1
+  }
+  let matchedQuoted = 0
+  for (const term of histQuoted) {
+    if (incQuoted.has(term) || normalizeForDedup(fullIncomingText).includes(term)) {
+      matchedQuoted += 1
+    }
+  }
+  let matchedCjk = 0
+  for (const gram of histCjk) {
+    if (incCjk.has(gram)) matchedCjk += 1
+  }
+
+  const matchedUnits = matchedAscii + matchedQuoted + matchedCjk
+  return (
+    matchedUnits / totalUnits >= 0.55 &&
+    (matchedAscii >= 1 || matchedQuoted >= 1 || matchedCjk >= 2)
+  )
+}
+
+function stripClauseEndPunct(clause: string): string {
+  return clause
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/[。.；;，,]+$/, '')
+    .trim()
+}
+
+function ensureSingleSentenceEndPunct(text: string): string {
+  const clean = text.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  return /[。！？!?…]$/.test(clean) ? clean : `${clean}。`
+}
+
+/**
+ * Formats single-node (leaf / standalone child) entries into STRICTLY 1 clean, plain-language,
+ * single-line conclusion with NO numbering prefix (`1. `), NO label prefix (`结论：`), and NO newlines.
+ * - Filters process/meta noise, incomplete fragments, duplicates, and superseded intermediate versions.
+ * - In `fresh` mode, drops secondary framing/caveat clutter (`背景`/`现状`/`留意`/`下一步`) when
+ *   substantive core points exist, and keeps 1 concise statement (at most 2 short complementary core
+ *   clauses joined by `；` within budget, never turning verbose lists into bloated paragraphs).
+ * - In `merged` mode, fuses retained uncontradicted historical cores with new/updated cores into
+ *   strictly 1 concise line within `maxTotalChars` (default 120 chars).
+ */
+export function formatSingleNodeConclusion(
+  entries: readonly DistilledEntry[],
+  options?: {
+    mode?: 'fresh' | 'merged'
+    maxTotalChars?: number
+    maxClauses?: number
+  }
+): string {
+  const mode = options?.mode ?? 'fresh'
+  const maxTotalChars =
+    options?.maxTotalChars ??
+    (mode === 'merged' ? MAX_SINGLE_NODE_MERGED_CHARS : MAX_SINGLE_NODE_FRESH_CHARS)
+  const maxClauses = Math.max(1, options?.maxClauses ?? MAX_SINGLE_NODE_CLAUSES)
+
+  const sanitized: DistilledEntry[] = []
+  for (const entry of entries) {
+    const cleaned = extractLabeledDistillLine(entry.body)
+    let body = stripLeadingStructuralPrefixes(cleaned.body)
+    const explicitLabel =
+      (entry.label ? normalizeShortLabel(entry.label) : null) ?? cleaned.label ?? undefined
+    if (explicitLabel && (body.startsWith(`${explicitLabel}：`) || body.startsWith(`${explicitLabel}:`))) {
+      body = body.slice(explicitLabel.length + 1).trim()
+    }
+    if (!body) continue
+    if (entry.preserve) {
+      if (body.length < 4 || isPlaceholderConclusionBody(body)) continue
+    } else if (isNoisyDistillSentence(body) || isPlaceholderConclusionBody(body)) {
+      continue
+    }
+    if (sanitized.some((existing) => isNearDuplicateSentence(existing.body, body))) continue
+    sanitized.push({
+      label: explicitLabel,
+      body,
+      sectionHint: entry.sectionHint,
+      preserve: entry.preserve
+    })
+  }
+
+  if (sanitized.length === 0) return ''
+
+  const consolidated = consolidateSingleNodeEntries(sanitized)
+  if (consolidated.length === 0) return ''
+
+  // Drop secondary framing/caveat clutter in fresh mode when substantive core points exist;
+  // in merged mode, callers already prioritized core entries over secondary caveats.
+  const coreOnly = consolidated.filter((e) => !isSecondarySingleNodeEntry(e))
+  const candidates: DistilledEntry[] =
+    mode === 'fresh' && coreOnly.length > 0 ? coreOnly : consolidated
+
+  // Verbose multi-item lists (> 4 clean core points) in fresh mode collapse straight to the single sharpest core statement
+  const isVerboseFreshList = mode === 'fresh' && candidates.length > 4
+  const effectiveMaxClauses = isVerboseFreshList ? 1 : maxClauses
+
+  const picked: string[] = []
+  let usedChars = 0
+
+  for (const item of candidates) {
+    if (picked.length >= effectiveMaxClauses) break
+    const rawClause = stripClauseEndPunct(item.body)
+    if (!rawClause || (!item.preserve && isIncompleteDistillFragment(rawClause))) continue
+
+    if (picked.length === 0) {
+      if (rawClause.length + 1 <= maxTotalChars) {
+        picked.push(rawClause)
+        usedChars = rawClause.length
+      } else {
+        const trimmed = stripClauseEndPunct(trimSentenceCleanly(item.body, maxTotalChars))
+        const safeFirst =
+          trimmed && (item.preserve || !isIncompleteDistillFragment(trimmed)) ? trimmed : rawClause
+        picked.push(safeFirst)
+        usedChars = safeFirst.length
+        break
+      }
+      continue
+    }
+
+    const sepLen = 1 // '；'
+    const projected = usedChars + sepLen + rawClause.length + 1 // +1 for trailing '。'
+    if (projected <= maxTotalChars) {
+      picked.push(rawClause)
+      usedChars += sepLen + rawClause.length
+      continue
+    }
+
+    // In merged mode, gently tighten an overly long extra clause at a clean boundary if room allows
+    if (mode === 'merged') {
+      const remaining = maxTotalChars - usedChars - sepLen - 1
+      if (remaining >= 22) {
+        const tightened = stripClauseEndPunct(trimSentenceCleanly(item.body, remaining))
+        if (
+          tightened.length >= 10 &&
+          tightened.length <= remaining &&
+          (item.preserve || !isIncompleteDistillFragment(tightened))
+        ) {
+          picked.push(tightened)
+          usedChars += sepLen + tightened.length
+        }
+      }
+    }
+  }
+
+  if (picked.length === 0) {
+    const fallback = stripClauseEndPunct(trimSentenceCleanly(candidates[0].body, maxTotalChars))
+    return ensureSingleSentenceEndPunct(fallback || candidates[0].body)
+  }
+
+  return ensureSingleSentenceEndPunct(picked.join('；'))
+}
+
+/**
+ * Normalizes raw LLM output for a single/leaf node into STRICTLY 1 clean plain-language line
+ * (no numbering prefix, no label prefix, no newlines, no process/meta noise, no secondary clutter).
+ */
+export function normalizeSingleNodeConclusion(
+  raw: string,
+  options?: {
+    mode?: 'fresh' | 'merged'
+    maxTotalChars?: number
+    maxClauses?: number
+  }
+): string {
+  const parsed = parseRawDistilledEntries(raw, Number.POSITIVE_INFINITY)
+  if (parsed.length === 0) return ''
+  const expanded = expandSingleNodeEntries(parsed)
+  return formatSingleNodeConclusion(expanded, options)
+}
+
 /**
  * Incrementally merges `incoming` (raw LLM text or structured heuristic entries) onto a node's
  * existing `previousConclusion`:
- * - When `previousConclusion` has no substantive historical entries, formats `incoming` cleanly.
- * - When `previousConclusion` has substantive entries:
- *   - Truly consolidates multi-turn iterations (V1 -> V2 -> V3): a newer incoming point replaces
- *     ALL historical entries it supersedes (not just the first one), eliminating stale intermediate
- *     revisions instead of appending old and new side by side;
- *   - Retains uncontradicted, independent earlier conclusions (including user-written entries);
- *   - Deduplicates exact/near-duplicate entries (idempotent across repeated triggers);
- *   - When `replaceSameScopeInPlace` is enabled, replaces ALL existing entries sharing the same
- *     leading node scope (`「节点标题」`) with the single incoming entry so duplicate legacy lines
- *     for the same leaf are eliminated;
- *   - For single nodes (`unlimited !== true`), strictly enforces `<= 4` items (`MAX_MERGED_DISTILL_HARD_CAP`)
- *     while keeping repeated runs strictly idempotent.
+ * - When `unlimited === true` (parent subtree rollup mode): preserves multi-line 1-to-1 numbered
+ *   labeled format (`1. <标签>：「节点标题」……`) with zero hard cap.
+ * - When `unlimited !== true` (single leaf/standalone node mode):
+ *   - Truly consolidates multi-turn iterations (V1 -> V2 -> V3) at clause granularity so a newer
+ *     incoming point replaces ALL historical clauses it supersedes while keeping uncontradicted
+ *     independent historical cores (including user-written entries);
+ *   - Recognizes when AI already synthesized/rephrased a historical core into its concise output so
+ *     the old phrasing is never duplicated back;
+ *   - Always converges the final output to STRICTLY 1 concise plain-language line (no numbering/label
+ *     prefixes, no newlines, strictly idempotent across repeated triggers).
  */
 export function mergeDistilledConclusions(
   previousConclusion: string | undefined,
@@ -1542,18 +1824,21 @@ export function mergeDistilledConclusions(
   const rawHistoricalEntries = parseHistoricalDistillEntries(previousConclusion)
   const historicalEntries = isUnlimited
     ? rawHistoricalEntries
-    : consolidateSingleNodeEntries(rawHistoricalEntries)
+    : consolidateSingleNodeEntries(expandSingleNodeEntries(rawHistoricalEntries))
   const rawIncomingEntries =
     typeof incoming === 'string'
       ? parseRawDistilledEntries(
           incoming,
-          isUnlimited ? Number.POSITIVE_INFINITY : options?.maxBodyChars ?? Number.POSITIVE_INFINITY
+          isUnlimited ? Number.POSITIVE_INFINITY : Number.POSITIVE_INFINITY
         )
       : [...incoming]
 
   const sanitizedIncoming: DistilledEntry[] = []
   const seenIncomingScopes = new Set<string>()
-  for (const item of rawIncomingEntries) {
+  const expandedRawIncoming = isUnlimited
+    ? rawIncomingEntries
+    : expandSingleNodeEntries(rawIncomingEntries)
+  for (const item of expandedRawIncoming) {
     const cleaned = extractLabeledDistillLine(item.body)
     const body = cleaned.body
     if (!body || isNoisyDistillSentence(body) || isPlaceholderConclusionBody(body)) continue
@@ -1581,31 +1866,38 @@ export function mergeDistilledConclusions(
 
   // Fresh first-version mode when no substantive historical conclusions exist
   if (historicalEntries.length === 0) {
+    if (!isUnlimited) {
+      return formatSingleNodeConclusion(cleanIncomingEntries, {
+        mode: 'fresh',
+        maxTotalChars: options?.maxTotalChars ?? MAX_SINGLE_NODE_FRESH_CHARS
+      })
+    }
     return formatDistilledEntries(cleanIncomingEntries, {
-      maxSentences:
-        options?.maxSentences ??
-        (isUnlimited ? Number.POSITIVE_INFINITY : MAX_FRESH_DISTILL_SENTENCES),
-      maxTotalChars:
-        options?.maxTotalChars ??
-        (isUnlimited ? Number.POSITIVE_INFINITY : MAX_FRESH_DISTILL_CHARS),
-      maxBodyChars:
-        options?.maxBodyChars ??
-        (isUnlimited ? Number.POSITIVE_INFINITY : MAX_MERGED_DISTILL_BODY_CHARS)
+      maxSentences: options?.maxSentences ?? Number.POSITIVE_INFINITY,
+      maxTotalChars: options?.maxTotalChars ?? Number.POSITIVE_INFINITY,
+      maxBodyChars: options?.maxBodyChars ?? Number.POSITIVE_INFINITY
     })
   }
 
   const effectiveMaxSentences = isUnlimited
     ? options?.maxSentences ?? Number.POSITIVE_INFINITY
-    : options?.maxSentences ?? MAX_MERGED_DISTILL_HARD_CAP
+    : MAX_SINGLE_NODE_CLAUSES
   const effectiveMaxTotalChars = isUnlimited
     ? options?.maxTotalChars ?? Number.POSITIVE_INFINITY
-    : options?.maxTotalChars ?? MAX_MERGED_DISTILL_CHARS
+    : options?.maxTotalChars ?? MAX_SINGLE_NODE_MERGED_CHARS
   const effectiveMaxBodyChars = isUnlimited
     ? options?.maxBodyChars ?? Number.POSITIVE_INFINITY
     : options?.maxBodyChars ?? MAX_MERGED_DISTILL_BODY_CHARS
 
   // No substantive new points (e.g. latest turn only had process noise) -> preserve history intact
   if (cleanIncomingEntries.length === 0) {
+    if (!isUnlimited) {
+      return formatSingleNodeConclusion(historicalEntries, {
+        mode: 'merged',
+        maxTotalChars: effectiveMaxTotalChars,
+        maxClauses: MAX_SINGLE_NODE_CLAUSES
+      })
+    }
     return formatDistilledEntries(historicalEntries, {
       maxSentences: effectiveMaxSentences,
       maxTotalChars: effectiveMaxTotalChars,
@@ -1614,6 +1906,9 @@ export function mergeDistilledConclusions(
   }
 
   const preferIncoming = options?.preferIncomingOnMatch ?? true
+  const fullIncomingText = !isUnlimited
+    ? cleanIncomingEntries.map((e) => e.body).join('；')
+    : ''
   const consumedIncoming = new Set<number>()
   const emittedIncoming = new Set<number>()
   interface TaggedMergedEntry {
@@ -1719,11 +2014,40 @@ export function mergeDistilledConclusions(
       continue
     }
 
-    // 5. Uncontradicted independent historical conclusion -> keep intact
+    // 5. In single-node mode, recognize when incoming already rephrased/synthesized this historical core
+    if (!isUnlimited && isHistoricalClauseCoveredByIncoming(hist.body, fullIncomingText)) {
+      matchedOrUpdatedCount += 1
+      let coverIdx = -1
+      for (let i = 0; i < cleanIncomingEntries.length; i += 1) {
+        if (isHistoricalClauseCoveredByIncoming(hist.body, cleanIncomingEntries[i].body)) {
+          coverIdx = i
+          break
+        }
+      }
+      if (coverIdx >= 0) {
+        consumedIncoming.add(coverIdx)
+        if (!emittedIncoming.has(coverIdx)) {
+          emittedIncoming.add(coverIdx)
+          const inc = cleanIncomingEntries[coverIdx]
+          taggedMerged.push({
+            kind: 'matched',
+            entry: {
+              label: inc.label ?? hist.label,
+              body: inc.body,
+              sectionHint: inc.sectionHint ?? hist.sectionHint
+            }
+          })
+        }
+      }
+      continue
+    }
+
+    // 6. Uncontradicted independent historical conclusion -> keep intact
     taggedMerged.push({ kind: 'unmatched_hist', entry: hist })
   }
 
-  // 6. Append genuinely new incoming entries
+  // 7. Append genuinely new incoming entries (in single-node mode, drop secondary caveats if new core points exist)
+  const remainingNewIncoming: DistilledEntry[] = []
   for (let i = 0; i < cleanIncomingEntries.length; i += 1) {
     if (consumedIncoming.has(i) || emittedIncoming.has(i)) continue
     const inc = cleanIncomingEntries[i]
@@ -1739,6 +2063,12 @@ export function mergeDistilledConclusions(
         continue
       }
     }
+    remainingNewIncoming.push(inc)
+  }
+  const hasNewCoreIncoming =
+    !isUnlimited && remainingNewIncoming.some((inc) => !isSecondarySingleNodeEntry(inc))
+  for (const inc of remainingNewIncoming) {
+    if (hasNewCoreIncoming && isSecondarySingleNodeEntry(inc)) continue
     taggedMerged.push({ kind: 'new_inc', entry: inc })
   }
 
@@ -1746,51 +2076,56 @@ export function mergeDistilledConclusions(
   if (!Number.isFinite(effectiveMaxSentences) || taggedMerged.length <= effectiveMaxSentences) {
     finalEntries = taggedMerged.map((t) => t.entry)
   } else {
-    // Single-node concise cap (<= 4): keep results crisp & idempotent without snowballing
     const cap = effectiveMaxSentences
     const matchedItems = taggedMerged.filter((t) => t.kind === 'matched')
     const unmatchedHistItems = taggedMerged.filter((t) => t.kind === 'unmatched_hist')
     const newIncItems = taggedMerged.filter((t) => t.kind === 'new_inc')
 
-    const keepSet = new Set<TaggedMergedEntry>()
-    if (preferIncoming && matchedOrUpdatedCount > 0) {
-      // Synthesized/evolved merge: prioritize updated/matched points + new points, then remaining independent history
-      for (const item of matchedItems) {
-        if (keepSet.size >= cap) break
-        keepSet.add(item)
-      }
-      for (const item of newIncItems) {
-        if (keepSet.size >= cap) break
-        keepSet.add(item)
-      }
-      for (const item of unmatchedHistItems) {
-        if (keepSet.size >= cap) break
-        keepSet.add(item)
-      }
-    } else {
-      // Safety net (forgetful AI or purely independent new turn): preserve core history while admitting latest point
-      // only when none of the incoming round has landed yet (guarantees strict idempotency on repeats)
-      const reserveForNew =
-        matchedOrUpdatedCount === 0 && newIncItems.length > 0 ? Math.min(newIncItems.length, 1) : 0
-      const maxHistSlots = Math.max(0, cap - reserveForNew)
+    const matchedCore = matchedItems.filter((t) => !isSecondarySingleNodeEntry(t.entry))
+    const matchedSec = matchedItems.filter((t) => isSecondarySingleNodeEntry(t.entry))
+    const newIncCore = newIncItems.filter((t) => !isSecondarySingleNodeEntry(t.entry))
+    const newIncSec = newIncItems.filter((t) => isSecondarySingleNodeEntry(t.entry))
+    const histCore = unmatchedHistItems.filter((t) => !isSecondarySingleNodeEntry(t.entry))
+    const histSec = unmatchedHistItems.filter((t) => isSecondarySingleNodeEntry(t.entry))
 
-      for (const item of taggedMerged) {
-        if (item.kind === 'matched' || item.kind === 'unmatched_hist') {
-          if (keepSet.size >= maxHistSlots) break
-          keepSet.add(item)
-        }
-      }
-      for (const item of newIncItems) {
-        if (keepSet.size >= cap) break
-        keepSet.add(item)
-      }
-      for (const item of unmatchedHistItems) {
-        if (keepSet.size >= cap) break
+    const keepSet = new Set<TaggedMergedEntry>()
+    const pushUpTo = (list: readonly TaggedMergedEntry[], limit: number): void => {
+      for (const item of list) {
+        if (keepSet.size >= limit) break
         keepSet.add(item)
       }
     }
 
+    if (preferIncoming && matchedOrUpdatedCount > 0) {
+      // Substantive core entries (matched -> new -> remaining history) always outrank secondary caveats
+      pushUpTo(matchedCore, cap)
+      pushUpTo(newIncCore, cap)
+      pushUpTo(histCore, cap)
+      pushUpTo(matchedSec, cap)
+      pushUpTo(newIncSec, cap)
+      pushUpTo(histSec, cap)
+    } else {
+      const reserveForNew =
+        matchedOrUpdatedCount === 0 && newIncItems.length > 0 ? Math.min(newIncItems.length, 1) : 0
+      const maxHistSlots = Math.max(0, cap - reserveForNew)
+
+      pushUpTo([...matchedCore, ...histCore], maxHistSlots)
+      pushUpTo([...matchedSec, ...histSec], maxHistSlots)
+      pushUpTo(newIncCore, cap)
+      pushUpTo(histCore, cap)
+      pushUpTo(newIncSec, cap)
+      pushUpTo(histSec, cap)
+    }
+
     finalEntries = taggedMerged.filter((item) => keepSet.has(item)).map((item) => item.entry)
+  }
+
+  if (!isUnlimited) {
+    return formatSingleNodeConclusion(finalEntries, {
+      mode: 'merged',
+      maxTotalChars: effectiveMaxTotalChars,
+      maxClauses: MAX_SINGLE_NODE_CLAUSES
+    })
   }
 
   return formatDistilledEntries(finalEntries, {
@@ -1802,7 +2137,8 @@ export function mergeDistilledConclusions(
 
 /**
  * Normalizes raw LLM output into clean, plain-language labeled lines:
- * `1. <2~4字中文短标签>：<大白话结论>`
+ * `1. <2~4字中文短标签>：<大白话结论>` (default / parent multi-item mode),
+ * or STRICTLY 1 clean plain-language line without numbering/label prefix when `singleNode: true`.
  * Strips preambles, code fences, residual Markdown headings/dividers, mixed bullet/number prefixes,
  * double numbers, double labels, template shells, option codes, delivery boilerplate, and incomplete fragments.
  * By default imposes NO hard cap on item count or total characters so full subtree summaries
@@ -1810,8 +2146,21 @@ export function mergeDistilledConclusions(
  */
 export function normalizeDistilledConclusion(
   raw: string,
-  options?: { maxSentences?: number; maxTotalChars?: number; maxBodyChars?: number }
+  options?: {
+    maxSentences?: number
+    maxTotalChars?: number
+    maxBodyChars?: number
+    singleNode?: boolean
+    mode?: 'fresh' | 'merged'
+  }
 ): string {
+  if (options?.singleNode) {
+    return normalizeSingleNodeConclusion(raw, {
+      mode: options.mode,
+      maxTotalChars: options.maxTotalChars
+    })
+  }
+
   const maxSentences = options?.maxSentences ?? Number.POSITIVE_INFINITY
   const maxTotalChars = options?.maxTotalChars ?? Number.POSITIVE_INFINITY
   const maxBodyChars = options?.maxBodyChars ?? Number.POSITIVE_INFINITY

@@ -1605,7 +1605,7 @@ describe('MindTree Worker 端到端请求协议', () => {
         nodeId: 'node_unified'
       })
       assert.equal(capturedPrompts.length, 3)
-      assert.match(capturedPrompts[2], /增量合并与追加模式/)
+      assert.match(capturedPrompts[2], /增量合并模式/)
       assert.match(capturedPrompts[2], /问明白 \/ 定方案 \/ 改功能/)
       assert.equal(
         manualRepeatRes.conclusion,
@@ -1614,14 +1614,9 @@ describe('MindTree Worker 端到端请求协议', () => {
       )
 
       const lines = autoConclusion.split('\n').filter(Boolean)
-      assert.ok(lines.length >= 2 && lines.length <= 4, `期望 2～4 条，实际：${autoConclusion}`)
-      lines.forEach((line, idx) => {
-        const m = line.match(/^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/)
-        assert.ok(m, `自动/手动提炼必须严格符合「序号. 短标签：正文」，实际：${line}`)
-        assert.equal(Number(m[1]), idx + 1)
-        assert.ok(!/^\d+[.)、]/.test(m[3]), `严禁双重序号：${line}`)
-        assert.ok(!m[3].startsWith(`${m[2]}：`), `严禁双重标签：${line}`)
-      })
+      assert.equal(lines.length, 1, `单节点自动/手动提炼必须严格为 1 条，实际：${autoConclusion}`)
+      assert.ok(!/^\d+[.)、．]\s*/.test(lines[0]), `单节点不应带序号前缀：${lines[0]}`)
+      assert.ok(!/^(?:结论|定论|方案|改动点|原因|背景|留意)[：:]/.test(lines[0]), `单节点不应带标签前缀：${lines[0]}`)
       assert.ok(!autoConclusion.includes('已派发'))
       assert.ok(!autoConclusion.includes('已派出'))
       assert.ok(!autoConclusion.includes('src/core/types.ts'))
@@ -1629,7 +1624,7 @@ describe('MindTree Worker 端到端请求协议', () => {
       assert.ok(!autoConclusion.includes('改动文件清单'))
       assert.match(autoConclusion, /问明白 \/ 定方案 \/ 改功能/)
 
-      // 4. Also verify heuristic fallback path via worker preserves existing conclusions & stays idempotent
+      // 4. Also verify heuristic fallback path via worker preserves existing conclusions, stays strictly 1 line & idempotent
       aiAvailable = false
       const fallbackRes = await worker.request('mindtree.distillConclusion', {
         treeId: 'tree_unified',
@@ -1637,14 +1632,9 @@ describe('MindTree Worker 端到端请求协议', () => {
       })
       assert.equal(fallbackRes.source, 'heuristic')
       const fallbackLines = fallbackRes.conclusion.split('\n').filter(Boolean)
-      assert.ok(fallbackLines.length >= 2 && fallbackLines.length <= 6)
-      fallbackLines.forEach((line, idx) => {
-        const m = line.match(/^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/)
-        assert.ok(m, `本地兜底提炼必须同样符合「序号. 短标签：正文」，实际：${line}`)
-        assert.equal(Number(m[1]), idx + 1)
-        assert.ok(!/^\d+[.)、]/.test(m[3]), `严禁双重序号：${line}`)
-        assert.ok(!m[3].startsWith(`${m[2]}：`), `严禁双重标签：${line}`)
-      })
+      assert.equal(fallbackLines.length, 1, `单节点本地兜底提炼必须严格为 1 条，实际：${fallbackRes.conclusion}`)
+      assert.ok(!/^\d+[.)、．]\s*/.test(fallbackLines[0]), `单节点本地兜底不应带序号前缀：${fallbackLines[0]}`)
+      assert.ok(!/^(?:结论|定论|方案|改动点|原因|背景|留意)[：:]/.test(fallbackLines[0]), `单节点本地兜底不应带标签前缀：${fallbackLines[0]}`)
       assert.match(fallbackRes.conclusion, /问明白 \/ 定方案 \/ 改功能/)
       const fallbackRepeatRes = await worker.request('mindtree.distillConclusion', {
         treeId: 'tree_unified',
@@ -3230,6 +3220,7 @@ describe('MindTree Worker 端到端请求协议', () => {
       })
       assert.equal(r1.source, 'ai')
       assert.match(capturedPrompts[0], /模块化单体架构/, '手动提炼必须把 node.conclusion 传入历史上下文')
+      assert.equal(r1.conclusion.split('\n').filter(Boolean).length, 1, '单节点手动增量提炼必须严格为 1 条')
       assert.match(r1.conclusion, /模块化单体架构/)
       assert.match(r1.conclusion, /短生命周期 JWT/)
 
@@ -3240,12 +3231,13 @@ describe('MindTree Worker 端到端请求协议', () => {
       })
       assert.equal(r1Repeat.conclusion, r1.conclusion, '连续重复点击提炼定论必须幂等不膨胀')
 
-      // 3. Auto-distill on round 2 follow-up -> incrementally merges OpenTelemetry while keeping earlier 2 conclusions
+      // 3. Auto-distill on round 2 follow-up -> incrementally merges OpenTelemetry while keeping earlier 2 conclusions in strictly 1 line
       round = 2
       await worker.request('mindtree.refreshChatting', { treeId: tree.id })
       await handle!.waitForIdleDistills()
       const afterAuto = await worker.request('mindtree.loadState')
       const autoConclusion = afterAuto.trees[0].nodes['n_parent'].conclusion
+      assert.equal(autoConclusion.split('\n').filter(Boolean).length, 1, '单节点自动增量提炼必须严格为 1 条')
       assert.match(autoConclusion, /模块化单体架构/)
       assert.match(autoConclusion, /短生命周期 JWT/)
       assert.match(autoConclusion, /OpenTelemetry/)
@@ -3396,6 +3388,7 @@ describe('MindTree Worker 端到端请求协议', () => {
       const s2 = await worker.request('mindtree.loadState')
       const finalNode = s2.trees[0].nodes['n_local']
       assert.equal(finalNode.distillMeta?.status, 'idle')
+      assert.equal(finalNode.conclusion.split('\n').filter(Boolean).length, 1, '无模型模式单节点增量合并必须严格为 1 条')
       assert.match(finalNode.conclusion, /PostgreSQL/, '第一轮历史结论必须完整保留')
       assert.match(finalNode.conclusion, /对象存储.*CDN/, '第二轮新结论必须增量追加')
     } finally {

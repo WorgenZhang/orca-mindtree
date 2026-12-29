@@ -13,19 +13,18 @@ import {
   filterParentHistoricalEntriesForPrompt,
   formatDistilledEntries,
   formatParentContextForPrompt,
+  formatSingleNodeConclusion,
   formatSubtreeContextForPrompt,
   isNoisyDistillSentence,
   isSupersededHistoricalEntry,
-  MAX_FRESH_DISTILL_CHARS,
-  MAX_MERGED_DISTILL_BODY_CHARS,
-  MAX_MERGED_DISTILL_CHARS,
-  MAX_MERGED_DISTILL_HARD_CAP,
   MAX_PARENT_CONTEXT_PROMPT_CHARS,
-  MAX_SINGLE_NODE_DISTILL_SENTENCES,
+  MAX_SINGLE_NODE_FRESH_CHARS,
+  MAX_SINGLE_NODE_MERGED_CHARS,
   MAX_SUBTREE_CONTEXT_PURE_PARENT_CHARS,
   MAX_SUBTREE_CONTEXT_WITH_DIALOGUE_CHARS,
   mergeDistilledConclusions,
   normalizeDistilledConclusion,
+  normalizeSingleNodeConclusion,
   parseHistoricalDistillEntries,
   type DistillLineageContext
 } from './core/distill.ts'
@@ -377,10 +376,9 @@ export function buildDistillPrompt(params: {
   const cleanedPrev = hasHistorical
     ? hasSubtree
       ? formatDistilledEntries(promptHistoricalEntries)
-      : formatDistilledEntries(promptHistoricalEntries, {
-          maxSentences: MAX_MERGED_DISTILL_HARD_CAP,
-          maxTotalChars: MAX_MERGED_DISTILL_CHARS,
-          maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+      : formatSingleNodeConclusion(promptHistoricalEntries, {
+          mode: 'merged',
+          maxTotalChars: MAX_SINGLE_NODE_MERGED_CHARS
         })
     : ''
 
@@ -405,40 +403,56 @@ export function buildDistillPrompt(params: {
       ? `你是「脉络 · MindTree」的核心记录提炼助手。当前节点处于【增量合并与追加模式 · 纯父节点 1 对 1 收敛】，请严格以当前下方 ${leafCount} 个最底层有效子节点（leaf nodes）为准 1 对 1 各输出 1 条最核心结论：同一叶子按节点身份就地更新替换，严禁保留历史无归属旧条、中间层残余或同叶子重复条，生成清晰精准的「定论与核心记录」。`
       : hasSubtree
         ? `你是「脉络 · MindTree」的核心记录提炼助手。当前节点处于【增量合并与追加模式 · 父节点 1 对 1 收敛】，请严格以当前下方 ${leafCount} 个最底层有效子节点（leaf nodes）为准 1 对 1 各输出 1 条最核心结论（若父节点自身对话有独立于子树的结论，最多只精简补充 1 条），严禁保留历史无归属旧条、中间层残余或同叶子重复条。`
-        : '你是「脉络 · MindTree」的核心记录提炼助手。当前节点处于【增量合并与追加模式 · 单节点真合并】，节点已存有历史定论。请把下方「节点已有历史定论」与最新完整对话做真正的语义合并（去旧留新）：同一话题/同一功能点经历多轮改版时必须以最终版本为准、彻底淘汰前面被取代或推翻的中间老改动，同时完整保留未被推翻的独立前置结论，严控总条数在 2～3 条（最多不超过 4 条），绝不只追加不合并，也严禁直接覆盖丢弃仍成立的独立历史结论。'
+        : '你是「脉络 · MindTree」的核心记录提炼助手。当前节点处于【增量合并模式 · 单节点严格 1 条极简收口】，节点已存有历史定论。请把下方「节点已有历史定论」与最新完整对话做真正的语义融合（去旧留新）：保留仍成立的历史核心要点、用最终版本彻底替换被推翻或取代的旧方案/旧改动、融入新增核心结论，但最终必须收口为**严格只有 1 条**极简大白话结论，绝不拆成多条，也严禁直接丢弃仍成立的历史核心。'
     : isPureParentMode
       ? `你是「脉络 · MindTree」的核心记录提炼助手。当前节点处于【纯父节点综合归纳模式】（自身暂无独立对话），请严格按下方 ${leafCount} 个最底层有效子节点（leaf nodes）1 对 1 各提炼 1 条最核心的大白话结论（每个最底层子节点严格只输出 1 条，绝不把单个叶子拆成多条，也不重复累加中间层或历史无归属残余），用来填写「定论与核心记录」。`
       : hasSubtree
         ? `你是「脉络 · MindTree」的核心记录提炼助手。请按下方 ${leafCount} 个最底层有效子节点（leaf nodes）1 对 1 各提炼 1 条最核心结论（若父节点自身对话有独立于子树的结论，最多只精简补充 1 条核心信息），严禁继承历史无归属/中间层/重复残余，像跟朋友聊天一样用清晰大白话列出，用来填写「定论与核心记录」。`
-        : '你是「脉络 · MindTree」的核心记录提炼助手。请看完下面这个分叉的完整对话，用克制精简的大白话提炼出最核心的 2～3 条结论（最多不超过 4 条）：同一话题/功能点的多轮改版只留最终版本、淘汰过时中间改动，同时保留未被推翻的独立要点，用来填写「定论与核心记录」。'
+        : '你是「脉络 · MindTree」的核心记录提炼助手。请看完下面这个分叉的完整对话，提炼出**严格只有 1 条**的极简大白话结论：直说最核心的结果（做了什么选择、选了什么方案、得出了什么结论、或修改了什么问题），剔除所有不相关内容、背景铺垫、次要细节与过程话术，用来填写「定论与核心记录」。'
 
   const rule1Line = hasSubtree
     ? hasHistorical
       ? `1. 严格采用「数字序号 + 2～4 字中文短标签 + 中文冒号 + 大白话结论」格式，每条独占一行并从 1. 连续编号；**不设总条数硬上限、不设总字数上限**（绝不强行压到 3～4 条），下方有 ${leafCount} 个最底层有效子节点就严格输出对应 1 对 1 条目，**每个最底层子节点严格只提炼 1 条最核心的一句话结论**（如「1. 结论：「节点标题」一句话核心结论」），同一底层叶子更新时就地替换、绝不叠成 2 条，绝不把单个叶子拆成多条，绝不保留非当前有效叶子的历史膨胀残余。示例：`
       : `1. 严格采用「数字序号 + 2～4 字中文短标签 + 中文冒号 + 大白话结论」格式，每条独占一行；**不设总条数硬上限、不设总字数上限**（绝不强行压到 3～4 条），严格按下方 ${leafCount} 个最底层有效子节点 1 对 1 各提炼 1 条最核心的一句话结论（如「1. 结论：「节点标题」一句话核心结论」），绝不把单个最底层子节点拆成多条。示例：`
     : hasHistorical
-      ? '1. 严格采用「数字序号 + 2～4 字中文短标签 + 中文冒号 + 大白话结论」格式，每条独占一行并从 1. 连续编号；单节点真合并时必须去旧留新、合并精炼同类要点，**严格控制在 2～3 条（最多不超过 4 条）**，既保留仍成立的独立历史结论，又彻底淘汰被后续改版取代的中间老改动，绝不只追加不合并。示例：'
-      : '1. 严格采用「数字序号 + 2～4 字中文短标签 + 中文冒号 + 大白话结论」格式，每条独占一行；**单节点严格控制在 2～3 条（最多不超过 4 条）**，每条用简洁大白话写清最终结论、最终改动或核心方案即可，绝不要把多轮中间旧版本并列堆砌。示例：'
+      ? '1. **严格只输出 1 条单行极简大白话（绝不换行、绝不拆成 2～4 条列表）**：不要加「1.」「2.」编号，不要加「结论：」「改动点：」等标签前缀，不要加「- 」「• 」项目符号；把仍成立的历史核心与新结论融合成 1～2 句顺口大白话（尽量 85 字以内，多个独立核心要点可用中文分号「；」简洁串联），绝不越合越多条。示例：'
+      : '1. **严格只输出 1 条单行极简大白话（绝不换行、绝不拆成 2～4 条列表）**：不要加「1.」「2.」编号，不要加「结论：」「改动点：」等标签前缀，不要加「- 」「• 」项目符号；控制在 1～2 句顺口大白话（约 15～65 字），直说做了什么选择、选了什么方案、得出什么结论或修了什么问题。示例：'
+
+  const exampleLines = hasSubtree
+    ? [
+        '   1. 结论：选中外框已改成亮紫色，不再和「聊着呢」撞色。',
+        '   2. 改动点：保留原有状态色提示，并新增点击节点时的可读缩放下限。',
+        '   3. 留意：已经打开着的大视图需要手动刷新一下页签。'
+      ]
+    : ['   选中外框已改成亮紫色，不再和「聊着呢」撞色，并新增点击节点时的可读缩放下限。']
+
+  const rule2Line = hasSubtree
+    ? '2. 短标签按实际内容灵活挑选最贴切的 2～4 字中文短词（如 结论、改动点、原因、方案、建议、留意、下一步、背景、取舍、兼容 等），不要死板硬凑固定套话，也不要写成“结论：1. ……”或重复标签。'
+    : '2. 内容极度精炼、信息量克制：只说核心选择、拍板方案、关键结论或实质改动；主动剔除背景铺垫、次要细节、客套话和“留意/下一步/边缘提醒”等非核心边角信息（除非整个对话唯一的结论就是根因定位或风险提醒）。'
 
   const rule3Line = hasHistorical
     ? hasSubtree
       ? '3. 【父节点 1 对 1 收敛铁律】严格以当前有效最底层子节点为准，每个最底层子节点只输出 1 条最新核心结论（按「节点标题」就地更新替换）；除父节点自身独立对话最多补 1 条外，彻底清理历史无归属旧条、旧中间层汇总和同叶子重复残余。'
-      : '3. 【单节点真合并铁律（去旧留新 + 独立要点保留）】直抓真正核心（实际改了什么/修了什么根因/最终拍板的决策与方案）：同一话题/功能点如果经历 V1 → V2 → V3 多次改版，必须只保留最终版本 V3、彻底淘汰被取代的 V1/V2 中间旧改动，绝不新旧版本并列堆砌；同时完整保留前面轮次定下的、未被推翻的其他独立要点并与新结论整合；总条数严格守住 ≤ 4 条。'
-    : '3. 直抓真正核心：只保留实际改了什么/新增了什么能力/修了什么根因、最终拍板的决策内容与实质方案选择；不要挑开头铺垫废话或无实质意义的过渡句。同一话题若有多轮迭代修正，只保留最终版本、淘汰过时的中间改动，同时保留未被推翻的独立前置结论。'
+      : '3. 【单节点增量真合并铁律（去旧留新 + 收口为 1 条）】直抓真正核心（做了什么选择/选了什么方案/得了什么结论/修了什么问题）：同一话题/功能点若经历 V1 → V2 → V3 多次改版，必须只留最终版本 V3、彻底淘汰被取代的 V1/V2 旧版本；同时保留前面轮次定下、未被推翻的独立历史核心并与新结论融合成严格 1 条极简大白话。'
+    : hasSubtree
+      ? '3. 直抓真正核心：只保留实际改了什么/新增了什么能力/修了什么根因、最终拍板的决策内容与实质方案选择；不要挑开头铺垫废话或无实质意义的过渡句。同一话题若有多轮迭代修正，只保留最终版本、淘汰过时的中间改动，同时保留未被推翻的独立前置结论。'
+      : '3. 直抓真正核心：只保留做了什么选择/选了什么方案/得了什么结论/修了什么问题；不要挑开头铺垫废话、过程说明或次要细节。同一话题若有多轮迭代修正，只保留最终版本、彻底淘汰过时的中间改动，最终收口为 1 条极简大白话。'
+
+  const rule7Line = hasSubtree
+    ? '7. 不要加任何开场白、标题、代码块、加粗星号、“- ”/“• ”项目符号或“【】”方括号；每条严格以“1. 标签：正文”开头。'
+    : '7. 不要加任何开场白、标题、代码块、加粗星号、序号前缀（如“1. ”）、标签前缀（如“结论：”）、“- ”/“• ”项目符号或“【】”方括号；直接输出 1 行纯文本大白话结论即可。'
 
   const lines: string[] = [
     introLine,
     '核心要求：',
     rule1Line,
-    '   1. 结论：选中外框已改成亮紫色，不再和「聊着呢」撞色。',
-    '   2. 改动点：保留原有状态色提示，并新增点击节点时的可读缩放下限。',
-    '   3. 留意：已经打开着的大视图需要手动刷新一下页签。',
-    '2. 短标签按实际内容灵活挑选最贴切的 2～4 字中文短词（如 结论、改动点、原因、方案、建议、留意、下一步、背景、取舍、兼容 等），不要死板硬凑固定套话，也不要写成“结论：1. ……”或重复标签。',
+    ...exampleLines,
+    rule2Line,
     rule3Line,
     '4. 像跟聪明朋友聊天一样说大白话，每条都必须是主谓完整的独立短句，严禁出现截断半句（如“插件会自动去”）或缺少主句谓语的条件残句（如“不管是 A、B，还是 C。”）。',
     '5. 严禁出现任何过程流水账、拍板代号与交付热更套话：绝不能写“拍板了 / 按你拍板的 / 按你的要求 / 1A + 2B + 3A / 一A二B / 方案一 / 方案A（必须直接写方案的实质内容）”、“改好了 / 修好了 / 已经彻底解决 / 全部落地 / 已安全合入主分支 / 本机插件已热更新生效 / 原地更新好了本机插件 / 你现在开着的大视图已经可以直接用上”、“已派发任务 / 已派出 / 已启动 Worker / 已完成任务 / 正在处理 / 派发回执 / 排查过程 / 完成后回来汇报”这类子聊窗过程废话。',
     '6. 严禁带入工具执行噪声、技术元信息、模板壳子与客套套话：绝不能出现模型名（如“用 Antigravity 的 Gemini 模型”）、文件路径、函数名/变量名、Worktree 或分支名、未提交/未推送状态、单测通过条数、“🚀 已派出 / ✅ 改好了 / 💡 直接说结论”、残留 Markdown（`---`、`### 改了什么`）、以及“需要看改动文件清单或技术细节随时告诉我 / 球在你这边”等废话。（注意：若节点本身讨论的功能就是“插件热更新机制”或“方案锁定校验”，须保留该功能实质内容，仅去掉交付状态套话。）',
-    '7. 不要加任何开场白、标题、代码块、加粗星号、“- ”/“• ”项目符号或“【】”方括号；每条严格以“1. 标签：正文”开头。'
+    rule7Line
   ]
 
   let extraRuleNo = 8
@@ -667,13 +681,13 @@ export function createAiAssist(options?: {
             }
             aiFailureReason = '本机 AI 返回内容为空或不含有效结论'
           } else if (hasHistorical) {
-            // Single node true consolidation: eliminate superseded V1/V2 revisions while preserving independent earlier points (<= 4 items)
-            const aiNormalized = normalizeDistilledConclusion(raw, {
-              maxSentences: MAX_SINGLE_NODE_DISTILL_SENTENCES,
-              maxTotalChars: MAX_MERGED_DISTILL_CHARS,
-              maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+            // Single node true consolidation: eliminate superseded V1/V2 revisions while preserving independent earlier cores,
+            // strictly converging into 1 ultra-concise plain-language line.
+            const aiSanityCheck = normalizeSingleNodeConclusion(raw, {
+              mode: 'merged',
+              maxTotalChars: MAX_SINGLE_NODE_MERGED_CHARS
             })
-            if (aiNormalized.length >= 6) {
+            if (aiSanityCheck.length >= 6) {
               const conversationBodies: string[] = []
               const assistantSources = cleanedMessages
                 .filter((m) => m.role === 'assistant')
@@ -702,13 +716,12 @@ export function createAiAssist(options?: {
                 }
               }
 
-              const merged = mergeDistilledConclusions(params.previousConclusion, aiNormalized, {
+              const merged = mergeDistilledConclusions(params.previousConclusion, raw, {
                 preferIncomingOnMatch: true,
+                unlimited: false,
                 isHistoricalSupersededByConversation: (hist) =>
                   conversationBodies.some((body) => isSupersededHistoricalEntry(hist, { body })),
-                maxSentences: MAX_SINGLE_NODE_DISTILL_SENTENCES,
-                maxTotalChars: MAX_MERGED_DISTILL_CHARS,
-                maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+                maxTotalChars: MAX_SINGLE_NODE_MERGED_CHARS
               })
               if (merged.length >= 6) {
                 return {
@@ -719,10 +732,9 @@ export function createAiAssist(options?: {
             }
             aiFailureReason = '本机 AI 返回内容为空或不含有效结论'
           } else {
-            const normalized = normalizeDistilledConclusion(raw, {
-              maxSentences: MAX_SINGLE_NODE_DISTILL_SENTENCES,
-              maxTotalChars: MAX_FRESH_DISTILL_CHARS,
-              maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+            const normalized = normalizeSingleNodeConclusion(raw, {
+              mode: 'fresh',
+              maxTotalChars: MAX_SINGLE_NODE_FRESH_CHARS
             })
             if (normalized.length >= 6) {
               return {

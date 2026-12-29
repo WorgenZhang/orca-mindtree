@@ -168,17 +168,13 @@ describe('血统前情提要、合回汇总与本地启发式抽取', () => {
     const reply =
       '经过压测对比，我们看了三种缓存结构。\n结论：推荐采用 Redis Stream 保存 24 小时热消息，超出后异步归档到 MySQL。\n这样既避免纯内存成本失控，又能保证高峰期写入零抖动。'
     const distilled = distillConclusionHeuristic(reply, '离线消息持久化存储')
-    assert.ok(distilled.length > 10 && distilled.length <= 240)
+    assert.ok(distilled.length > 10 && distilled.length <= 120)
     assert.match(distilled, /Redis Stream/)
     const distilledLines = distilled.split('\n').filter(Boolean)
-    assert.ok(distilledLines.length >= 2 && distilledLines.length <= 4)
-    distilledLines.forEach((line, idx) => {
-      const m = line.match(/^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/)
-      assert.ok(m, `兜底提炼必须符合「序号. 短标签：正文」格式，实际：${line}`)
-      assert.equal(Number(m[1]), idx + 1)
-      assert.ok(!/^\d+[.)、]/.test(m[3]), `严禁双重序号：${line}`)
-      assert.ok(!m[3].startsWith(`${m[2]}：`), `严禁双重标签：${line}`)
-    })
+    assert.equal(distilledLines.length, 1, `单节点兜底提炼必须严格为 1 条，实际：\n${distilled}`)
+    assert.ok(!/^\d+[.)、．]\s*/.test(distilledLines[0]), `单节点不应带序号前缀：${distilledLines[0]}`)
+    assert.ok(!/^(?:结论|定论|方案|改动点|原因|背景)[：:]/.test(distilledLines[0]), `单节点不应带标签前缀：${distilledLines[0]}`)
+    assert.ok(!distilled.includes('经过压测对比'), '纯铺垫背景句应被剔除')
 
     // Multi-turn noisy chat fallback strips process broadcasts, worker_done, file paths, test counts, and footers
     const noisyFallback = distillConclusionHeuristic(
@@ -199,16 +195,9 @@ describe('血统前情提要、合回汇总与本地启发式抽取', () => {
       ]
     )
     const noisyLines = noisyFallback.split('\n').filter(Boolean)
-    assert.ok(noisyLines.length >= 2 && noisyLines.length <= 4)
-    noisyLines.forEach((line, idx) => {
-      const m = line.match(/^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/)
-      assert.ok(m, `多轮噪音兜底提炼必须符合「序号. 短标签：正文」格式，实际：${line}`)
-      assert.equal(Number(m[1]), idx + 1)
-      assert.ok(!/^\d+[.)、]/.test(m[3]), `严禁双重序号：${line}`)
-      assert.ok(!m[3].startsWith(`${m[2]}：`), `严禁双重标签：${line}`)
-    })
-    assert.match(noisyLines[0], /^1\. 原因：/)
-    assert.match(noisyLines[1], /^2\. 改动点：/)
+    assert.equal(noisyLines.length, 1, `多轮噪音单节点兜底必须严格为 1 条，实际：\n${noisyFallback}`)
+    assert.ok(!/^\d+[.)、．]\s*/.test(noisyLines[0]), `单节点不应带序号前缀：${noisyLines[0]}`)
+    assert.ok(!/^(?:结论|定论|方案|改动点|原因|背景)[：:]/.test(noisyLines[0]), `单节点不应带标签前缀：${noisyLines[0]}`)
     assert.match(noisyFallback, /老版本缓存|旧大视图页签/)
     assert.match(noisyFallback, /自动刷新/)
     assert.ok(!noisyFallback.includes('已派出'))

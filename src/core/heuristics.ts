@@ -4,14 +4,14 @@ import {
   extractLabeledDistillLine,
   filterDistillMessages,
   formatDistilledEntries,
+  formatSingleNodeConclusion,
   inferSectionLabelHint,
   isNearDuplicateSentence,
   isNoisyDistillSentence,
   isSupersededHistoricalEntry,
-  MAX_FRESH_DISTILL_CHARS,
-  MAX_MERGED_DISTILL_BODY_CHARS,
-  MAX_MERGED_DISTILL_CHARS,
-  MAX_SINGLE_NODE_DISTILL_SENTENCES,
+  MAX_SINGLE_NODE_CLAUSES,
+  MAX_SINGLE_NODE_FRESH_CHARS,
+  MAX_SINGLE_NODE_MERGED_CHARS,
   mergeDistilledConclusions,
   parseHistoricalDistillEntries,
   resolveDescendantScopeLabels,
@@ -746,21 +746,10 @@ export function distillConclusionHeuristic(
   const hasHistorical = historicalEntries.length > 0
 
   const inProgressFallback = () =>
-    formatDistilledEntries(
-      [{ label: '进展', body: `关于「${nodeTitle}」目前还在推进中，暂未形成明确结论。` }],
-      { maxSentences: 1, maxTotalChars: 220, maxBodyChars: 80 }
-    )
+    `关于「${nodeTitle}」目前还在推进中，暂未形成明确结论。`
 
   const noReplyFallback = () =>
-    formatDistilledEntries(
-      [
-        {
-          label: '现状',
-          body: `关于「${nodeTitle}」暂未读取到明确结论，可等对话完成后再提炼或手动补充。`
-        }
-      ],
-      { maxSentences: 1, maxTotalChars: 220, maxBodyChars: 80 }
-    )
+    `关于「${nodeTitle}」暂未读取到明确结论，可等对话完成后再提炼或手动补充。`
 
   const preserveHistoryFallback = (unlimited: boolean) =>
     mergeDistilledConclusions(previousConclusion, [], {
@@ -928,6 +917,15 @@ export function distillConclusionHeuristic(
     return formatted || inProgressFallback()
   }
 
+  const isSingleNodeSecondaryCandidate = (cand: (typeof scored)[number]): boolean => {
+    const tag = cand.label ?? cand.sectionHint
+    if (tag && SECONDARY_LABELS.has(tag)) return true
+    if (!tag && FRAMING_LEAD_PENALTY_RE.test(cand.text)) return true
+    return false
+  }
+  const coreScored = scored.filter((c) => !isSingleNodeSecondaryCandidate(c))
+  const singleNodePool = coreScored.length > 0 ? coreScored : scored
+
   // Single leaf node incremental consolidation mode (no subtree, has existing historical conclusion)
   if (hasHistorical) {
     const freshEntries: DistilledEntry[] = []
@@ -938,12 +936,12 @@ export function distillConclusionHeuristic(
       freshEntries.push(entry)
     }
 
-    if (scored.length > 0) {
+    if (singleNodePool.length > 0) {
       const selectedOwn: CandidateSentence[] = []
-      for (const cand of scored) {
+      for (const cand of singleNodePool) {
         if (selectedOwn.some((s) => isNearDuplicateSentence(s.text, cand.text))) continue
         selectedOwn.push(cand)
-        if (selectedOwn.length >= MAX_SINGLE_NODE_DISTILL_SENTENCES) break
+        if (selectedOwn.length >= MAX_SINGLE_NODE_CLAUSES) break
       }
       selectedOwn.sort((a, b) => a.idx - b.idx)
       for (const item of selectedOwn) {
@@ -968,46 +966,38 @@ export function distillConclusionHeuristic(
       replaceSameScopeInPlace: false,
       isHistoricalSupersededByConversation: (hist) =>
         candidates.some((cand) => isSupersededHistoricalEntry(hist, { body: cand.text })),
-      maxSentences: MAX_SINGLE_NODE_DISTILL_SENTENCES,
-      maxTotalChars: MAX_MERGED_DISTILL_CHARS,
-      maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+      maxTotalChars: MAX_SINGLE_NODE_MERGED_CHARS
     })
     return merged || preserveHistoryFallback(false) || inProgressFallback()
   }
 
   // Fresh first-version mode for single leaf node (no subtree, no existing historical conclusion)
-  if (scored.length === 0) {
+  if (singleNodePool.length === 0) {
     return hadAnyRawAssistant ? inProgressFallback() : noReplyFallback()
   }
 
-  // Strictly concise: 2-3 core points, hard capped at <= 4 points even for long 20+ item chats.
+  // Strictly 1 ultra-concise plain-language conclusion: drop framing/secondary clutter,
+  // pick top 1 core sentence on verbose multi-item replies (at most 2 short complementary cores on concise replies).
+  const maxPick = candidates.length > 4 ? 1 : 2
   const selected: Array<(typeof scored)[number]> = []
-  for (const cand of scored) {
+  for (const cand of singleNodePool) {
     if (selected.some((s) => isNearDuplicateSentence(s.text, cand.text))) continue
-    if (selected.length < 3) {
-      selected.push(cand)
-    } else if (
-      selected.length < MAX_SINGLE_NODE_DISTILL_SENTENCES &&
-      cand.score >= 6 &&
-      !SECONDARY_LABELS.has(cand.label ?? cand.sectionHint ?? '')
-    ) {
-      selected.push(cand)
-    }
-    if (selected.length >= MAX_SINGLE_NODE_DISTILL_SENTENCES) break
+    selected.push(cand)
+    if (selected.length >= maxPick) break
   }
 
   selected.sort((a, b) => a.idx - b.idx)
 
-  const formatted = formatDistilledEntries(
+  const formatted = formatSingleNodeConclusion(
     selected.map((item) => ({
       label: item.label,
       body: item.text,
       sectionHint: item.sectionHint
     })),
     {
-      maxSentences: MAX_SINGLE_NODE_DISTILL_SENTENCES,
-      maxTotalChars: MAX_FRESH_DISTILL_CHARS,
-      maxBodyChars: MAX_MERGED_DISTILL_BODY_CHARS
+      mode: 'fresh',
+      maxTotalChars: MAX_SINGLE_NODE_FRESH_CHARS,
+      maxClauses: maxPick
     }
   )
 

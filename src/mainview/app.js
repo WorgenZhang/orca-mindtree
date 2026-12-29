@@ -3280,7 +3280,7 @@ function renderInspector(tree) {
       '按后代最底层有效子节点 1 对 1 各提炼 1 条核心结论（中间层不重复累加，不设总条数上限）'
   } else {
     dom.btnInspDistill.title =
-      '后台静默读取该节点对话历史，精简提炼 2～4 条大白话核心结论'
+      '后台静默读取该节点对话历史，提炼 1 条极简大白话结论'
   }
 
   const showReject = node.status === 'rejected'

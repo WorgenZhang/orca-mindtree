@@ -10,6 +10,7 @@ import {
   buildDistillLineageContext,
   formatParentContextForPrompt,
   formatSubtreeContextForPrompt,
+  isIncompleteDistillFragment,
   isSupersededHistoricalEntry,
   MAX_PARENT_BREADCRUMB_CHARS,
   MAX_PARENT_CONTEXT_PROMPT_CHARS,
@@ -47,9 +48,30 @@ function assertStandardLabeledFormat(
   return lines
 }
 
+function assertSingleNodePlainLine(text: string, maxChars = 132): string {
+  const lines = text.split('\n').filter(Boolean)
+  assert.equal(lines.length, 1, `单节点必须严格只输出 1 条单行结论，实际 ${lines.length} 条：\n${text}`)
+  const line = lines[0].trim()
+  assert.ok(line.length >= 6, `单节点结论不应为空或过短：${line}`)
+  assert.ok(line.length <= maxChars, `单节点结论应极简克制（<= ${maxChars} 字），实际 ${line.length} 字：${line}`)
+  assert.ok(!/^\d+[.)、．]\s*/.test(line), `单节点结论不应带数字序号前缀：${line}`)
+  assert.ok(
+    !/^(?:结论|定论|核心结论|方案|拍板方案|改动|改动点|原因|根因|建议|留意|注意|下一步|背景|现状|进展|取舍)[：:]/.test(
+      line
+    ),
+    `单节点结论不应带「结论：」等分类标签前缀：${line}`
+  )
+  assert.ok(!/^[-*•·]\s+/.test(line), `单节点结论不应带项目符号：${line}`)
+  assert.ok(!line.includes('**'), `不应残留 Markdown 加粗：${line}`)
+  assert.ok(!line.includes('###'), `不应残留 Markdown 标题：${line}`)
+  assert.ok(!line.includes('---'), `不应残留 Markdown 分隔线：${line}`)
+  assert.ok(!isIncompleteDistillFragment(line), `严禁出现截断残句或无谓语半句：${line}`)
+  return line
+}
+
 describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
-  test('buildDistillPrompt 清洗过程噪音与内部回执：空节点走首版提炼，有历史定论时自动进入增量合并模式并支持滚动前情锚点', () => {
-    // 1. Fresh single node (no previousConclusion) strictly enforces concise 2-3 items (max 4)
+  test('buildDistillPrompt 清洗过程噪音与内部回执：空节点走首版单条极简提炼，有历史定论时自动进入单节点严格 1 条增量合并并支持滚动前情锚点', () => {
+    // 1. Fresh single node (no previousConclusion) strictly enforces 1 ultra-concise plain-language line
     const freshPrompt = buildDistillPrompt({
       nodeTitle: '自动沉淀核心记录',
       lastSaid: '推荐采用 1A 方案，分叉每轮聊完都在后台静默提炼。',
@@ -58,10 +80,12 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
         { role: 'assistant', text: '推荐采用 1A 方案，分叉每轮聊完都在后台静默提炼。' }
       ]
     })
-    assert.match(freshPrompt, /单节点严格控制在 2～3 条（最多不超过 4 条）/)
+    assert.match(freshPrompt, /严格只输出 1 条单行极简大白话/)
+    assert.match(freshPrompt, /不要加「1\.」「2\.」编号/)
+    assert.ok(!freshPrompt.includes('增量合并模式'))
     assert.ok(!freshPrompt.includes('增量合并与追加模式'))
 
-    // 2. Node with previousConclusion + limited=true enters incremental merge mode AND keeps rolling anchor
+    // 2. Node with previousConclusion + limited=true enters single-node incremental merge mode AND keeps rolling anchor
     const prompt = buildDistillPrompt({
       nodeTitle: '自动沉淀核心记录',
       nodePrompt: '讨论何时触发、全量重炼与手改冲突保护',
@@ -81,16 +105,14 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       previousConclusion: '- 早期已确定沿用单文本框方案 A。\n- 后台静默只读不唤醒原 Bot。'
     })
 
-    assert.match(prompt, /增量合并与追加模式/)
+    assert.match(prompt, /增量合并模式 · 单节点严格 1 条极简收口/)
     assert.match(prompt, /滚动前情锚点/)
     assert.match(prompt, /自动沉淀核心记录/)
     assert.match(prompt, /上一版核心记录/)
     assert.match(prompt, /早期已确定沿用单文本框/)
     assert.ok(!prompt.includes('单文本框方案 A'), '上一版核心记录中的空洞局部代号应被清洗')
-    assert.match(prompt, /数字序号 \+ 2～4 字中文短标签 \+ 中文冒号 \+ 大白话结论/)
-    assert.match(prompt, /最多不超过 4 条/)
-    assert.match(prompt, /严禁直接覆盖丢弃/)
-    assert.match(prompt, /灵活挑选/)
+    assert.match(prompt, /严格只输出 1 条单行极简大白话/)
+    assert.match(prompt, /严禁直接丢弃仍成立的历史核心/)
     assert.match(prompt, /严禁出现任何过程流水账、拍板代号与交付热更套话/)
     assert.ok(!prompt.includes('已派出：去摸清'), '纯派发过程消息必须在进 Prompt 前就被过滤')
     assert.ok(!prompt.includes('structworker_5535'), '内部 worker_done 回执绝不能混进 Prompt')
@@ -107,7 +129,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       limited: false,
       previousConclusion: '1. 方案：推送通道采用 SSE 单向流。'
     })
-    assert.match(nonLimitedMergePrompt, /增量合并与追加模式/)
+    assert.match(nonLimitedMergePrompt, /增量合并模式/)
     assert.match(nonLimitedMergePrompt, /推送通道采用 SSE 单向流/)
     assert.ok(
       nonLimitedMergePrompt.indexOf('推送通道采用 SSE 单向流') <
@@ -186,7 +208,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     ])
   })
 
-  test('distillConclusion 在 allowHeuristicFallback=false 且 AI 失败时严禁冲坏旧内容；兜底路径与纯过程播报均统一输出「序号 + 短标签：正文」', async () => {
+  test('distillConclusion 在 allowHeuristicFallback=false 且 AI 失败时严禁冲坏旧内容；单节点兜底路径与纯过程播报均严格输出 1 条极简大白话', async () => {
     let capturedTimeout = 0
     let callCount = 0
     const aiFail = createAiAssist({
@@ -225,8 +247,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       allowHeuristicFallback: true
     })
     assert.equal(fallback.source, 'heuristic')
-    const fallbackLines = assertStandardLabeledFormat(fallback.conclusion)
-    assert.ok(fallbackLines.length >= 2)
+    assertSingleNodePlainLine(fallback.conclusion, 100)
     assert.match(fallback.conclusion, /分叉每轮聊完自动重炼/)
     assert.match(fallback.conclusion, /手改冲突时给出覆盖与忽略按钮/)
     assert.ok(!fallback.conclusion.includes('1A 方案'), '本地兜底同样应剥离空洞局部代号 1A 方案')
@@ -251,7 +272,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       allowHeuristicFallback: true
     })
     assert.equal(callCount, beforePureNoiseCalls, '仅有过程播报时不应浪费 AI 推理调用')
-    assertStandardLabeledFormat(noiseOnly.conclusion)
+    assertSingleNodePlainLine(noiseOnly.conclusion, 100)
     assert.ok(!noiseOnly.conclusion.includes('已派出'))
     assert.ok(!noiseOnly.conclusion.includes('干活助手'))
     assert.match(noiseOnly.conclusion, /推进中|暂未形成明确结论/)
@@ -598,7 +619,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       '1. 改动点：五位序号的真实结论应完整保留。')
   })
 
-  test('40 个最底层叶子各含多条结论：父节点不设总条数硬上限、严格 1 叶子 = 1 条（不重复累加中间层），独立单节点严控 <= 4 条', async () => {
+  test('40 个最底层叶子各含多条结论：父节点不设总条数硬上限、严格 1 叶子 = 1 条（不重复累加中间层），独立单节点严格 1 条', async () => {
     let tree = createTree({ title: '40 叶子与单节点粒度回归', rootBotName: '架构助手', now: 1000 })
     const parent = addChildNode(tree, tree.rootId, {
       id: 'p_unlimited', role: 'implement', title: '全量父模块', now: 1100
@@ -643,14 +664,14 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     assertStandardLabeledFormat(normalized, { minLines: 80, maxLines: 80 })
     for (const body of bodies) assert.ok(normalized.includes(body), '底层通用规整器在无上限模式下仍完整保留独立正文')
 
-    // Single leaf node with massive 80-item dialogue: Prompt receives full input, BOTH AI post-processing & local fallback strictly cap at <= 4 lines!
+    // Single leaf node with massive 80-item dialogue: Prompt receives full input, BOTH AI post-processing & local fallback strictly converge to 1 ultra-concise line!
     for (const messages of [undefined, [{ role: 'assistant' as const, text: raw }]]) {
       let capturedPrompt = ''
       const ai = createAiAssist({ invokeModel: async (p) => { capturedPrompt = p; return raw } })
       const result = await ai.distillConclusion({ nodeTitle: '独立叶子', lastSaid: raw, messages, enableAi: true })
-      assertStandardLabeledFormat(result.conclusion, { minLines: 2, maxLines: 4 })
+      assertSingleNodePlainLine(result.conclusion, 108)
       const local = distillConclusionHeuristic(raw, '独立叶子', messages)
-      assertStandardLabeledFormat(local, { minLines: 2, maxLines: 4 })
+      assertSingleNodePlainLine(local, 108)
       for (const marker of allMarkers) {
         assert.ok(capturedPrompt.includes(marker), `自身对话 Prompt 仍应完整读入以便模型挑核心：${marker}`)
       }
@@ -853,14 +874,14 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     assert.match(heuristic27, /已否决「全量离线重跑方案」/)
   })
 
-  test('单节点增量合并与追加：保留历史关键结论、严守 <= 4 条精简上限防滚雪球、防遗忘兜底、连续重复幂等去重与演化替换更新', async () => {
+  test('单节点增量合并与去旧留新：严格收口为 1 条极简大白话、防遗忘保留旧核心、精简改写不重复、连续重复严格幂等与演化替换更新', async () => {
     const history3 = [
       '1. 方案：推送通道采用 SSE 单向流，网关改造成本低。',
       '2. 方案：热消息由 Redis Stream 保存 24 小时后定时归档 MySQL。',
       '3. 留意：老代理网关需要关闭响应缓冲，防止消息攒包延迟。'
     ].join('\n')
 
-    // 1. 正常 AI 单节点增量合并：模型输出 5 条时后处理硬护栏严守 <= 4 条，优先保留核心融合结论且不滚雪球
+    // 1. 正常 AI 单节点增量合并：即便模型吐出 5 条编号列表，后处理硬护栏仍严格收敛为 1 条极简大白话且不滚雪球
     const capturedPrompts: string[] = []
     const aiMerge = createAiAssist({
       invokeModel: async (prompt) => {
@@ -889,16 +910,14 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       enableAi: true
     })
     assert.equal(mergedRes.source, 'ai')
-    assert.match(capturedPrompts[0], /增量合并与追加模式/)
+    assert.match(capturedPrompts[0], /增量合并模式/)
     assert.match(capturedPrompts[0], /推送通道采用 SSE 单向流/)
-    const mergedLines = assertStandardLabeledFormat(mergedRes.conclusion, { minLines: 2, maxLines: 4 })
-    assert.equal(mergedLines.length, 4, '单节点增量合并必须严守 <= 4 条，防止滚雪球成十几条')
+    assertSingleNodePlainLine(mergedRes.conclusion, 132)
     assert.match(mergedRes.conclusion, /SSE 单向流/)
     assert.match(mergedRes.conclusion, /Redis Stream/)
-    assert.match(mergedRes.conclusion, /老代理网关/)
     assert.match(mergedRes.conclusion, /短生命周期 JWT/)
 
-    // 2. 模型遗忘旧结论时（仅吐出新轮次 2 条）：后处理安全网仍自动保底历史核心结论并融入新结论，总量仍 <= 4 条
+    // 2. 模型遗忘旧结论时（仅吐出新轮次 2 条）：后处理安全网仍自动保底历史核心结论并融合成严格 1 条
     const aiForgetful = createAiAssist({
       invokeModel: async () =>
         [
@@ -918,12 +937,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       previousConclusion: history3,
       enableAi: true
     })
-    const safetyLines = assertStandardLabeledFormat(safetyNetRes.conclusion, { minLines: 2, maxLines: 4 })
-    assert.equal(
-      safetyLines.length,
-      4,
-      '即便模型漏抄历史定论，后处理也必须保留核心旧结论并融入新结论，同时守住 <= 4 条'
-    )
+    assertSingleNodePlainLine(safetyNetRes.conclusion, 132)
     assert.match(safetyNetRes.conclusion, /SSE 单向流/)
     assert.match(safetyNetRes.conclusion, /Redis Stream/)
     assert.match(safetyNetRes.conclusion, /短生命周期 JWT/)
@@ -947,7 +961,30 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       current = again.conclusion
     }
 
-    // 4. 演化更新：最新会话明确推翻/改用新方案时原地替换该条，未被推翻的历史结论完整保留
+    // 3b. AI 主动把新旧要点精炼改写为 1 条顺口大白话时：后处理识别已覆盖旧核心，不重复拼回旧措辞
+    const aiSynthesized = createAiAssist({
+      invokeModel: async () =>
+        '鉴权用短生命周期 JWT 无感刷新，缓存改用 Redis 分布式集群并设 30 分钟过期。'
+    })
+    const synthRes = await aiSynthesized.distillConclusion({
+      nodeTitle: '鉴权与缓存',
+      lastSaid: '缓存最终改用 Redis 分布式集群并设 30 分钟过期，不再用本地内存。',
+      messages: [
+        { role: 'assistant', text: '缓存最终改用 Redis 分布式集群并设 30 分钟过期，不再用本地内存。' }
+      ],
+      previousConclusion: '鉴权层统一采用短生命周期 JWT 搭配无感刷新令牌；缓存策略采用本地内存 LRU。',
+      enableAi: true
+    })
+    assertSingleNodePlainLine(synthRes.conclusion, 120)
+    assert.equal(
+      (synthRes.conclusion.match(/JWT/g) ?? []).length,
+      1,
+      `AI 精简融合后不应重复拼回旧 JWT 子句：${synthRes.conclusion}`
+    )
+    assert.match(synthRes.conclusion, /Redis 分布式集群/)
+    assert.ok(!synthRes.conclusion.includes('本地内存'))
+
+    // 4. 演化更新：最新会话明确推翻/改用新方案时原地替换该子句，未被推翻的历史核心完整保留，最终仍严格 1 条
     assert.equal(
       isSupersededHistoricalEntry(
         { body: '推送通道采用 SSE 单向流，网关改造成本低。' },
@@ -972,19 +1009,18 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       ].join('\n'),
       { preferIncomingOnMatch: true }
     )
-    const evolvedLines = assertStandardLabeledFormat(evolved, { maxLines: 8 })
-    assert.equal(evolvedLines.length, 4)
-    assert.match(evolvedLines[0], /WebSocket 全双工集群/)
+    assertSingleNodePlainLine(evolved, 132)
+    assert.match(evolved, /WebSocket 全双工集群/)
     assert.ok(!evolved.includes('采用 SSE 单向流'), '被明确推翻的旧方案应被最新定论替换，避免自相矛盾')
     assert.match(evolved, /Redis Stream 保存 24 小时/, '未被推翻的历史存储定论必须保留')
-    assert.match(evolved, /老代理网关/, '未被推翻的历史留意项必须保留')
-    assert.match(evolved, /80% 内存水位/, '不冲突的新增监控定论应追加进来')
+    assert.match(evolved, /80% 内存水位/, '不冲突的新增监控定论应融合进来')
 
     // 5. 占位兜底文案视为无实质历史，真实结论到来时直接替换不残留；用户手写含文件名的历史条目不被噪音规则误杀
     const replacedPlaceholder = mergeDistilledConclusions(
-      '1. 进展：关于「新分叉」目前还在推进中，暂未形成明确结论。',
+      '关于「新分叉」目前还在推进中，暂未形成明确结论。',
       '1. 方案：决定采用增量合并模式保留历史定论。'
     )
+    assertSingleNodePlainLine(replacedPlaceholder, 100)
     assert.ok(!replacedPlaceholder.includes('还在推进中'))
     assert.match(replacedPlaceholder, /增量合并模式/)
 
@@ -992,10 +1028,12 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       '1. 方案：灰度白名单规则继续写在 config.json 里统一维护。',
       '1. 留意：上线前需要核对多环境同步开关。'
     )
+    assertSingleNodePlainLine(keptHandwritten, 120)
     assert.match(keptHandwritten, /config\.json/, '用户手写历史定论绝不能被噪音过滤误删')
     assert.match(keptHandwritten, /多环境同步开关/)
 
     // 6. 已有历史定论 + 最新会话仅有过程噪音（无实质新内容）：原历史定论完整保留，绝不覆写成「推进中」
+    const singleLineHistory = '推送通道采用 SSE 单向流，热消息由 Redis Stream 保存 24 小时后归档 MySQL。'
     const aiNoNew = createAiAssist({
       invokeModel: async () => null
     })
@@ -1005,11 +1043,11 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       messages: [
         { role: 'assistant', text: '🚀 **已派出**：去排查限流参数，完成后回来汇报。' }
       ],
-      previousConclusion: history3,
+      previousConclusion: singleLineHistory,
       enableAi: true,
       allowHeuristicFallback: true
     })
-    assert.equal(keptOnNoise.conclusion, history3)
+    assert.equal(keptOnNoise.conclusion, singleLineHistory)
   })
 
   test('带有效子树的混合父节点本地兜底：严格收敛为「最多 1 条自身对话 + 每底层叶子严格 1 条」，清除旧无归属历史残余并保持幂等', async () => {
@@ -1088,7 +1126,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     })
     assert.equal(fallback2.conclusion, fallback1.conclusion, '本地兜底重复提炼必须完全幂等')
 
-    // 3. 原节点定论为空 -> 走正常首版提炼逻辑（保持 1~3 条简洁输出）
+    // 3. 原节点定论为空（单节点）-> 走正常首版提炼逻辑（严格 1 条极简大白话）
     const freshEmpty = await aiOffline.distillConclusion({
       nodeTitle: '空节点首版测试',
       lastSaid: '经过评估决定先上线灰度开关，观察一周稳定后再全量放开。',
@@ -1100,7 +1138,7 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
       allowHeuristicFallback: true
     })
     assert.equal(freshEmpty.source, 'heuristic')
-    assertStandardLabeledFormat(freshEmpty.conclusion, { maxLines: 4 })
+    assertSingleNodePlainLine(freshEmpty.conclusion, 100)
     assert.match(freshEmpty.conclusion, /灰度开关/)
   })
 })
