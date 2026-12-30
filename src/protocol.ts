@@ -1,11 +1,16 @@
 import type {
   BotChatInfo,
   BotInfo,
+  DispatchTarget,
   ExtractParentOptionsResult,
   MindTree,
   MindTreeSettings,
+  ProjectSessionInfo,
+  ProjectSessionRef,
+  SessionKind,
   SplitCandidate,
-  UserPrefs
+  UserPrefs,
+  WriteConflictInfo
 } from './core/types.ts'
 
 export interface DispatchNodeResult {
@@ -14,17 +19,46 @@ export interface DispatchNodeResult {
   chatId?: string
   chatTitle?: string
   botName: string
+  sessionKind?: SessionKind
+  projectSession?: ProjectSessionRef
+  targetLabel?: string
   isFollowUp?: boolean
   healed?: boolean
+  disconnected?: boolean
   dispatchCount?: number
   unlockedAncestorIds?: string[]
   error?: string
 }
 
+export type OpenChatMode =
+  | 'bot_chat'
+  | 'terminal'
+  | 'workspace_only'
+  | 'manual_guide'
+  | 'unconfirmed'
+
+export interface SaveStateConflictResponse {
+  ok: false
+  code: 'WRITE_CONFLICT'
+  error: string
+  conflict: WriteConflictInfo
+  state: {
+    revision: number
+    trees: MindTree[]
+    prefs: UserPrefs
+    settings: MindTreeSettings
+  }
+}
+
+export type SaveStateRpcOutput =
+  | { ok: true; revision: number }
+  | SaveStateConflictResponse
+
 declare module 'orca' {
   interface PluginRequests {
     'mindtree.loadState': {
       output: {
+        revision: number
         trees: MindTree[]
         prefs: UserPrefs
         settings: MindTreeSettings
@@ -34,11 +68,16 @@ declare module 'orca' {
       input: {
         trees: MindTree[]
         prefs: UserPrefs
+        expectedRevision?: number
+        force?: boolean
       }
-      output: { ok: true }
+      output: SaveStateRpcOutput
     }
     'mindtree.listBots': {
       output: { bots: BotInfo[] }
+    }
+    'mindtree.listProjectSessions': {
+      output: { sessions: ProjectSessionInfo[] }
     }
     'mindtree.listChats': {
       input: { botName: string; includeClosed?: boolean }
@@ -46,13 +85,36 @@ declare module 'orca' {
     }
     'mindtree.openChat': {
       input: {
-        botName: string
+        botName?: string
         chatId: string
+        sessionKind?: SessionKind
         focus?: boolean
         treeId?: string
         nodeId?: string
       }
-      output: { ok: true; chatId?: string; healed?: boolean }
+      output: {
+        ok: true
+        chatId?: string
+        healed?: boolean
+        mode?: OpenChatMode
+        title?: string
+        workspaceName?: string
+        message?: string
+      }
+    }
+    'mindtree.rebindNodeSession': {
+      input: {
+        treeId: string
+        nodeId: string
+        sessionId: string
+        projectSession: ProjectSessionRef
+        chatTitle?: string
+        lastSaid?: string
+        lastActivityAt?: number
+      }
+      output: {
+        tree: MindTree
+      }
     }
     'mindtree.closeChat': {
       input: { botName: string; chatId: string; treeId?: string; nodeId?: string }
@@ -88,7 +150,8 @@ declare module 'orca' {
       input: {
         treeId: string
         nodeIds: string[]
-        targetBotName: string
+        targetBotName?: string
+        target?: DispatchTarget
         referenceNodeIds?: string[]
         followUpInstruction?: string
       }
@@ -131,6 +194,8 @@ declare module 'orca' {
         tree: MindTree
         chatId?: string
         botName: string
+        sessionKind?: SessionKind
+        targetLabel?: string
       }
     }
     'mindtree.openMainView': {
@@ -160,6 +225,7 @@ declare module 'orca' {
     'mindtree.stateChanged': {
       activeTreeId?: string
       updatedAt: number
+      revision?: number
     }
     'mindtree.mainViewStatus': {
       running: boolean

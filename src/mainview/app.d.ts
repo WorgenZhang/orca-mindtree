@@ -1,4 +1,4 @@
-import type { MindNode, MindTree } from '../core/types.ts'
+import type { DispatchTarget, MindNode, MindTree, SessionKind } from '../core/types.ts'
 
 export interface NavigationNode {
   id: string
@@ -154,6 +154,10 @@ export function normalizeDispatchChatId(raw: unknown): string
 export function isValidDispatchChatId(raw: unknown): boolean
 export function isNonCliReferenceBotAgent(agent: unknown): boolean
 export function getDispatchNodeEffectiveChatId(tree: MindTree | null | undefined, node: MindNode | null | undefined): string
+export function findOccupiedProjectSessionsInTree(
+  tree: MindTree | null | undefined,
+  excludeNodeIds?: string | string[]
+): Map<string, { nodeId: string; title: string }>
 
 export interface DispatchReferenceTreeRow {
   node: MindNode
@@ -161,7 +165,11 @@ export interface DispatchReferenceTreeRow {
   depth: number
   title: string
   path: string
+  sessionKind: SessionKind
   botName: string
+  projectLabel: string
+  agentType: string
+  sessionDisconnected: boolean
   chatId: string
   hasValidChat: boolean
   isTarget: boolean
@@ -210,7 +218,10 @@ export type DispatchTargetResolution =
       mode: 'initial' | 'followup'
       node: MindNode
       nodeIds: [string]
+      sessionKind: SessionKind
       defaultBotName: string
+      targetLabel: string
+      sessionDisconnected: boolean
       isTerminal: boolean
       isBusy: boolean
       chatClosed: boolean
@@ -232,6 +243,7 @@ export type DispatchRequestPayloadResult =
         treeId: string
         nodeIds: [string]
         targetBotName: string
+        target?: DispatchTarget
         referenceNodeIds?: string[]
         followUpInstruction?: string
       }
@@ -253,7 +265,7 @@ export function buildDispatchRequestPayload(
   targetNodeId: string | null | undefined,
   targetBotName?: string,
   referenceNodeIds?: string[],
-  options?: { followUpInstruction?: string }
+  options?: { followUpInstruction?: string; target?: DispatchTarget }
 ): DispatchRequestPayloadResult
 
 export interface DispatchModalDocElementLike {
@@ -305,9 +317,13 @@ export function createDispatchModalElements(
   rightCol: DispatchModalDocElementLike
   followupNotice: DispatchModalDocElementLike
   targetField: DispatchModalDocElementLike
+  targetModeTabs: DispatchModalDocElementLike | null
+  btnModeBot: DispatchModalDocElementLike | null
+  btnModeProject: DispatchModalDocElementLike | null
   botField: DispatchModalDocElementLike
   botSelect: DispatchModalDocElementLike
   botHint: DispatchModalDocElementLike
+  projectPane: DispatchModalDocElementLike | null
   followupField: DispatchModalDocElementLike | null
   followupTextarea: DispatchModalDocElementLike | null
   refPanel: DispatchModalDocElementLike
@@ -324,6 +340,7 @@ export function createDispatchModalElements(
   previewBox: DispatchModalDocElementLike
   emptyGuardHint: DispatchModalDocElementLike
   primaryNode: MindNode
+  primarySessionKind: SessionKind
   isFollowUp: boolean
   nextDispatchRound: number
 }
@@ -339,3 +356,101 @@ export function formatFinalizeCloseToast(
   baseText: string,
   closeResult?: FinalizeCloseResultLike | null
 ): string
+
+export const CONFLICT_FIELD_LABELS: Record<string, string>
+
+export interface WriteConflictApiErrorLike {
+  message?: string
+  status?: number
+  code?: string
+  conflict?: {
+    kind?: string
+    treeId?: string
+    nodeId?: string
+    fields?: string[]
+    fieldLabels?: string[]
+    expectedRevision?: number
+    currentRevision?: number
+    summary?: string
+    serverValues?: Record<string, string | boolean | null>
+  }
+  serverState?: unknown
+}
+
+export interface NodeDraftEntry {
+  treeId: string
+  nodeId: string
+  baseRevision: number
+  baseFields: Record<string, unknown>
+  draftFields: Record<string, unknown>
+}
+
+export interface ActiveWriteConflictEntry {
+  treeId: string | null
+  nodeId: string | null
+  message: string
+  conflict: WriteConflictApiErrorLike['conflict'] | null
+  serverState: unknown
+  retryAction: (() => Promise<unknown>) | null
+}
+
+export interface WriteConflictGuard {
+  recordFieldEdit(input: {
+    treeId: string
+    nodeId: string
+    field: string
+    value: unknown
+    serverValue: unknown
+    baseRevision?: number
+  }): void
+  getDraft(treeId: string, nodeId: string): NodeDraftEntry | null
+  hasProtectedDraft(treeId: string, nodeId: string): boolean
+  hasAnyProtectedDraft(): boolean
+  getFieldInputValue<T = string>(input: {
+    treeId: string
+    nodeId: string
+    field: string
+    serverValue: T
+  }): T
+  buildUpdatePayload(input: {
+    treeId: string
+    nodeId: string
+    patch: Record<string, unknown>
+    currentRevision?: number
+    force?: boolean
+  }): {
+    treeId: string
+    nodeId: string
+    patch: Record<string, unknown>
+    expectedRevision: number
+    baseFields?: Record<string, unknown>
+    force?: true
+  }
+  markPatchSaved(input: {
+    treeId: string
+    nodeId: string
+    savedPatch: Record<string, unknown>
+    nextRevision?: number
+  }): void
+  enterConflict(input: {
+    error: WriteConflictApiErrorLike
+    treeId?: string
+    nodeId?: string
+    retryAction?: () => Promise<unknown>
+    preservedDraft?: Record<string, unknown>
+  }): ActiveWriteConflictEntry
+  getActiveConflict(treeId?: string, nodeId?: string): ActiveWriteConflictEntry | null
+  getAnyActiveConflict(): ActiveWriteConflictEntry | null
+  isAutoSavePaused(treeId: string, nodeId: string): boolean
+  getCopyableDraftText(treeId: string, nodeId: string): string
+  acceptServerLatest(treeId?: string, nodeId?: string): unknown
+  clearConflict(treeId?: string, nodeId?: string): void
+  clearDraft(treeId: string, nodeId: string): void
+}
+
+export function isWriteConflictApiError(err: unknown): boolean
+export function formatConflictServerPreview(
+  conflict: WriteConflictApiErrorLike['conflict'] | null | undefined
+): string
+export function createWriteConflictGuard(): WriteConflictGuard
+

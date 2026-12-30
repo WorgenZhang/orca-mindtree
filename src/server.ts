@@ -8,6 +8,17 @@ import {
   adoptPlanSuggestions, buildMainExecutionPayload, MainPlanConflict, MainPlanInputError, parsePlanSuggestions,
   type MainExecutionInput, type MainPlanSaveInput, type PlanChatReference, type PlanSourceSelection, type PlanSuggestion
 } from './core/mainPlan.ts'
+import {
+  buildConflictErrorMessage,
+  checkNodeMutationConflict,
+  checkStateRevisionConflict,
+  checkTreeTitleConflict,
+  createSerialWriteQueue,
+  isWriteConflictError,
+  normalizeRevision,
+  parseNodeFieldBaseline,
+  parseOptionalRevision
+} from './core/concurrency.ts'
 import { computeSubtreeSourceVersion } from './core/distill.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
 import { computeMindMapLayout, type LayoutOptions, type TreeLayout } from './core/layout.ts'
@@ -35,18 +46,28 @@ import {
   validateNodeCanFinalize
 } from './core/tree.ts'
 import {
+  formatProjectSessionLocation,
+  getNodeSessionKind,
+  isValidChatId,
   normalizeBranchRole,
+  normalizeChatId,
   normalizeNodeRole,
   type BotChatInfo,
   type BotInfo,
+  type DispatchTarget,
   type ExtractParentOptionsResult,
   type MindNode,
   type MindTree,
   type MindTreeSettings,
+  type ProjectSessionInfo,
+  type ProjectSessionRef,
+  type SaveStateOptions,
+  type SessionKind,
   type SplitCandidate,
-  type UserPrefs
+  type UserPrefs,
+  type WriteConflictInfo
 } from './core/types.ts'
-import type { DispatchNodeResult } from './protocol.ts'
+import type { DispatchNodeResult, OpenChatMode } from './protocol.ts'
 
 export const MAINVIEW_LAYOUT_OPTIONS: LayoutOptions = {
   nodeWidth: 252,
@@ -57,17 +78,34 @@ export const MAINVIEW_LAYOUT_OPTIONS: LayoutOptions = {
 }
 
 export interface FullStatePayload {
+  revision?: number
   trees: MindTree[]
   prefs: UserPrefs
   settings: MindTreeSettings
 }
 
 export interface FullStateWithLayouts extends FullStatePayload {
+  revision: number
   layouts: Record<string, TreeLayout>
 }
 
 export interface NodeCloseChatResult extends CloseChatResult {
   chatId?: string
+}
+
+export interface OpenChatBackendResult {
+  chatId?: string
+  healed?: boolean
+  stateUpdated?: boolean
+  mode?: OpenChatMode
+  title?: string
+  workspaceName?: string
+  message?: string
+}
+
+export interface MainViewWriteTx {
+  loadState(): Promise<FullStatePayload>
+  saveState(trees: MindTree[], prefs: UserPrefs, options?: SaveStateOptions): Promise<FullStatePayload>
 }
 
 export interface MainViewBackend {
@@ -76,15 +114,26 @@ export interface MainViewBackend {
   summarizeMainPlan?(body: string): Promise<{ summary: string; source: 'ai' | 'heuristic'; warning?: string }>
   sendMainExecution?(input: MainExecutionInput & { expectedBody: string }): Promise<{ tree: MindTree; chatId?: string; botName: string }>
   loadState(): Promise<FullStatePayload>
-  saveState(trees: MindTree[], prefs: UserPrefs): Promise<FullStatePayload>
+  saveState(trees: MindTree[], prefs: UserPrefs, options?: SaveStateOptions): Promise<FullStatePayload>
+  runWrite?<T>(fn: (tx: MainViewWriteTx) => Promise<T>): Promise<T>
   listBots(): Promise<BotInfo[]>
+  listProjectSessions?(): Promise<ProjectSessionInfo[]>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
   openChat(
     botName: string,
     chatId: string,
     focus?: boolean,
-    context?: { treeId?: string; nodeId?: string }
-  ): Promise<{ chatId?: string; healed?: boolean; stateUpdated?: boolean } | void>
+    context?: { treeId?: string; nodeId?: string; sessionKind?: SessionKind }
+  ): Promise<OpenChatBackendResult | void>
+  rebindNodeSession?(input: {
+    treeId: string
+    nodeId: string
+    sessionId: string
+    projectSession: ProjectSessionRef
+    chatTitle?: string
+    lastSaid?: string
+    lastActivityAt?: number
+  }): Promise<{ tree: MindTree }>
   closeChat(
     botName: string,
     chatId: string,
@@ -105,7 +154,7 @@ export interface MainViewBackend {
     nodeIds: string[],
     targetBotName: string,
     referenceNodeIds?: string[],
-    options?: { followUpInstruction?: string }
+    options?: { followUpInstruction?: string; target?: DispatchTarget }
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
   refreshChatting(treeId?: string): Promise<{
     tree?: MindTree
@@ -125,7 +174,13 @@ export interface MainViewBackend {
     treeId: string,
     nodeIds: string[],
     summaryText: string
-  ): Promise<{ tree: MindTree; chatId?: string; botName: string }>
+  ): Promise<{
+    tree: MindTree
+    chatId?: string
+    botName: string
+    sessionKind?: SessionKind
+    targetLabel?: string
+  }>
   onClientCountChange?: (count: number) => void
   onHeartbeat?: (count: number) => void
   log?: (message: string) => void
@@ -236,6 +291,7 @@ export function attachLayouts(state: FullStatePayload): FullStateWithLayouts {
   }
   return {
     ...state,
+    revision: normalizeRevision(state.revision),
     trees: normalizedTrees,
     layouts
   }
@@ -302,6 +358,54 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
     throw new Error('无效的 JSON 请求体')
   }
   return parsed as Record<string, unknown>
+}
+
+function parseProjectSessionRefInput(raw: unknown): ProjectSessionRef | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const worktreeId = typeof obj.worktreeId === 'string' ? obj.worktreeId.trim() : ''
+  if (!worktreeId) return null
+  const pickStr = (key: string): string | undefined => {
+    const val = obj[key]
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined
+  }
+  const rawSurface = pickStr('surface')
+  const surface = rawSurface === 'terminal' || rawSurface === 'chat' ? rawSurface : undefined
+  return {
+    worktreeId,
+    ...(pickStr('worktreeSelector') ? { worktreeSelector: pickStr('worktreeSelector') } : {}),
+    ...(pickStr('repoName') ? { repoName: pickStr('repoName') } : {}),
+    ...(pickStr('workspaceName') ? { workspaceName: pickStr('workspaceName') } : {}),
+    ...(pickStr('agentType') ? { agentType: pickStr('agentType') } : {}),
+    ...(surface ? { surface } : {}),
+    ...(pickStr('hostId') ? { hostId: pickStr('hostId') } : {}),
+    ...(pickStr('terminalHandle') ? { terminalHandle: pickStr('terminalHandle') } : {})
+  }
+}
+
+function parseDispatchTargetInput(raw: unknown): DispatchTarget | null | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (obj.kind === 'bot') {
+    const botName = typeof obj.botName === 'string' ? obj.botName.trim() : ''
+    if (!botName) return null
+    return { kind: 'bot', botName }
+  }
+  if (obj.kind === 'project') {
+    if (!isValidChatId(obj.sessionId)) return null
+    const projectSession = parseProjectSessionRefInput(obj.projectSession)
+    if (!projectSession) return null
+    const chatTitle =
+      typeof obj.chatTitle === 'string' && obj.chatTitle.trim() ? obj.chatTitle.trim() : undefined
+    return {
+      kind: 'project',
+      sessionId: normalizeChatId(obj.sessionId),
+      projectSession,
+      ...(chatTitle ? { chatTitle } : {})
+    }
+  }
+  return null
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -383,7 +487,34 @@ export async function startMainViewServer(
   const assetsDir = options?.assetsDir ?? DEFAULT_ASSETS_DIR
   const assetVersion = options?.assetVersion?.trim() || (await computeAssetVersion(assetsDir))
   const sseClients = new Set<ServerResponse>()
+  const fallbackWriteQueue = createSerialWriteQueue()
   let serverPort = 0
+
+  function runSerializedWrite<T>(fn: (tx: MainViewWriteTx) => Promise<T>): Promise<T> {
+    if (backend.runWrite) {
+      return backend.runWrite(fn)
+    }
+    return fallbackWriteQueue.run(() =>
+      fn({
+        loadState: () => backend.loadState(),
+        saveState: (trees, prefs, opts) => backend.saveState(trees, prefs, opts)
+      })
+    )
+  }
+
+  function sendConflict(
+    res: ServerResponse,
+    conflict: WriteConflictInfo,
+    latestState: FullStatePayload
+  ): void {
+    sendJson(res, 409, {
+      ok: false,
+      code: 'WRITE_CONFLICT',
+      error: buildConflictErrorMessage(conflict),
+      conflict,
+      state: attachLayouts(latestState)
+    })
+  }
 
   const notifyClientCount = () => {
     backend.onClientCountChange?.(sseClients.size)
@@ -508,68 +639,130 @@ export async function startMainViewServer(
         const body = await readJsonBody(req)
         const trees = Array.isArray(body.trees) ? (body.trees as MindTree[]) : []
         const prefs = (body.prefs && typeof body.prefs === 'object' ? body.prefs : {}) as UserPrefs
-        const saved = await backend.saveState(trees, prefs)
-        sendJson(res, 200, { ok: true, ...attachLayouts(saved) })
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const force = body.force === true
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const conflict = checkStateRevisionConflict({
+            expectedRevision,
+            currentRevision: normalizeRevision(current.revision),
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          const saved = await tx.saveState(trees, prefs, { expectedRevision, force })
+          return { saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
+          return
+        }
+        sendJson(res, 200, { ok: true, ...attachLayouts(outcome.saved) })
         return
       }
 
       if (method === 'POST' && url.pathname === '/api/prefs') {
         const body = await readJsonBody(req)
-        const current = await backend.loadState()
-        const nextPrefs: UserPrefs = {
-          ...current.prefs,
-          ...(body.viewMode === 'outline' || body.viewMode === 'mindmap'
-            ? { viewMode: body.viewMode }
-            : {}),
-          ...(typeof body.closeChildChatOnDecide === 'boolean'
-            ? {
-                closeChildChatOnDecide: body.closeChildChatOnDecide,
-                autoCloseDefaultMigrated: true
-              }
-            : {}),
-          ...(typeof body.activeTreeId === 'string' ? { activeTreeId: body.activeTreeId } : {})
-        }
-        const saved = await backend.saveState(current.trees, nextPrefs)
+        const saved = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const nextPrefs: UserPrefs = {
+            ...current.prefs,
+            ...(body.viewMode === 'outline' || body.viewMode === 'mindmap'
+              ? { viewMode: body.viewMode }
+              : {}),
+            ...(typeof body.closeChildChatOnDecide === 'boolean'
+              ? {
+                  closeChildChatOnDecide: body.closeChildChatOnDecide,
+                  autoCloseDefaultMigrated: true
+                }
+              : {}),
+            ...(typeof body.activeTreeId === 'string' ? { activeTreeId: body.activeTreeId } : {})
+          }
+          return tx.saveState(current.trees, nextPrefs)
+        })
         sendJson(res, 200, { ok: true, ...attachLayouts(saved) })
         return
       }
 
       if (method === 'POST' && url.pathname === '/api/trees/create') {
         const body = await readJsonBody(req)
+        const rootSessionKind: SessionKind =
+          body.rootSessionKind === 'project' ? 'project' : 'bot'
+        const title = typeof body.title === 'string' ? body.title.trim() : '未命名脉络'
+
+        if (rootSessionKind === 'project') {
+          if (!isValidChatId(body.rootChatId)) {
+            sendJson(res, 400, { ok: false, error: '请先选择一个已有项目会话' })
+            return
+          }
+          const rootProjectSession = parseProjectSessionRefInput(body.rootProjectSession)
+          if (!rootProjectSession) {
+            sendJson(res, 400, { ok: false, error: '缺少有效的项目会话工作区信息' })
+            return
+          }
+          const rootChatId = normalizeChatId(body.rootChatId)
+          const { created, saved } = await runSerializedWrite(async (tx) => {
+            const current = await tx.loadState()
+            const nextCreated = createTree({
+              title,
+              rootBotName: '',
+              rootSessionKind: 'project',
+              rootProjectSession,
+              rootChatId,
+              rootChatTitle: typeof body.rootChatTitle === 'string' ? body.rootChatTitle : undefined,
+              rootLastSaid: typeof body.rootLastSaid === 'string' ? body.rootLastSaid : undefined,
+              rootLastActivityAt:
+                typeof body.rootLastActivityAt === 'number' ? body.rootLastActivityAt : undefined
+            })
+            const nextSaved = await tx.saveState([nextCreated, ...current.trees], {
+              ...current.prefs,
+              activeTreeId: nextCreated.id
+            })
+            return { created: nextCreated, saved: nextSaved }
+          })
+          sendJson(res, 200, { ok: true, tree: created, state: attachLayouts(saved) })
+          return
+        }
+
         const rootBotName = typeof body.rootBotName === 'string' ? body.rootBotName.trim() : ''
         if (!rootBotName) {
           sendJson(res, 400, { ok: false, error: '请先选择主线 Bot' })
           return
         }
-        const title = typeof body.title === 'string' ? body.title.trim() : '未命名脉络'
-        const current = await backend.loadState()
-        const created = createTree({
-          title,
-          rootBotName,
-          rootChatId: typeof body.rootChatId === 'string' ? body.rootChatId : undefined,
-          rootChatTitle: typeof body.rootChatTitle === 'string' ? body.rootChatTitle : undefined,
-          rootLastSaid: typeof body.rootLastSaid === 'string' ? body.rootLastSaid : undefined,
-          rootLastActivityAt:
-            typeof body.rootLastActivityAt === 'number' ? body.rootLastActivityAt : undefined
-        })
-        const saved = await backend.saveState([created, ...current.trees], {
-          ...current.prefs,
-          activeTreeId: created.id
+        const { created, saved } = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const nextCreated = createTree({
+            title,
+            rootBotName,
+            rootChatId: typeof body.rootChatId === 'string' ? body.rootChatId : undefined,
+            rootChatTitle: typeof body.rootChatTitle === 'string' ? body.rootChatTitle : undefined,
+            rootLastSaid: typeof body.rootLastSaid === 'string' ? body.rootLastSaid : undefined,
+            rootLastActivityAt:
+              typeof body.rootLastActivityAt === 'number' ? body.rootLastActivityAt : undefined
+          })
+          const nextSaved = await tx.saveState([nextCreated, ...current.trees], {
+            ...current.prefs,
+            activeTreeId: nextCreated.id
+          })
+          return { created: nextCreated, saved: nextSaved }
         })
         sendJson(res, 200, { ok: true, tree: created, state: attachLayouts(saved) })
         return
       }
 
       if (method === 'POST' && url.pathname === '/api/trees/demo') {
-        const current = await backend.loadState()
-        const demos = buildDemoTrees()
-        const existingIds = new Set(current.trees.map((t) => t.id))
-        const uniqueDemos = demos.filter((d) => !existingIds.has(d.id))
-        const mergedTrees = [...uniqueDemos, ...current.trees]
-        const activeTreeId = uniqueDemos[0]?.id ?? demos[0].id
-        const saved = await backend.saveState(mergedTrees, {
-          ...current.prefs,
-          activeTreeId
+        const saved = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const demos = buildDemoTrees()
+          const existingIds = new Set(current.trees.map((t) => t.id))
+          const uniqueDemos = demos.filter((d) => !existingIds.has(d.id))
+          const mergedTrees = [...uniqueDemos, ...current.trees]
+          const activeTreeId = uniqueDemos[0]?.id ?? demos[0].id
+          return tx.saveState(mergedTrees, {
+            ...current.prefs,
+            activeTreeId
+          })
         })
         sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
         return
@@ -579,28 +772,84 @@ export async function startMainViewServer(
         const body = await readJsonBody(req)
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const title = typeof body.title === 'string' ? body.title.trim() : ''
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseTitle = typeof body.baseTitle === 'string' ? body.baseTitle : undefined
+        const force = body.force === true
         if (!treeId || !title) {
           sendJson(res, 400, { ok: false, error: '缺少脉络 ID 或新名称' })
           return
         }
-        const current = await backend.loadState()
-        const nextTrees = current.trees.map((t) => (t.id === treeId ? renameTree(t, title) : t))
-        const saved = await backend.saveState(nextTrees, current.prefs)
-        sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const conflict = checkTreeTitleConflict({
+            tree: idx >= 0 ? current.trees[idx] : undefined,
+            treeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseTitle,
+            desiredTitle: title,
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (idx < 0) {
+            return { notFound: true as const }
+          }
+          const nextTrees = current.trees.map((t) => (t.id === treeId ? renameTree(t, title) : t))
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
+          return
+        }
+        if ('notFound' in outcome && outcome.notFound) {
+          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+          return
+        }
+        sendJson(res, 200, { ok: true, state: attachLayouts(outcome.saved) })
         return
       }
 
       if (method === 'POST' && url.pathname === '/api/trees/delete') {
         const body = await readJsonBody(req)
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
-        const current = await backend.loadState()
-        const nextTrees = current.trees.filter((t) => t.id !== treeId)
-        const nextPrefs: UserPrefs = { ...current.prefs }
-        if (nextPrefs.activeTreeId === treeId) {
-          nextPrefs.activeTreeId = nextTrees[0]?.id
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseTitle = typeof body.baseTitle === 'string' ? body.baseTitle : undefined
+        const force = body.force === true
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const existing = current.trees.find((t) => t.id === treeId)
+          if (!existing) {
+            return { saved: current }
+          }
+          const conflict = checkTreeTitleConflict({
+            tree: existing,
+            treeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseTitle,
+            force,
+            allowMissingTree: true
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          const nextTrees = current.trees.filter((t) => t.id !== treeId)
+          const nextPrefs: UserPrefs = { ...current.prefs }
+          if (nextPrefs.activeTreeId === treeId) {
+            nextPrefs.activeTreeId = nextTrees[0]?.id
+          }
+          const saved = await tx.saveState(nextTrees, nextPrefs)
+          return { saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
+          return
         }
-        const saved = await backend.saveState(nextTrees, nextPrefs)
-        sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
+        sendJson(res, 200, { ok: true, state: attachLayouts(outcome.saved) })
         return
       }
 
@@ -611,21 +860,31 @@ export async function startMainViewServer(
         const title = typeof body.title === 'string' ? body.title.trim() : ''
         const role = normalizeBranchRole(body.role)
         const prompt = typeof body.prompt === 'string' ? body.prompt : ''
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          if (idx < 0) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          const normalizedTree = normalizeTreeRoles(current.trees[idx])
+          if (!normalizedTree.nodes[parentId]) {
+            return { errorStatus: 404 as const, error: '找不到指定的父节点' }
+          }
+          const added = addChildNode(normalizedTree, parentId, { role, title, prompt })
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = added.tree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { added, saved }
+        })
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
           return
         }
-        const added = addChildNode(normalizeTreeRoles(current.trees[idx]), parentId, { role, title, prompt })
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = added.tree
-        const saved = await backend.saveState(nextTrees, current.prefs)
         sendJson(res, 200, {
           ok: true,
-          node: added.node,
-          unlockedAncestorIds: added.unlockedAncestorIds,
-          state: attachLayouts(saved)
+          node: outcome.added.node,
+          unlockedAncestorIds: outcome.added.unlockedAncestorIds,
+          state: attachLayouts(outcome.saved)
         })
         return
       }
@@ -635,46 +894,55 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const parentId = typeof body.parentId === 'string' ? body.parentId : ''
         const items = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : []
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
-          return
-        }
-        let updatedTree = normalizeTreeRoles(current.trees[idx])
-        const targetParentId = parentId || updatedTree.rootId
-        if (!updatedTree.nodes[targetParentId]) {
-          sendJson(res, 404, { ok: false, error: '找不到指定的父节点' })
-          return
-        }
-        const createdNodes: MindNode[] = []
-        const unlockedAncestorSet = new Set<string>()
-        for (const item of items) {
-          const title = typeof item.title === 'string' ? item.title.trim() : ''
-          if (!title) continue
-          const role = normalizeBranchRole(item.role)
-          const prompt = typeof item.prompt === 'string' ? item.prompt : ''
-          const optionSplit = Boolean(item.optionSplit)
-          const added = addChildNode(updatedTree, targetParentId, {
-            role,
-            title,
-            prompt,
-            ...(optionSplit ? { optionSplit: true } : {})
-          })
-          updatedTree = added.tree
-          createdNodes.push(added.node)
-          for (const unlockedId of added.unlockedAncestorIds) {
-            unlockedAncestorSet.add(unlockedId)
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          if (idx < 0) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
           }
+          let updatedTree = normalizeTreeRoles(current.trees[idx])
+          const targetParentId = parentId || updatedTree.rootId
+          if (!updatedTree.nodes[targetParentId]) {
+            return { errorStatus: 404 as const, error: '找不到指定的父节点' }
+          }
+          const createdNodes: MindNode[] = []
+          const unlockedAncestorSet = new Set<string>()
+          for (const item of items) {
+            const title = typeof item.title === 'string' ? item.title.trim() : ''
+            if (!title) continue
+            const role = normalizeBranchRole(item.role)
+            const prompt = typeof item.prompt === 'string' ? item.prompt : ''
+            const optionSplit = Boolean(item.optionSplit)
+            const added = addChildNode(updatedTree, targetParentId, {
+              role,
+              title,
+              prompt,
+              ...(optionSplit ? { optionSplit: true } : {})
+            })
+            updatedTree = added.tree
+            createdNodes.push(added.node)
+            for (const unlockedId of added.unlockedAncestorIds) {
+              unlockedAncestorSet.add(unlockedId)
+            }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = updatedTree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return {
+            createdNodes,
+            unlockedAncestorIds: Array.from(unlockedAncestorSet),
+            saved
+          }
+        })
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
+          return
         }
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = updatedTree
-        const saved = await backend.saveState(nextTrees, current.prefs)
         sendJson(res, 200, {
           ok: true,
-          nodes: createdNodes,
-          unlockedAncestorIds: Array.from(unlockedAncestorSet),
-          state: attachLayouts(saved)
+          nodes: outcome.createdNodes,
+          unlockedAncestorIds: outcome.unlockedAncestorIds,
+          state: attachLayouts(outcome.saved)
         })
         return
       }
@@ -751,14 +1019,18 @@ export async function startMainViewServer(
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const patchRaw =
           body.patch && typeof body.patch === 'object' ? (body.patch as Record<string, unknown>) : {}
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
-          return
-        }
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
+
         const patch: Parameters<typeof updateNode>[2] = {}
-        if (typeof patchRaw.title === 'string') patch.title = patchRaw.title
+        const patchFieldKeys: Array<
+          'title' | 'role' | 'prompt' | 'conclusion' | 'rejectReason' | 'chatClosed'
+        > = []
+        if (typeof patchRaw.title === 'string') {
+          patch.title = patchRaw.title
+          patchFieldKeys.push('title')
+        }
         if (
           patchRaw.role === 'root' ||
           patchRaw.role === 'explore' ||
@@ -767,56 +1039,93 @@ export async function startMainViewServer(
           patchRaw.role === 'option'
         ) {
           patch.role = normalizeNodeRole(patchRaw.role)
+          patchFieldKeys.push('role')
         }
-        if (typeof patchRaw.prompt === 'string') patch.prompt = patchRaw.prompt
-        if (typeof patchRaw.conclusion === 'string') patch.conclusion = patchRaw.conclusion
-        if (typeof patchRaw.rejectReason === 'string') patch.rejectReason = patchRaw.rejectReason
-        if (typeof patchRaw.chatClosed === 'boolean') patch.chatClosed = patchRaw.chatClosed
+        if (typeof patchRaw.prompt === 'string') {
+          patch.prompt = patchRaw.prompt
+          patchFieldKeys.push('prompt')
+        }
+        if (typeof patchRaw.conclusion === 'string') {
+          patch.conclusion = patchRaw.conclusion
+          patchFieldKeys.push('conclusion')
+        }
+        if (typeof patchRaw.rejectReason === 'string') {
+          patch.rejectReason = patchRaw.rejectReason
+          patchFieldKeys.push('rejectReason')
+        }
+        if (typeof patchRaw.chatClosed === 'boolean') {
+          patch.chatClosed = patchRaw.chatClosed
+          patchFieldKeys.push('chatClosed')
+        }
 
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = updateNode(normalizeTreeRoles(current.trees[idx]), nodeId, patch)
-        const saved = await backend.saveState(nextTrees, current.prefs)
-        sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? normalizeTreeRoles(current.trees[idx]) : undefined
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            desiredValues: patch,
+            fieldsToCheck: patchFieldKeys.length > 0 ? patchFieldKeys : undefined,
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          if (!targetTree.nodes[nodeId]) {
+            return { errorStatus: 404 as const, error: '找不到对应的节点' }
+          }
+
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = updateNode(targetTree, nodeId, patch)
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
+          return
+        }
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
+          return
+        }
+        sendJson(res, 200, { ok: true, state: attachLayouts(outcome.saved) })
         return
       }
 
-      const maybeCloseNodeChatOnFinalize = async (params: {
-        tree: MindTree
+      const closeNodeChatAfterFinalize = async (params: {
+        savedState: FullStatePayload
         treeId: string
         nodeId: string
-        closeChildChat: boolean
-      }): Promise<{ tree: MindTree; closeResult?: NodeCloseChatResult }> => {
-        let nextTree = params.tree
-        const node = nextTree.nodes[params.nodeId]
-        if (
-          !params.closeChildChat ||
-          !node?.chatId ||
-          !node.botName ||
-          node.id === nextTree.rootId
-        ) {
-          return { tree: nextTree }
+        closeTarget?: { botName: string; chatId: string; alreadyClosed: boolean }
+      }): Promise<{ savedState: FullStatePayload; closeResult?: NodeCloseChatResult }> => {
+        if (!params.closeTarget) {
+          return { savedState: params.savedState }
         }
-        if (node.chatClosed === true) {
+        if (params.closeTarget.alreadyClosed) {
           return {
-            tree: nextTree,
+            savedState: params.savedState,
             closeResult: { closed: true, alreadyClosed: true }
           }
         }
+        let closeResult: NodeCloseChatResult
         try {
-          const closeResult = await backend.closeChat(node.botName, node.chatId, {
+          // Run potentially slow external CLI chat close strictly OUTSIDE the state write lock
+          // so concurrent state writes are never blocked and heal-writes cannot deadlock.
+          closeResult = await backend.closeChat(params.closeTarget.botName, params.closeTarget.chatId, {
             treeId: params.treeId,
             nodeId: params.nodeId
           })
-          const nodePatch: Parameters<typeof updateNode>[2] = {}
-          if (closeResult.chatId) nodePatch.chatId = closeResult.chatId
-          if (closeResult.closed) nodePatch.chatClosed = true
-          if (Object.keys(nodePatch).length > 0) {
-            nextTree = updateNode(nextTree, params.nodeId, nodePatch)
-          }
-          return { tree: nextTree, closeResult }
         } catch (err) {
           return {
-            tree: nextTree,
+            savedState: params.savedState,
             closeResult: {
               closed: false,
               refused: false,
@@ -824,6 +1133,36 @@ export async function startMainViewServer(
             }
           }
         }
+
+        if (!closeResult.closed && !closeResult.chatId) {
+          return { savedState: params.savedState, closeResult }
+        }
+
+        const patchedState = await runSerializedWrite(async (tx) => {
+          const latest = await tx.loadState()
+          const tIdx = latest.trees.findIndex((t) => t.id === params.treeId)
+          if (tIdx < 0) return latest
+          const liveTree = latest.trees[tIdx]
+          const liveNode = liveTree.nodes[params.nodeId]
+          if (!liveNode || liveNode.status === 'chatting' || liveNode.status === 'queued') {
+            return latest
+          }
+          const nodePatch: Parameters<typeof updateNode>[2] = {}
+          if (closeResult.chatId && liveNode.chatId !== closeResult.chatId) {
+            nodePatch.chatId = closeResult.chatId
+          }
+          if (closeResult.closed && liveNode.chatClosed !== true) {
+            nodePatch.chatClosed = true
+          }
+          if (Object.keys(nodePatch).length === 0) {
+            return latest
+          }
+          const nextTrees = [...latest.trees]
+          nextTrees[tIdx] = updateNode(liveTree, params.nodeId, nodePatch)
+          return tx.saveState(nextTrees, latest.prefs, { skipCascadeDiff: true })
+        })
+
+        return { savedState: patchedState, closeResult }
       }
 
       if (method === 'POST' && url.pathname === '/api/nodes/decide') {
@@ -831,54 +1170,101 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const conclusion = typeof body.conclusion === 'string' ? body.conclusion : ''
-        const current = await backend.loadState()
-        const closeChildChat =
-          typeof body.closeChildChat === 'boolean'
-            ? body.closeChildChat
-            : Boolean(current.prefs.closeChildChatOnDecide)
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
+
+        const phase1 = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const closeChildChat =
+            typeof body.closeChildChat === 'boolean'
+              ? body.closeChildChat
+              : Boolean(current.prefs.closeChildChatOnDecide)
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? current.trees[idx] : undefined
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            desiredValues: { status: 'decided', conclusion },
+            fieldsToCheck: ['status', 'conclusion', 'title'],
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          if (!targetTree.nodes[nodeId]) {
+            return { errorStatus: 404 as const, error: '找不到对应的节点' }
+          }
+          const finalizeCheck = validateNodeCanFinalize(targetTree, nodeId, 'decide')
+          if (!finalizeCheck.allowed) {
+            return {
+              errorStatus: 400 as const,
+              code: 'INCOMPLETE_CHILDREN' as const,
+              error: finalizeCheck.message ?? '子节点尚未完成锁定',
+              incompleteNodeIds: finalizeCheck.incompleteDescendants.map((n) => n.id)
+            }
+          }
+          let nextTree: MindTree
+          try {
+            nextTree = decideNode(targetTree, nodeId, conclusion)
+          } catch (err) {
+            return {
+              errorStatus: 400 as const,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = nextTree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          const decidedNode = nextTree.nodes[nodeId]
+          const closeTarget =
+            closeChildChat &&
+            decidedNode?.chatId &&
+            getNodeSessionKind(decidedNode, nextTree) !== 'project' &&
+            decidedNode.botName &&
+            decidedNode.id !== nextTree.rootId
+              ? {
+                  botName: decidedNode.botName,
+                  chatId: decidedNode.chatId,
+                  alreadyClosed: decidedNode.chatClosed === true
+                }
+              : undefined
+          return { saved, closeTarget }
+        })
+
+        if ('conflict' in phase1 && phase1.conflict) {
+          sendConflict(res, phase1.conflict, phase1.latestState)
           return
         }
-        const targetTree = current.trees[idx]
-        if (!targetTree.nodes[nodeId]) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
-          return
-        }
-        const finalizeCheck = validateNodeCanFinalize(targetTree, nodeId, 'decide')
-        if (!finalizeCheck.allowed) {
-          sendJson(res, 400, {
+        if ('errorStatus' in phase1 && phase1.errorStatus) {
+          sendJson(res, phase1.errorStatus, {
             ok: false,
-            code: 'INCOMPLETE_CHILDREN',
-            error: finalizeCheck.message,
-            incompleteNodeIds: finalizeCheck.incompleteDescendants.map((n) => n.id)
+            ...('code' in phase1 && phase1.code ? { code: phase1.code } : {}),
+            error: phase1.error,
+            ...('incompleteNodeIds' in phase1 && phase1.incompleteNodeIds
+              ? { incompleteNodeIds: phase1.incompleteNodeIds }
+              : {})
           })
           return
         }
-        let nextTree: MindTree
-        try {
-          nextTree = decideNode(targetTree, nodeId, conclusion)
-        } catch (err) {
-          sendJson(res, 400, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err)
-          })
-          return
-        }
-        const finalized = await maybeCloseNodeChatOnFinalize({
-          tree: nextTree,
+
+        const finalized = await closeNodeChatAfterFinalize({
+          savedState: phase1.saved,
           treeId,
           nodeId,
-          closeChildChat
+          closeTarget: phase1.closeTarget
         })
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = finalized.tree
-        const saved = await backend.saveState(nextTrees, current.prefs)
         sendJson(res, 200, {
           ok: true,
           closeResult: finalized.closeResult,
-          state: attachLayouts(saved)
+          state: attachLayouts(finalized.savedState)
         })
         return
       }
@@ -888,54 +1274,101 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const rejectReason = typeof body.rejectReason === 'string' ? body.rejectReason : '暂不采用'
-        const current = await backend.loadState()
-        const closeChildChat =
-          typeof body.closeChildChat === 'boolean'
-            ? body.closeChildChat
-            : Boolean(current.prefs.closeChildChatOnDecide)
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
+
+        const phase1 = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const closeChildChat =
+            typeof body.closeChildChat === 'boolean'
+              ? body.closeChildChat
+              : Boolean(current.prefs.closeChildChatOnDecide)
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? current.trees[idx] : undefined
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            desiredValues: { status: 'rejected', rejectReason },
+            fieldsToCheck: ['status', 'rejectReason', 'title'],
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          if (!targetTree.nodes[nodeId]) {
+            return { errorStatus: 404 as const, error: '找不到对应的节点' }
+          }
+          const finalizeCheck = validateNodeCanFinalize(targetTree, nodeId, 'reject')
+          if (!finalizeCheck.allowed) {
+            return {
+              errorStatus: 400 as const,
+              code: 'INCOMPLETE_CHILDREN' as const,
+              error: finalizeCheck.message ?? '子节点尚未完成锁定或否决',
+              incompleteNodeIds: finalizeCheck.incompleteDescendants.map((n) => n.id)
+            }
+          }
+          let nextTree: MindTree
+          try {
+            nextTree = rejectNode(targetTree, nodeId, rejectReason)
+          } catch (err) {
+            return {
+              errorStatus: 400 as const,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = nextTree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          const rejectedNode = nextTree.nodes[nodeId]
+          const closeTarget =
+            closeChildChat &&
+            rejectedNode?.chatId &&
+            getNodeSessionKind(rejectedNode, nextTree) !== 'project' &&
+            rejectedNode.botName &&
+            rejectedNode.id !== nextTree.rootId
+              ? {
+                  botName: rejectedNode.botName,
+                  chatId: rejectedNode.chatId,
+                  alreadyClosed: rejectedNode.chatClosed === true
+                }
+              : undefined
+          return { saved, closeTarget }
+        })
+
+        if ('conflict' in phase1 && phase1.conflict) {
+          sendConflict(res, phase1.conflict, phase1.latestState)
           return
         }
-        const targetTree = current.trees[idx]
-        if (!targetTree.nodes[nodeId]) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
-          return
-        }
-        const finalizeCheck = validateNodeCanFinalize(targetTree, nodeId, 'reject')
-        if (!finalizeCheck.allowed) {
-          sendJson(res, 400, {
+        if ('errorStatus' in phase1 && phase1.errorStatus) {
+          sendJson(res, phase1.errorStatus, {
             ok: false,
-            code: 'INCOMPLETE_CHILDREN',
-            error: finalizeCheck.message,
-            incompleteNodeIds: finalizeCheck.incompleteDescendants.map((n) => n.id)
+            ...('code' in phase1 && phase1.code ? { code: phase1.code } : {}),
+            error: phase1.error,
+            ...('incompleteNodeIds' in phase1 && phase1.incompleteNodeIds
+              ? { incompleteNodeIds: phase1.incompleteNodeIds }
+              : {})
           })
           return
         }
-        let nextTree: MindTree
-        try {
-          nextTree = rejectNode(targetTree, nodeId, rejectReason)
-        } catch (err) {
-          sendJson(res, 400, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err)
-          })
-          return
-        }
-        const finalized = await maybeCloseNodeChatOnFinalize({
-          tree: nextTree,
+
+        const finalized = await closeNodeChatAfterFinalize({
+          savedState: phase1.saved,
           treeId,
           nodeId,
-          closeChildChat
+          closeTarget: phase1.closeTarget
         })
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = finalized.tree
-        const saved = await backend.saveState(nextTrees, current.prefs)
         sendJson(res, 200, {
           ok: true,
           closeResult: finalized.closeResult,
-          state: attachLayouts(saved)
+          state: attachLayouts(finalized.savedState)
         })
         return
       }
@@ -944,38 +1377,65 @@ export async function startMainViewServer(
         const body = await readJsonBody(req)
         const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : ''
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
         if (!treeId || !nodeId) {
           sendJson(res, 400, { ok: false, error: '缺少 treeId 或 nodeId' })
           return
         }
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
-          return
-        }
-        const targetTree = current.trees[idx]
-        if (!targetTree.nodes[nodeId]) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
-          return
-        }
-        let nextTree: MindTree
-        try {
-          nextTree = resetNodeStatus(targetTree, nodeId)
-        } catch (err) {
-          sendJson(res, 400, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err)
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? current.trees[idx] : undefined
+          const targetNode = targetTree?.nodes[nodeId]
+          const desiredStatus = targetNode?.chatId?.trim() ? 'waiting' : 'todo'
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            desiredValues: { status: desiredStatus },
+            fieldsToCheck: ['status'],
+            force
           })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          if (!targetTree.nodes[nodeId]) {
+            return { errorStatus: 404 as const, error: '找不到对应的节点' }
+          }
+          let nextTree: MindTree
+          try {
+            nextTree = resetNodeStatus(targetTree, nodeId)
+          } catch (err) {
+            return {
+              errorStatus: 400 as const,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = nextTree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { node: nextTree.nodes[nodeId], saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
           return
         }
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = nextTree
-        const saved = await backend.saveState(nextTrees, current.prefs)
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
+          return
+        }
         sendJson(res, 200, {
           ok: true,
-          node: nextTree.nodes[nodeId],
-          state: attachLayouts(saved)
+          node: outcome.node,
+          state: attachLayouts(outcome.saved)
         })
         return
       }
@@ -985,37 +1445,65 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : ''
         const action = body.action === 'accept' || body.action === 'dismiss' ? body.action : ''
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
         if (!treeId || !nodeId || !action) {
           sendJson(res, 400, { ok: false, error: '缺少 treeId、nodeId 或有效的 action（accept/dismiss）' })
           return
         }
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? current.trees[idx] : undefined
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            fieldsToCheck:
+              action === 'accept'
+                ? ['conclusion', 'pendingAutoConclusion']
+                : ['pendingAutoConclusion'],
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          if (!targetTree.nodes[nodeId]) {
+            return { errorStatus: 404 as const, error: '找不到对应的节点' }
+          }
+          const nextTree =
+            action === 'accept'
+              ? acceptPendingConclusion(targetTree, nodeId)
+              : dismissPendingConclusion(targetTree, nodeId)
+          let saved = current
+          if (nextTree !== targetTree) {
+            const nextTrees = [...current.trees]
+            nextTrees[idx] = nextTree
+            saved = await tx.saveState(nextTrees, current.prefs)
+          }
+          const latestTree = saved.trees.find((t) => t.id === treeId) ?? nextTree
+          return { node: latestTree.nodes[nodeId], saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
           return
         }
-        const targetTree = current.trees[idx]
-        if (!targetTree.nodes[nodeId]) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
           return
         }
-        const nextTree =
-          action === 'accept'
-            ? acceptPendingConclusion(targetTree, nodeId)
-            : dismissPendingConclusion(targetTree, nodeId)
-        let saved = current
-        if (nextTree !== targetTree) {
-          const nextTrees = [...current.trees]
-          nextTrees[idx] = nextTree
-          saved = await backend.saveState(nextTrees, current.prefs)
-        }
-        const latestTree = saved.trees.find((t) => t.id === treeId) ?? nextTree
         sendJson(res, 200, {
           ok: true,
           action,
-          node: latestTree.nodes[nodeId],
-          state: attachLayouts(saved)
+          node: outcome.node,
+          state: attachLayouts(outcome.saved)
         })
         return
       }
@@ -1024,16 +1512,48 @@ export async function startMainViewServer(
         const body = await readJsonBody(req)
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        if (idx < 0) {
-          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          if (idx < 0) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          const targetTree = current.trees[idx]
+          if (!targetTree.nodes[nodeId]) {
+            // Node already deleted concurrently -> idempotent success so deletion can never lock up
+            return { saved: current }
+          }
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            fieldsToCheck: ['title', 'status', 'conclusion'],
+            force,
+            allowMissingNode: true
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = deleteNodeSubtree(targetTree, nodeId)
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
           return
         }
-        const nextTrees = [...current.trees]
-        nextTrees[idx] = deleteNodeSubtree(current.trees[idx], nodeId)
-        const saved = await backend.saveState(nextTrees, current.prefs)
-        sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
+          return
+        }
+        sendJson(res, 200, { ok: true, state: attachLayouts(outcome.saved) })
         return
       }
 
@@ -1042,40 +1562,159 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : ''
         const newParentId = typeof body.newParentId === 'string' ? body.newParentId.trim() : ''
+        const expectedRevision = parseOptionalRevision(body.expectedRevision)
+        const baseFields = parseNodeFieldBaseline(body.baseFields)
+        const force = body.force === true
         if (!treeId || !nodeId || !newParentId) {
           sendJson(res, 400, { ok: false, error: '缺少 treeId、nodeId 或 newParentId' })
           return
         }
+        const outcome = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          const targetTree = idx >= 0 ? current.trees[idx] : undefined
+          const conflict = checkNodeMutationConflict({
+            tree: targetTree,
+            treeId,
+            nodeId,
+            currentRevision: normalizeRevision(current.revision),
+            expectedRevision,
+            baseFields,
+            desiredValues: { parentId: newParentId },
+            fieldsToCheck: ['parentId'],
+            force
+          })
+          if (conflict) {
+            return { conflict, latestState: current }
+          }
+          if (!targetTree) {
+            return { errorStatus: 404 as const, error: '找不到对应的决策树' }
+          }
+          let nextTree: MindTree
+          try {
+            nextTree = reparentNode(targetTree, nodeId, newParentId)
+          } catch (err) {
+            return {
+              errorStatus: 400 as const,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+          if (nextTree === targetTree) {
+            return { changed: false, saved: current }
+          }
+          const nextTrees = [...current.trees]
+          nextTrees[idx] = nextTree
+          const saved = await tx.saveState(nextTrees, current.prefs)
+          return { changed: true, saved }
+        })
+        if ('conflict' in outcome && outcome.conflict) {
+          sendConflict(res, outcome.conflict, outcome.latestState)
+          return
+        }
+        if ('errorStatus' in outcome && outcome.errorStatus) {
+          sendJson(res, outcome.errorStatus, { ok: false, error: outcome.error })
+          return
+        }
+        sendJson(res, 200, { ok: true, changed: outcome.changed, state: attachLayouts(outcome.saved) })
+        return
+      }
+
+      if (method === 'POST' && url.pathname === '/api/nodes/rebind-session') {
+        const body = await readJsonBody(req)
+        const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : ''
+        const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : ''
+        if (!treeId || !nodeId) {
+          sendJson(res, 400, { ok: false, error: '缺少 treeId 或 nodeId' })
+          return
+        }
+        if (!isValidChatId(body.sessionId)) {
+          sendJson(res, 400, { ok: false, error: '请选择有效的项目会话' })
+          return
+        }
+        const projectSession = parseProjectSessionRefInput(body.projectSession)
+        if (!projectSession) {
+          sendJson(res, 400, { ok: false, error: '缺少有效的项目会话工作区信息' })
+          return
+        }
+        const cleanSessionId = normalizeChatId(body.sessionId)
+        const chatTitle =
+          typeof body.chatTitle === 'string' && body.chatTitle.trim()
+            ? body.chatTitle.trim()
+            : undefined
+        const lastSaid =
+          typeof body.lastSaid === 'string' && body.lastSaid.trim()
+            ? body.lastSaid.trim()
+            : undefined
+        const lastActivityAt =
+          typeof body.lastActivityAt === 'number' && Number.isFinite(body.lastActivityAt)
+            ? body.lastActivityAt
+            : undefined
+
+        if (backend.rebindNodeSession) {
+          const rebound = await backend.rebindNodeSession({
+            treeId,
+            nodeId,
+            sessionId: cleanSessionId,
+            projectSession,
+            ...(chatTitle ? { chatTitle } : {}),
+            ...(lastSaid ? { lastSaid } : {}),
+            ...(lastActivityAt ? { lastActivityAt } : {})
+          })
+          const state = await backend.loadState()
+          sendJson(res, 200, { ok: true, tree: rebound.tree, state: attachLayouts(state) })
+          return
+        }
+
         const current = await backend.loadState()
         const idx = current.trees.findIndex((t) => t.id === treeId)
         if (idx < 0) {
           sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
           return
         }
-        let nextTree: MindTree
-        try {
-          nextTree = reparentNode(current.trees[idx], nodeId, newParentId)
-        } catch (err) {
-          sendJson(res, 400, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err)
-          })
+        const targetTree = current.trees[idx]
+        const targetNode = targetTree.nodes[nodeId]
+        if (!targetNode) {
+          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
           return
         }
-        if (nextTree === current.trees[idx]) {
-          sendJson(res, 200, { ok: true, changed: false, state: attachLayouts(current) })
-          return
-        }
+        const nextStatus =
+          nodeId === targetTree.rootId
+            ? targetNode.status
+            : targetNode.status === 'chatting' || targetNode.status === 'todo'
+              ? 'waiting'
+              : targetNode.status
+        const updatedTree = updateNode(targetTree, nodeId, {
+          sessionKind: 'project',
+          projectSession,
+          botName: undefined,
+          botId: undefined,
+          chatId: cleanSessionId,
+          ...(chatTitle ? { chatTitle } : {}),
+          ...(lastSaid ? { lastSaid } : {}),
+          ...(lastActivityAt ? { lastActivityAt } : {}),
+          chatClosed: false,
+          status: nextStatus,
+          dispatchBaselineVersion: undefined,
+          projectNeedsInput: undefined,
+          sessionDisconnected: undefined,
+          sessionDisconnectedReason: undefined
+        })
         const nextTrees = [...current.trees]
-        nextTrees[idx] = nextTree
+        nextTrees[idx] = updatedTree
         const saved = await backend.saveState(nextTrees, current.prefs)
-        sendJson(res, 200, { ok: true, changed: true, state: attachLayouts(saved) })
+        sendJson(res, 200, { ok: true, tree: updatedTree, state: attachLayouts(saved) })
         return
       }
 
       if (method === 'GET' && url.pathname === '/api/bots') {
         const bots = await backend.listBots()
         sendJson(res, 200, { ok: true, bots })
+        return
+      }
+
+      if (method === 'GET' && url.pathname === '/api/project-sessions') {
+        const sessions = backend.listProjectSessions ? await backend.listProjectSessions() : []
+        sendJson(res, 200, { ok: true, sessions })
         return
       }
 
@@ -1097,25 +1736,47 @@ export async function startMainViewServer(
         const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : ''
         const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : undefined
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : undefined
-        if (!botName || !chatId) {
+        let sessionKind: SessionKind | undefined =
+          body.sessionKind === 'project' || body.sessionKind === 'bot'
+            ? body.sessionKind
+            : undefined
+
+        if (!sessionKind && !botName && treeId && nodeId) {
+          const current = await backend.loadState()
+          const targetTree = current.trees.find((t) => t.id === treeId)
+          const targetNode = targetTree?.nodes[nodeId]
+          if (targetTree && targetNode && getNodeSessionKind(targetNode, targetTree) === 'project') {
+            sessionKind = 'project'
+          }
+        }
+
+        if (!chatId || (sessionKind !== 'project' && !botName)) {
           sendJson(res, 400, { ok: false, error: '缺少 botName 或 chatId' })
           return
         }
         const openResult = await backend.openChat(botName, chatId, body.focus !== false, {
           ...(treeId ? { treeId } : {}),
-          ...(nodeId ? { nodeId } : {})
+          ...(nodeId ? { nodeId } : {}),
+          ...(sessionKind ? { sessionKind } : {})
         })
+        const metaFields = {
+          ...(openResult?.chatId ? { chatId: openResult.chatId } : {}),
+          ...(openResult?.healed ? { healed: true } : {}),
+          ...(openResult?.mode ? { mode: openResult.mode } : {}),
+          ...(openResult?.title ? { title: openResult.title } : {}),
+          ...(openResult?.workspaceName ? { workspaceName: openResult.workspaceName } : {}),
+          ...(openResult?.message ? { message: openResult.message } : {})
+        }
         if (openResult && (openResult.healed || openResult.stateUpdated)) {
           const state = await backend.loadState()
           sendJson(res, 200, {
             ok: true,
-            chatId: openResult.chatId,
-            ...(openResult.healed ? { healed: true } : {}),
+            ...metaFields,
             state: attachLayouts(state)
           })
           return
         }
-        sendJson(res, 200, { ok: true, ...(openResult?.chatId ? { chatId: openResult.chatId } : {}) })
+        sendJson(res, 200, { ok: true, ...metaFields })
         return
       }
 
@@ -1148,6 +1809,7 @@ export async function startMainViewServer(
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const targetBotName =
           typeof body.targetBotName === 'string' ? body.targetBotName : undefined
+        const parsedTarget = parseDispatchTargetInput(body.target)
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
@@ -1161,16 +1823,36 @@ export async function startMainViewServer(
           sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
           return
         }
+        const targetNode = tree.nodes[nodeId]
         const isFollowUp =
           explicitMode === 'followup' ||
           (explicitMode !== 'initial' && followUpInstruction !== undefined)
+        const followUpKind: SessionKind | undefined =
+          parsedTarget?.kind === 'project'
+            ? 'project'
+            : parsedTarget?.kind === 'bot'
+              ? 'bot'
+              : targetNode
+                ? getNodeSessionKind(targetNode, tree)
+                : undefined
+        const initialPromptTarget =
+          parsedTarget?.kind === 'project'
+            ? {
+                kind: 'project' as const,
+                targetLabel: formatProjectSessionLocation(parsedTarget.projectSession),
+                projectSession: parsedTarget.projectSession
+              }
+            : parsedTarget?.kind === 'bot'
+              ? parsedTarget.botName
+              : targetBotName
         const payload = isFollowUp
           ? buildFollowUpDispatchPayload(tree, nodeId, {
-              targetBotName,
+              targetBotName: parsedTarget?.kind === 'bot' ? parsedTarget.botName : targetBotName,
+              ...(followUpKind ? { targetKind: followUpKind } : {}),
               referenceNodeIds,
               followUpInstruction
             })
-          : buildDispatchPayload(tree, nodeId, targetBotName, referenceNodeIds)
+          : buildDispatchPayload(tree, nodeId, initialPromptTarget, referenceNodeIds)
         sendJson(res, 200, { ok: true, mode: isFollowUp ? 'followup' : 'initial', ...payload })
         return
       }
@@ -1182,17 +1864,26 @@ export async function startMainViewServer(
           ? body.nodeIds.filter((id): id is string => typeof id === 'string')
           : []
         const targetBotName = typeof body.targetBotName === 'string' ? body.targetBotName : ''
+        const parsedTarget = parseDispatchTargetInput(body.target)
+        if (parsedTarget === null) {
+          sendJson(res, 400, { ok: false, error: '无效的派发目标参数' })
+          return
+        }
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
         const followUpInstruction =
           typeof body.followUpInstruction === 'string' ? body.followUpInstruction : undefined
-        const result =
-          followUpInstruction !== undefined
-            ? await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, {
-                followUpInstruction
-              })
-            : await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
+        const dispatchOpts =
+          followUpInstruction !== undefined || parsedTarget !== undefined
+            ? {
+                ...(followUpInstruction !== undefined ? { followUpInstruction } : {}),
+                ...(parsedTarget !== undefined ? { target: parsedTarget } : {})
+              }
+            : undefined
+        const result = dispatchOpts
+          ? await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, dispatchOpts)
+          : await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return
@@ -1217,37 +1908,48 @@ export async function startMainViewServer(
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const result = await backend.distillConclusion(treeId, nodeId)
-        const current = await backend.loadState()
-        const idx = current.trees.findIndex((t) => t.id === treeId)
-        let saved = current
-        if (idx >= 0 && current.trees[idx].nodes[nodeId]) {
-          const existingNode = current.trees[idx].nodes[nodeId]
-          const cleanConclusion = result.conclusion.trim()
-          const alreadySynced =
-            existingNode.conclusion.trim() === cleanConclusion &&
-            existingNode.distillMeta?.lastAutoText?.trim() === cleanConclusion &&
-            !existingNode.distillMeta?.pendingAutoConclusion
-          if (cleanConclusion && !alreadySynced) {
-            const nextTrees = [...current.trees]
-            nextTrees[idx] = applyManualDistillResult(current.trees[idx], nodeId, {
-              conclusion: cleanConclusion,
-              subtreeSourceVersion: computeSubtreeSourceVersion(current.trees[idx], nodeId),
-              lastSaid: result.lastSaid || existingNode.lastSaid
-            })
-            saved = await backend.saveState(nextTrees, current.prefs)
+        const saved = await runSerializedWrite(async (tx) => {
+          const current = await tx.loadState()
+          const idx = current.trees.findIndex((t) => t.id === treeId)
+          if (idx >= 0 && current.trees[idx].nodes[nodeId]) {
+            const existingNode = current.trees[idx].nodes[nodeId]
+            const cleanConclusion = result.conclusion.trim()
+            const alreadySynced =
+              existingNode.conclusion.trim() === cleanConclusion &&
+              existingNode.distillMeta?.lastAutoText?.trim() === cleanConclusion &&
+              !existingNode.distillMeta?.pendingAutoConclusion &&
+              existingNode.distillMeta?.status !== 'error' &&
+              existingNode.distillMeta?.status !== 'distilling'
+            if (cleanConclusion && !alreadySynced) {
+              const nextTrees = [...current.trees]
+              nextTrees[idx] = applyManualDistillResult(current.trees[idx], nodeId, {
+                conclusion: cleanConclusion,
+                subtreeSourceVersion: computeSubtreeSourceVersion(current.trees[idx], nodeId),
+                lastSaid: result.lastSaid || existingNode.lastSaid
+              })
+              return tx.saveState(nextTrees, current.prefs)
+            }
           }
-        }
+          return current
+        })
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(saved) })
         return
       }
 
       if (method === 'GET' && url.pathname === '/api/main-plan/external-chats') {
         const botName = url.searchParams.get('botName')?.trim()
-        if (!botName) { sendJson(res, 200, { ok: true, bots: await backend.listBots() }); return }
+        const project = url.searchParams.get('sessionKind') === 'project'
+        if (!botName && !project) { sendJson(res, 200, { ok: true, bots: await backend.listBots() }); return }
         const current = await backend.loadState()
         const tree = current.trees.find((entry) => entry.id === url.searchParams.get('treeId'))
-        const used = new Set(tree ? [tree.rootChatId, ...Object.values(tree.nodes).map((node) => node.chatId)].filter(Boolean).map((id) => String(id).replace(/^orca_session_id:/, '')) : [])
-        const chats = (await backend.listChats(botName, true)).filter((chat) => !used.has(chat.id.replace(/^orca_session_id:/, ''))).sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, 40).map(({ id, title, closed, lastActivityAt }) => ({ id, title, closed, lastActivityAt }))
+        const used = new Set(tree ? [tree.rootChatId, ...Object.values(tree.nodes).map((node) => node.chatId)].filter(Boolean).map((id) => normalizeChatId(String(id))) : [])
+        if (project) {
+          const sessions = backend.listProjectSessions ? await backend.listProjectSessions() : []
+          const chats = sessions.filter((session) => !used.has(normalizeChatId(session.sessionId))).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40).map((session) => ({ id: session.sessionId, title: `💻 ${session.title || formatProjectSessionLocation(session) || '项目会话'}`, closed: session.sleeping, lastActivityAt: session.updatedAt }))
+          sendJson(res, 200, { ok: true, sessionKind: 'project', chats })
+          return
+        }
+        const chats = (await backend.listChats(botName!, true)).filter((chat) => !used.has(normalizeChatId(chat.id))).sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, 40).map(({ id, title, closed, lastActivityAt }) => ({ id, title, closed, lastActivityAt }))
         sendJson(res, 200, { ok: true, botName, chats })
         return
       }
@@ -1339,6 +2041,12 @@ export async function startMainViewServer(
 
       sendJson(res, 404, { ok: false, error: 'Not Found' })
     } catch (error) {
+      if (isWriteConflictError<FullStatePayload>(error)) {
+        if (!res.headersSent) {
+          sendConflict(res, error.conflict, error.state)
+        }
+        return
+      }
       const msg = error instanceof Error ? error.message : String(error)
       backend.log?.(`MainView HTTP 请求异常：${msg}`)
       if (!res.headersSent) {

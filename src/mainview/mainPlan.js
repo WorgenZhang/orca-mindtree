@@ -73,6 +73,13 @@ function rows(tree) {
   walk(tree.rootId, 0)
   return out
 }
+function isProjectRoot(tree) {
+  return tree.rootSessionKind === 'project' || (!tree.rootSessionKind && Boolean(tree.rootProjectSession?.worktreeId))
+}
+function projectRootLabel(tree) {
+  const ref = tree.rootProjectSession || tree.nodes[tree.rootId]?.projectSession
+  return [ref?.repoName, ref?.workspaceName].filter(Boolean).join('/') || tree.rootChatTitle || tree.rootChatId || '项目会话'
+}
 function treeSelection(doc, tree, mode, onChange) {
   const wrap = el(doc, 'div', 'mv-plan-tree')
   const entries = []
@@ -81,7 +88,8 @@ function treeSelection(doc, tree, mode, onChange) {
   for (const { node, depth } of ordered) {
     const row = el(doc, 'div', 'mv-plan-tree-row')
     row.style.paddingLeft = `${Math.min(4, Math.max(0, depth - 1)) * 12}px`
-    const selected = check(doc, `${node.status === 'decided' ? '✓ 已定案' : '○ 未定案'} · ${node.title}`, mode !== 'chats' && node.status === 'decided' && Boolean(node.conclusion?.trim()))
+    const project = node.sessionKind === 'project' || (!node.sessionKind && node.projectSession?.worktreeId)
+    const selected = check(doc, `${node.status === 'decided' ? '✓ 已定案' : '○ 未定案'} · ${node.title}${project ? ' · 💻 项目会话' : ''}`, mode !== 'chats' && node.status === 'decided' && Boolean(node.conclusion?.trim()))
     selected.input.addEventListener('change', onChange)
     row.append(selected.label)
     const entry = { node, selected: selected.input }
@@ -101,7 +109,7 @@ function externalSelection(doc, tree, host, onChange) {
   const details = el(doc, 'details', 'mv-plan-external')
   details.append(el(doc, 'summary', '', '＋ 引用其他聊窗（树外）'))
   const select = el(doc, 'select', 'mv-select')
-  select.setAttribute('aria-label', '树外聊窗所属 Bot')
+  select.setAttribute('aria-label', '树外会话来源（Bot / 项目）')
   const list = el(doc, 'div', 'mv-plan-external-list')
   const selected = new Map()
   const chips = el(doc, 'div', 'mv-plan-external-chips')
@@ -115,20 +123,22 @@ function externalSelection(doc, tree, host, onChange) {
     const seq = ++request
     list.textContent = '正在读取官方 Bot 聊窗列表…'
     try {
-      const result = await host.api(`/api/main-plan/external-chats?treeId=${encodeURIComponent(tree.id)}&botName=${encodeURIComponent(select.value)}`)
+      const project = select.value === '__mindtree_project_sessions__'
+      const query = project ? 'sessionKind=project' : `botName=${encodeURIComponent(select.value)}`
+      const result = await host.api(`/api/main-plan/external-chats?treeId=${encodeURIComponent(tree.id)}&${query}`)
       if (!active || seq !== request) return
       list.replaceChildren()
       for (const chat of result.chats || []) {
         const input = check(doc, `${chat.title || chat.id}${chat.closed ? ' · 已关闭' : ''}`, selected.has(chat.id))
         input.input.addEventListener('change', () => {
           if (input.input.checked && selected.size >= 8 && !selected.has(chat.id)) { input.input.checked = false; host.toast('最多选择 8 个树外聊窗；最终执行包还会与树内会话去重。', true); return }
-          if (input.input.checked) selected.set(chat.id, { chatId: chat.id, botName: select.value, title: chat.title })
+          if (input.input.checked) selected.set(chat.id, { chatId: chat.id, botName: project ? undefined : select.value, title: chat.title })
           else selected.delete(chat.id)
           renderChips(); onChange()
         })
         list.append(input.label)
       }
-      if (!result.chats?.length) list.textContent = '该 Bot 没有树外近期聊窗。'
+      if (!result.chats?.length) list.textContent = project ? '暂无树外项目会话。' : '该 Bot 没有树外近期聊窗。'
     } catch (error) { if (active && seq === request) list.textContent = `加载失败：${error.message}` }
   }
   select.addEventListener('change', loadChats)
@@ -139,6 +149,7 @@ function externalSelection(doc, tree, host, onChange) {
       const result = await host.api('/api/main-plan/external-chats')
       if (!active) return
       for (const bot of result.bots || []) select.append(new Option(bot.name, bot.name))
+      select.append(new Option('💻 项目会话', '__mindtree_project_sessions__'))
       if (select.value) await loadChats()
       else list.textContent = '当前没有可用 Bot。'
     } catch (error) { initialized = false; list.textContent = `加载失败：${error.message}` }
@@ -281,11 +292,13 @@ export function openMainExecutionModal(tree, host) {
   let active = true, timer, previewSeq = 0, previewBody = '', sent = false, sending = false
   const wrap = el(doc, 'div', 'mv-plan-grid is-execution')
   const left = el(doc, 'div', 'mv-plan-column'), right = el(doc, 'div', 'mv-plan-column')
-  const bot = el(doc, 'select', 'mv-select'); bot.setAttribute('aria-label', '目标主线 Bot')
-  if (tree.rootBotName) bot.append(new Option(tree.rootBotName, tree.rootBotName))
-  bot.disabled = Boolean(tree.rootChatId)
-  left.append(field(doc, '目标主线会话', bot), el(doc, 'p', 'mv-muted', tree.rootChatId ? `续发已绑定主线 · ${tree.rootChatTitle || tree.rootChatId}（关闭时静默恢复）` : '未绑定主线聊窗：确认发送时自动新建并回绑，不会新开素材聊窗。'))
-  if (!tree.rootChatId) host.api('/api/bots').then((result) => { if (!active) return; const known = new Set([...bot.options].map((option) => option.value)); for (const item of result.bots || []) if (!known.has(item.name)) bot.append(new Option(item.name, item.name)); schedulePreview() }).catch((error) => { if (active) message.textContent = error.message })
+  const project = isProjectRoot(tree)
+  const bot = el(doc, 'select', 'mv-select'); bot.setAttribute('aria-label', project ? '目标主线项目会话' : '目标主线 Bot')
+  if (project) bot.append(new Option(`💻 ${projectRootLabel(tree)}`, ''))
+  else if (tree.rootBotName) bot.append(new Option(tree.rootBotName, tree.rootBotName))
+  bot.disabled = project || Boolean(tree.rootChatId)
+  left.append(field(doc, '目标主线会话', bot), el(doc, 'p', 'mv-muted', project ? `续发已绑定项目会话 · ${projectRootLabel(tree)}（不会切换为 Bot 或新开聊窗）` : tree.rootChatId ? `续发已绑定主线 · ${tree.rootChatTitle || tree.rootChatId}（关闭时静默恢复）` : '未绑定主线聊窗：确认发送时自动新建并回绑，不会新开素材聊窗。'))
+  if (!project && !tree.rootChatId) host.api('/api/bots').then((result) => { if (!active) return; const known = new Set([...bot.options].map((option) => option.value)); for (const item of result.bots || []) if (!known.has(item.name)) bot.append(new Option(item.name, item.name)); schedulePreview() }).catch((error) => { if (active) message.textContent = error.message })
   const plan = check(doc, '主线 Markdown 方案正文', Boolean(tree.mainPlan?.body?.trim())); plan.input.disabled = !tree.mainPlan?.body?.trim()
   const conclusions = check(doc, '精选树内节点定论', true)
   const pointers = check(doc, '精选会话指针（去重后最多 8 个）', true)
@@ -304,7 +317,7 @@ export function openMainExecutionModal(tree, host) {
   const send = button(doc, '确认发回主线执行', async () => {
     if (sending) return
     if (sent) {
-      try { await host.api('/api/chats/open', { body: { botName: tree.rootBotName, chatId: tree.rootChatId, treeId: tree.id, nodeId: tree.rootId } }) }
+      try { await host.api('/api/chats/open', { body: { botName: tree.rootBotName, chatId: tree.rootChatId, treeId: tree.id, nodeId: tree.rootId, sessionKind: isProjectRoot(tree) ? 'project' : 'bot' } }) }
       catch (error) { if (active) message.textContent = `打开主线原窗失败：${error.message}` }
       return
     }
@@ -338,7 +351,7 @@ export function openMainExecutionModal(tree, host) {
         previewBody = result.body; preview.textContent = result.body
         stats.textContent = `${result.stats.chars.toLocaleString()} 字符 · ${result.stats.nodes} 个定论 · ${result.stats.chats} 个会话 · 方案 ${result.stats.planChars} 字符`
         message.textContent = result.omittedChatCount ? `超过 8 个会话，已忽略 ${result.omittedChatCount} 个；可减少选材。` : ''
-        send.disabled = !result.botName
+        send.disabled = result.sessionKind === 'project' ? !result.chatId : !result.botName
       } catch (error) { if (active && seq === previewSeq) { preview.textContent = ''; message.textContent = error.message } }
     }, 180)
   }

@@ -15,11 +15,21 @@ function initialTree(bound = true) {
   tree = updateNode(tree, 'choice', { botName: '主线Bot', chatId: 'choice-chat' }, 1300)
   return decideNode(tree, 'choice', '采用短效令牌并保留撤销能力。', 1400)
 }
-async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?: boolean; failSend?: boolean } = {}) {
-  const calls = { read: [] as Array<{ chatId: string; limit?: number; maxChars?: number }>, new: [] as Array<{ botName: string; body: string }>, existing: [] as Array<{ botName: string; chatId: string; body: string }>, ai: [] as string[], lists: [] as string[] }
+function initialProjectTree() {
+  let tree = initialTree()
+  const projectSession = { worktreeId: 'repo::/project/workspace', worktreeSelector: 'path:/project/workspace', repoName: '项目仓库', workspaceName: '实施分支', surface: 'terminal' as const, terminalHandle: 'term-live' }
+  tree = { ...tree, rootSessionKind: 'project', rootProjectSession: projectSession, rootBotName: '', rootChatId: 'project-root' }
+  tree = updateNode(tree, tree.rootId, { chatId: 'project-root', botName: undefined, sessionKind: 'project', projectSession })
+  return updateNode(tree, 'choice', { chatId: 'project-choice', botName: undefined, sessionKind: 'project', projectSession })
+}
+async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?: boolean; failSend?: boolean; sleeping?: boolean } = {}) {
+  const calls = { read: [] as Array<{ chatId: string; limit?: number; maxChars?: number }>, new: [] as Array<{ botName: string; body: string }>, existing: [] as Array<{ botName: string; chatId: string; body: string }>, project: [] as Array<{ chatId: string; body: string; terminalHandle?: string }>, ai: [] as string[], lists: [] as string[] }
   const cli: OrcaCli = {
     async listBots() { calls.lists.push('bots'); return [{ id: 'bot', name: '主线Bot' }, { id: 'other', name: '其他Bot' }] },
     async listChats(botName) { calls.lists.push(botName); return [{ id: 'root-chat', title: '主线旧窗', closed: true, lastActivityAt: 1 }, { id: 'choice-chat', title: '树内会话', lastActivityAt: 3 }, { id: 'outside-chat', title: '<外部参考>', lastActivityAt: 5 }] },
+    async listProjectSessions() { return ['project-root', 'project-choice', 'outside-project'].map((sessionId) => ({ sessionId, title: sessionId, state: 'idle', surface: 'terminal' as const, worktreeId: 'repo::/project/workspace', worktreeSelector: 'path:/project/workspace', isChildWorker: false, updatedAt: 100 })) },
+    async inspectAgentSession(sessionId) { return { sessionId, found: true, places: [], activePlaces: options.sleeping ? [] : [{ kind: 'terminal', orcaSessionId: sessionId }], terminalHandle: 'term-live', sleeping: options.sleeping } },
+    async sendToProjectSession(chatId, _subject, body, opts) { calls.project.push({ chatId, body, terminalHandle: opts?.terminalHandle }); return { raw: {}, recipient: opts?.terminalHandle || chatId } },
     async readChatHistory(chatId, opts) { calls.read.push({ chatId, ...opts }); if (options.failRead) throw new Error('模拟会话不可读'); return { messages: [{ role: 'assistant', text: `结论：${'采用标准接口并检查输入参数。'.repeat(1200)}` }], limited: true } },
     async sendToNewChat(botName, _subject, body) { calls.new.push({ botName, body }); return { chatId: 'created-main-chat', chatTitle: '新主线', raw: {} } },
     async sendToExistingChat(botName, chatId, _subject, body) { if (options.failSend) throw new Error('模拟发送失败'); calls.existing.push({ botName, chatId, body }); return { raw: {} } },
@@ -49,6 +59,70 @@ async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?:
 }
 
 describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
+  test('方案保存和普通节点写入共享 main 写队列，存档版本递增且不嵌套死锁', async () => {
+    const f = await fixture()
+    try {
+      const before = (await f.api('/api/state')).data
+      const results = await Promise.all([
+        f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '并发方案', summary: '', expectedRevision: 0 }),
+        f.api('/api/nodes/update', { treeId: 'plan-integration', nodeId: 'choice', patch: { title: '并发新标题' }, expectedRevision: before.revision, baseFields: { title: '认证定案' } })
+      ])
+      assert.ok(results.every((result) => result.status === 200))
+      const after = (await f.api('/api/state')).data
+      assert.equal(after.revision, before.revision + 2)
+      assert.equal(after.trees[0].mainPlan.revision, 1)
+      assert.equal(after.trees[0].mainPlan.body, '并发方案')
+      assert.equal(after.trees[0].nodes.choice.title, '并发新标题')
+      const stale = await f.worker.request('mindtree.saveState', { trees: before.trees, prefs: before.prefs, expectedRevision: before.revision })
+      assert.equal(stale.ok, false)
+      if (!stale.ok) assert.equal(stale.code, 'WRITE_CONFLICT')
+      const saved = await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '方案二版', summary: '', expectedRevision: 1 })
+      assert.equal(saved.status, 200, '不因无关全局存档版本变化制造方案冲突')
+      assert.equal(saved.data.state.revision, after.revision + 1)
+    } finally { await f.worker.deactivate() }
+  })
+  test('项目主线及项目参考节点使用官方会话指针和项目发送，绝不转成 Bot', async () => {
+    const f = await fixture(initialProjectTree(), { ai: true })
+    try {
+      const generated = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [{ nodeId: 'choice', readChat: true }] })
+      assert.equal(generated.status, 200)
+      assert.equal(f.calls.read[0].chatId, 'project-choice')
+      assert.equal(f.calls.read[0].limit, 60)
+      const outside = await f.api('/api/main-plan/external-chats?treeId=plan-integration&sessionKind=project')
+      assert.deepEqual(outside.data.chats.map((chat: { id: string }) => chat.id), ['outside-project'])
+      const selection = { treeId: 'plan-integration', nodeIds: ['choice'], chatNodeIds: ['choice'], externalChats: [{ chatId: 'project-choice' }, { chatId: 'outside-project' }], instruction: '按主线方案推进' }
+      const preview = await f.api('/api/main-plan/execution/preview', selection)
+      assert.equal(preview.status, 200)
+      assert.equal(preview.data.sessionKind, 'project')
+      assert.equal(preview.data.botName, '')
+      assert.equal(preview.data.chatId, 'project-root')
+      assert.equal(preview.data.stats.chats, 2)
+      assert.ok(preview.data.body.includes('orca agent read orca_session_id:project-choice --limit 60 --json'))
+      const before = (await f.api('/api/state')).data.revision
+      const sent = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: preview.data.body })
+      assert.equal(sent.status, 200)
+      assert.equal(f.calls.project.length, 1)
+      assert.equal(f.calls.project[0].chatId, 'project-root')
+      assert.equal(f.calls.project[0].terminalHandle, 'term-live')
+      assert.equal(f.calls.new.length + f.calls.existing.length, 0)
+      assert.equal(sent.data.tree.rootSessionKind, 'project')
+      assert.equal(sent.data.tree.rootProjectSession.workspaceName, '实施分支')
+      assert.equal(sent.data.tree.merges[0].sessionKind, 'project')
+      assert.equal(sent.data.state.revision, before + 1, '执行记录经过统一存档版本机制')
+    } finally { await f.worker.deactivate() }
+  })
+  test('休眠项目主线拒绝发送，不建立 Bot 聊窗且不写执行记录', async () => {
+    const f = await fixture(initialProjectTree(), { sleeping: true })
+    try {
+      const selection = { treeId: 'plan-integration', instruction: '推进' }
+      const preview = await f.api('/api/main-plan/execution/preview', selection)
+      const sent = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: preview.data.body })
+      assert.equal(sent.status, 400)
+      assert.ok(sent.data.error.includes('休眠'))
+      assert.equal(f.calls.project.length + f.calls.new.length + f.calls.existing.length, 0)
+      assert.equal((await f.api('/api/state')).data.trees[0].merges.length, 0)
+    } finally { await f.worker.deactivate() }
+  })
   test('保存方案保留原结论，连续版本递增，409 冲突与并行保存只允许一个成功', async () => {
     const f = await fixture()
     try {

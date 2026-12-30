@@ -22,6 +22,25 @@ function sample() {
 }
 
 describe('主线可选方案：兼容、无损采纳与执行边界', () => {
+  test('项目主线没有 Bot 也能拼装执行包，项目/树外会话仍按 ID 去重', () => {
+    const tree = sample()
+    tree.rootBotName = ''
+    tree.rootSessionKind = 'project'
+    tree.rootProjectSession = { worktreeId: 'repo::workspace', repoName: '仓库', workspaceName: '项目工作区' }
+    tree.nodes.a.sessionKind = 'project'
+    tree.nodes.a.botName = undefined
+    tree.nodes.a.projectSession = tree.rootProjectSession
+    const result = buildMainExecutionPayload(tree, { treeId: tree.id, targetBotName: '不能切为Bot', chatNodeIds: ['a'], externalChats: [{ chatId: 'orca_session_id:chat-a' }], instruction: '推进项目' })
+    assert.equal(result.sessionKind, 'project')
+    assert.equal(result.botName, '')
+    assert.equal(result.chatId, 'root-chat')
+    assert.equal(result.stats.chats, 1)
+    assert.ok(result.targetLabel.includes('项目工作区'))
+    assert.ok(result.body.includes('项目会话'))
+    tree.rootChatId = undefined
+    tree.nodes[tree.rootId].chatId = undefined
+    assert.throws(() => buildMainExecutionPayload(tree, { treeId: tree.id, targetBotName: '不能新建Bot', instruction: '推进' }))
+  })
   test('老数据无需迁移，未填写摘要的卡片与大纲 100% 使用原定论', () => {
     const original = sample(), root = original.nodes[original.rootId]
     assert.equal(original.mainPlan, undefined)

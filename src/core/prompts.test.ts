@@ -1184,5 +1184,101 @@ describe('方案 T1 附带参考会话（标准 orca_session_id + 按需读取�
     assert.ok(!cleaned.includes('已有已锁定定论'))
     assert.ok(!cleaned.includes('期望回复方式'))
   })
+
+  test('Issue #4 项目会话 Prompt 与参考会话渲染：自然措辞 + 无 botName 时渲染「工作区：<repo>/<workspace>（<agent>）」', () => {
+    let tree = createTree({
+      title: '插件双轨改造',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: {
+        worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+        repoName: 'orca-mindtree',
+        workspaceName: 'feat-project-session',
+        agentType: 'claude',
+        surface: 'chat'
+      },
+      rootChatId: '10101010-1010-4010-8010-101010101010',
+      rootChatTitle: '主线项目会话',
+      now: 1_000
+    })
+
+    const projRefNode = addChildNode(tree, tree.rootId, {
+      id: 'n_proj_ref',
+      role: 'explore',
+      title: 'CLI 接口摸底',
+      now: 1_100
+    })
+    tree = projRefNode.tree
+    tree.nodes['n_proj_ref'].sessionKind = 'project'
+    tree.nodes['n_proj_ref'].chatId = '20202020-2020-4020-8020-202020202020'
+    tree.nodes['n_proj_ref'].projectSession = {
+      worktreeId: 'repo-2::/ws/matebridge/main',
+      repoName: 'matebridge',
+      workspaceName: 'main',
+      agentType: 'codex',
+      surface: 'terminal'
+    }
+
+    const botRefNode = addChildNode(tree, tree.rootId, {
+      id: 'n_bot_ref',
+      role: 'decision',
+      title: '产品验收口径',
+      botName: '技术主管',
+      now: 1_150
+    })
+    tree = botRefNode.tree
+    tree.nodes['n_bot_ref'].chatId = '30303030-3030-4030-8030-303030303030'
+
+    const targetNode = addChildNode(tree, tree.rootId, {
+      id: 'n_impl',
+      role: 'implement',
+      title: '落地项目会话派发',
+      prompt: '实现 sendToProjectSession 与基线门控',
+      now: 1_200
+    })
+    tree = targetNode.tree
+
+    // 1. Project root -> Project session target with both project & bot reference sessions
+    const payload = buildDispatchPayload(
+      tree,
+      'n_impl',
+      {
+        kind: 'project',
+        targetLabel: 'orca-mindtree/dev-branch',
+        projectSession: {
+          worktreeId: 'repo-1::/ws/orca-mindtree/dev-branch',
+          repoName: 'orca-mindtree',
+          workspaceName: 'dev-branch',
+          agentType: 'claude'
+        }
+      },
+      [tree.rootId, 'n_proj_ref', 'n_bot_ref']
+    )
+    assert.ok(payload.body.includes('由主线项目会话（orca-mindtree/feat-project-session（claude））派发给项目会话（orca-mindtree/dev-branch（claude））'))
+    assert.ok(payload.body.includes('工作区：orca-mindtree/feat-project-session（claude）'))
+    assert.ok(payload.body.includes('工作区：matebridge/main（codex）'))
+    assert.ok(payload.body.includes('Bot：技术主管'))
+    assert.ok(payload.body.includes('请在当前会话直接回复即可'))
+
+    // 2. Follow-up payload on a project node uses natural `当前会话` wording
+    tree.nodes['n_impl'].sessionKind = 'project'
+    tree.nodes['n_impl'].chatId = '40404040-4040-4040-8040-404040404040'
+    tree.nodes['n_impl'].dispatchCount = 1
+    const followUp = buildFollowUpDispatchPayload(tree, 'n_impl', {
+      targetKind: 'project',
+      referenceNodeIds: ['n_proj_ref'],
+      followUpInstruction: '补齐失联检测单测'
+    })
+    assert.ok(followUp.body.includes('基于当前会话已有讨论继续推进'))
+    assert.ok(followUp.body.includes('请在当前会话直接回复即可'))
+    assert.ok(followUp.body.includes('工作区：matebridge/main（codex）'))
+
+    // 3. Merge summary on project root tree
+    tree.nodes['n_impl'].status = 'decided'
+    tree.nodes['n_impl'].conclusion = '已完成项目会话派发与合回主干。'
+    const summary = formatMergeSummary(tree, ['n_impl'])
+    assert.ok(summary.includes('独立分叉会话'))
+    assert.ok(summary.includes('已完成项目会话派发与合回主干'))
+  })
 })
 

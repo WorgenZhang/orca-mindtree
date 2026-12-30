@@ -4,6 +4,7 @@ import {
   computeChatRuntimeMap,
   createOrcaCli,
   extractChatIdFromSendReceipt,
+  extractTerminalHandle,
   formatWorktreeSelector,
   isActiveAgentState,
   isLocalDesktopWorktree,
@@ -13,8 +14,11 @@ import {
   matchChatForNode,
   MINDTREE_SENDER_HANDLE,
   normalizeChatId,
+  parseAgentShowOutput,
   parseAutomationsListOutput,
+  parseProjectSessions,
   parseWaitingBotItemsOutput,
+  parseWorktreePsSnapshot,
   rankLocalFallbackWorktrees,
   sanitizeChatHistoryMessage,
   type ExecFileFn
@@ -1533,5 +1537,294 @@ describe('Orca CLI 安全封装层', () => {
       /local_tab_failed/
     )
     assert.equal(calls.length - beforeTabCalls, 1)
+  })
+
+  test('Issue #4 listProjectSessions 与 parseWorktreePsSnapshot：并发拉取、按 botHome!==true 保留带 bot 标记的 Git 工作区、兼容 chat/terminal 多形态 JSON 与 childWorker 标注', async () => {
+    // Multi-shape defensive terminalHandle extraction
+    assert.equal(extractTerminalHandle({ terminalHandle: 'term_111' }), 'term_111')
+    assert.equal(extractTerminalHandle({ handle: 'term_222' }), 'term_222')
+    assert.equal(extractTerminalHandle({ terminal: { handle: 'term_333' } }), 'term_333')
+    assert.equal(extractTerminalHandle({ address: 'term_444' }), 'term_444')
+    assert.equal(extractTerminalHandle({ address: 'orca_session_id:aaaa-bbbb' }), undefined)
+    assert.equal(extractTerminalHandle({ pane: { terminal_handle: 'term_555' } }), 'term_555')
+
+    const mockAgentList = {
+      ok: true,
+      result: {
+        agents: [
+          // Bot Home chat -> MUST be filtered out because wt.botHome === true
+          {
+            orcaSessionId: '11111111-1111-4111-8111-111111111111',
+            kind: 'chat',
+            agent: 'claude',
+            state: 'done',
+            worktreeId: 'folder:bot-home-tech',
+            workspace: '技术主管',
+            hostId: 'local',
+            title: 'Bot 主聊窗',
+            updatedAt: 9_000
+          },
+          // Git worktree that ALSO has `bot: '技术主管'` but `botHome: undefined` -> MUST BE INCLUDED!
+          {
+            orcaSessionId: '22222222-2222-4222-8222-222222222222',
+            kind: 'chat',
+            agent: 'claude',
+            state: 'working',
+            worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+            workspace: 'feat-project-session',
+            repo: 'orca-mindtree',
+            hostId: 'local',
+            paneKey: 'pane-main-1',
+            title: 'Issue #4 主开发会话',
+            lastAssistantMessage: '正在推进状态机改造',
+            updatedAt: 8_500
+          },
+          // Terminal agent with `handle` variant + child worker parentPaneKey
+          {
+            orcaSessionId: '33333333-3333-4333-8333-333333333333',
+            kind: 'terminal',
+            agent: 'codex',
+            state: 'waiting',
+            worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+            workspace: 'feat-project-session',
+            repo: 'orca-mindtree',
+            hostId: 'local',
+            paneKey: 'pane-child-worker',
+            handle: 'term_codex_live_1',
+            title: '临时子 Worker 终端',
+            updatedAt: 8_800
+          },
+          // Paired-server agent -> MUST be excluded
+          {
+            orcaSessionId: '44444444-4444-4444-8444-444444444444',
+            kind: 'chat',
+            agent: 'claude',
+            state: 'done',
+            worktreeId: 'wsl-repo::/home/u/proj',
+            workspace: 'wsl-proj',
+            hostId: 'runtime:wsl-ubuntu',
+            title: 'WSL 远端会话',
+            updatedAt: 9_999
+          },
+          // Terminal agent without orcaSessionId yet -> safely skipped
+          {
+            kind: 'terminal',
+            agent: 'claude',
+            state: 'working',
+            worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+            title: '尚未上报 ID 的终端',
+            updatedAt: 9_500
+          }
+        ]
+      }
+    }
+
+    const mockWorktreePs = {
+      ok: true,
+      result: {
+        worktrees: [
+          {
+            worktreeId: 'folder:bot-home-tech',
+            workspaceKind: 'folder-workspace',
+            displayName: '技术主管',
+            repo: 'Bots',
+            bot: '技术主管',
+            botHome: true,
+            hostId: 'local',
+            agents: [
+              {
+                orcaSessionId: '11111111-1111-4111-8111-111111111111',
+                paneKey: 'bot-pane-1',
+                state: 'done'
+              }
+            ]
+          },
+          {
+            worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+            workspaceKind: 'git',
+            displayName: 'feat-project-session',
+            repo: 'orca-mindtree',
+            bot: '技术主管', // bot-tagged Git worktree, NOT botHome!
+            hostId: 'local',
+            agents: [
+              {
+                orcaSessionId: '22222222-2222-4222-8222-222222222222',
+                paneKey: 'pane-main-1',
+                parentPaneKey: null,
+                state: 'working',
+                agentType: 'claude',
+                prompt: '实现 Issue #4',
+                lastAssistantMessage: '正在推进状态机改造',
+                updatedAt: 8_500
+              },
+              {
+                orcaSessionId: '33333333-3333-4333-8333-333333333333',
+                paneKey: 'pane-child-worker',
+                parentPaneKey: 'pane-main-1',
+                state: 'waiting',
+                agentType: 'codex',
+                terminal: { handle: 'term_codex_live_1' },
+                updatedAt: 8_800
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+    // Single-pass snapshot produces both runtimeByChatId & projectSnapshotsBySessionId
+    const psSnap = parseWorktreePsSnapshot(mockWorktreePs)
+    assert.equal(psSnap.runtimeByChatId['22222222-2222-4222-8222-222222222222']?.agentActive, true)
+    assert.equal(psSnap.projectSnapshotsBySessionId['11111111-1111-4111-8111-111111111111'], undefined)
+    assert.equal(
+      psSnap.projectSnapshotsBySessionId['22222222-2222-4222-8222-222222222222']?.repoName,
+      'orca-mindtree'
+    )
+    assert.equal(
+      psSnap.projectSnapshotsBySessionId['33333333-3333-4333-8333-333333333333']?.terminalHandle,
+      'term_codex_live_1'
+    )
+    assert.equal(
+      psSnap.projectSnapshotsBySessionId['33333333-3333-4333-8333-333333333333']?.surface,
+      'terminal'
+    )
+
+    // parseProjectSessions sorts by updatedAt desc, marks isChildWorker, excludes botHome & paired server
+    const parsedSessions = parseProjectSessions(mockAgentList, mockWorktreePs)
+    assert.deepEqual(
+      parsedSessions.map((s) => s.sessionId),
+      ['33333333-3333-4333-8333-333333333333', '22222222-2222-4222-8222-222222222222']
+    )
+    assert.equal(parsedSessions[0].isChildWorker, true)
+    assert.equal(parsedSessions[0].surface, 'terminal')
+    assert.equal(parsedSessions[0].terminalHandle, 'term_codex_live_1')
+    assert.equal(parsedSessions[1].isChildWorker, false)
+    assert.equal(parsedSessions[1].surface, 'chat')
+    assert.equal(parsedSessions[1].repoName, 'orca-mindtree')
+
+    // End-to-end CLI methods: listProjectSessions, inspectAgentSession, sendToProjectSession, switchTerminal, rankLocalFallbackWorktrees
+    const calls: string[][] = []
+    const mockExec: ExecFileFn = async (_file, args) => {
+      calls.push([...args])
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return { stdout: JSON.stringify(mockAgentList), stderr: '' }
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { stdout: JSON.stringify(mockWorktreePs), stderr: '' }
+      }
+      if (args[0] === 'agent' && args[1] === 'show') {
+        if (args[2]?.includes('00000000-0000-4000-8000-000000000000')) {
+          const err = new Error('exit 1') as Error & { stdout?: string }
+          err.stdout = JSON.stringify({
+            ok: false,
+            error: { code: 'agent_unknown', message: 'No agent on this Orca.' }
+          })
+          throw err
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              orcaSessionId: '33333333-3333-4333-8333-333333333333',
+              kind: 'terminal',
+              places: [
+                {
+                  kind: 'terminal',
+                  agent: 'codex',
+                  state: 'done',
+                  worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+                  repo: 'orca-mindtree',
+                  workspace: 'feat-project-session',
+                  terminalHandle: 'term_codex_live_1',
+                  title: 'Codex 终端',
+                  lastAssistantMessage: '已完成修改',
+                  updatedAt: 9_200
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        return { stdout: JSON.stringify({ ok: true, result: { id: 'msg_proj_1' } }), stderr: '' }
+      }
+      if (args[0] === 'terminal' && args[1] === 'switch') {
+        const navigated = args[3] === 'term_codex_live_1'
+        return {
+          stdout: JSON.stringify({ ok: true, result: { focus: { navigated } } }),
+          stderr: ''
+        }
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+
+    const cli = createOrcaCli({ binary: '/mock/orca', execFile: mockExec })
+    const sessions = await cli.listProjectSessions!()
+    assert.equal(sessions.length, 2)
+
+    const foundInsp = await cli.inspectAgentSession!('33333333-3333-4333-8333-333333333333')
+    assert.equal(foundInsp.found, true)
+    assert.equal(foundInsp.terminalHandle, 'term_codex_live_1')
+    assert.equal(foundInsp.activePlaces.length, 1)
+
+    const missingInsp = await cli.inspectAgentSession!('00000000-0000-4000-8000-000000000000')
+    assert.equal(missingInsp.found, false)
+    assert.equal(missingInsp.activePlaces.length, 0)
+
+    // Sleeping terminal inspection
+    const sleepingInsp = parseAgentShowOutput('77777777-7777-4777-8777-777777777777', {
+      ok: true,
+      result: {
+        orcaSessionId: '77777777-7777-4777-8777-777777777777',
+        kind: 'terminal',
+        places: [{ kind: 'terminal', sleeping: true, state: 'done', worktreeId: 'repo-1::/ws/a' }]
+      }
+    })
+    assert.equal(sleepingInsp.found, true)
+    assert.equal(sleepingInsp.sleeping, true)
+    assert.equal(sleepingInsp.activePlaces.length, 0)
+
+    // sendToProjectSession: live terminal uses `--to <term_handle>`, chat uses `--to orca_session_id:<id>` (NEVER `agent send`)
+    const termSend = await cli.sendToProjectSession!(
+      '33333333-3333-4333-8333-333333333333',
+      '主题A',
+      '正文A',
+      { terminalHandle: 'term_codex_live_1' }
+    )
+    assert.equal(termSend.recipient, 'term_codex_live_1')
+    const termSendArgs = calls.at(-1)!
+    assert.equal(termSendArgs[0], 'orchestration')
+    assert.equal(termSendArgs[1], 'send')
+    assert.ok(termSendArgs.includes('--to'))
+    assert.equal(termSendArgs[termSendArgs.indexOf('--to') + 1], 'term_codex_live_1')
+    assert.equal(termSendArgs[termSendArgs.indexOf('--type') + 1], 'handoff')
+    assert.ok(termSendArgs.includes('--body-file'))
+
+    const chatSend = await cli.sendToProjectSession!(
+      '22222222-2222-4222-8222-222222222222',
+      '主题B',
+      '正文B'
+    )
+    assert.equal(chatSend.recipient, 'orca_session_id:22222222-2222-4222-8222-222222222222')
+    const chatSendArgs = calls.at(-1)!
+    assert.equal(
+      chatSendArgs[chatSendArgs.indexOf('--to') + 1],
+      'orca_session_id:22222222-2222-4222-8222-222222222222'
+    )
+
+    // switchTerminal verifies focus.navigated
+    assert.deepEqual(await cli.switchTerminal!('term_codex_live_1'), { navigated: true })
+    assert.deepEqual(await cli.switchTerminal!('term_unconfirmed'), { navigated: false })
+
+    // rankLocalFallbackWorktrees prioritizes preferredWorktreeId as Tier 0 over Bot workspaces
+    const rankedByWt = rankLocalFallbackWorktrees(
+      [
+        { worktreeId: 'folder:bot-a', selector: 'folder:bot-a', botName: 'BotA', hostId: 'local' },
+        { worktreeId: 'repo-1::/ws/proj', selector: 'id:repo-1::/ws/proj', hostId: 'local' }
+      ],
+      { preferredWorktreeId: 'repo-1::/ws/proj' }
+    )
+    assert.equal(rankedByWt[0].worktreeId, 'repo-1::/ws/proj')
   })
 })

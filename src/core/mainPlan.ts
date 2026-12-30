@@ -1,4 +1,4 @@
-import { isValidChatId, normalizeChatId, type MainPlan, type MindNode, type MindTree } from './types.ts'
+import { getNodeSessionKind, getNodeTargetLabel, getTreeRootSessionKind, isValidChatId, normalizeChatId, type MainPlan, type MindNode, type MindTree } from './types.ts'
 
 export const MAX_MAIN_PLAN_CHARS = 60_000
 export const MAX_MAIN_PLAN_SUMMARY_CHARS = 120
@@ -148,16 +148,20 @@ export function buildMainExecutionPayload(tree: MindTree, input: MainExecutionIn
   const root = tree.nodes[tree.rootId]
   if (!root) throw new MainPlanInputError('主线节点不存在。')
   if (input.expectedRevision !== undefined && input.expectedRevision !== mainPlanRevision(tree)) throw new MainPlanConflict(mainPlanRevision(tree))
-  const botName = tree.rootChatId ? tree.rootBotName : (input.targetBotName?.trim() || tree.rootBotName)
-  const chatId = tree.rootChatId ? normalizeChatId(tree.rootChatId) : undefined
-  if (chatId && !isValidChatId(chatId)) throw new MainPlanInputError('主线绑定的聊窗 ID 无效，请重新绑定。')
+  const sessionKind = getTreeRootSessionKind(tree)
+  const botName = sessionKind === 'project' ? '' : (tree.rootChatId ? tree.rootBotName : (input.targetBotName?.trim() || tree.rootBotName))
+  const rawChatId = tree.rootChatId || (sessionKind === 'project' ? root.chatId : undefined)
+  const chatId = rawChatId ? normalizeChatId(rawChatId) : undefined
+  if (sessionKind === 'project' && !chatId) throw new MainPlanInputError('主线项目会话尚未绑定，请先重绑项目会话。')
+  if (chatId && !isValidChatId(chatId)) throw new MainPlanInputError('主线绑定的会话 ID 无效，请重新绑定。')
+  const targetLabel = getNodeTargetLabel({ ...root, sessionKind, projectSession: tree.rootProjectSession ?? root.projectSession, botName }, tree) || botName || tree.rootChatTitle || '主线项目会话'
   const nodes = [...new Set(input.nodeIds ?? [])].map((id) => tree.nodes[id]).filter((node): node is MindNode => Boolean(node && node.id !== tree.rootId && node.status !== 'rejected' && node.conclusion.trim()))
   const refs: PlanChatReference[] = []
   for (const id of new Set(input.chatNodeIds ?? [])) {
     const node = tree.nodes[id]
     if (!node || node.status === 'rejected') continue
     const refId = node.id === tree.rootId ? tree.rootChatId || node.chatId : node.chatId
-    if (refId) refs.push({ chatId: refId, title: node.title, botName: node.botName || (id === tree.rootId ? tree.rootBotName : undefined) })
+    if (refId) refs.push({ chatId: refId, title: getNodeSessionKind(node, tree) === 'project' ? `${node.title}（项目会话 · ${getNodeTargetLabel(node, tree)}）` : node.title, botName: getNodeSessionKind(node, tree) === 'project' ? undefined : node.botName || (id === tree.rootId ? tree.rootBotName : undefined) })
   }
   refs.push(...(input.externalChats ?? []))
   const { chats, omitted } = normalizePlanChatReferences(refs)
@@ -175,7 +179,7 @@ export function buildMainExecutionPayload(tree: MindTree, input: MainExecutionIn
   ]
   const body = parts.join('\n\n')
   if (body.length > MAX_MAIN_EXECUTION_CHARS) throw new MainPlanInputError('执行包超过 100,000 字符，请减少素材；不会截断你的方案。')
-  return { body, subject: `[脉络·主线执行 #${tree.merges.filter((record) => record.kind === 'main-execution').length + 1}] ${tree.title}`.slice(0, 90), botName, chatId, nodeIds: nodes.map((node) => node.id), chats, omittedChatCount: omitted, planRevision: mainPlanRevision(tree), stats: { chars: body.length, nodes: nodes.length, chats: chats.length, planChars: planBody.length } }
+  return { body, subject: `[脉络·主线执行 #${tree.merges.filter((record) => record.kind === 'main-execution').length + 1}] ${tree.title}`.slice(0, 90), botName, chatId, sessionKind, targetLabel, nodeIds: nodes.map((node) => node.id), chats, omittedChatCount: omitted, planRevision: mainPlanRevision(tree), stats: { chars: body.length, nodes: nodes.length, chats: chats.length, planChars: planBody.length } }
 }
 
 export function buildPlanSuggestionsPrompt(body: string, sourceText: string): string {

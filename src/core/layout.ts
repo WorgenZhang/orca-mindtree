@@ -64,6 +64,10 @@ export function estimateNodeHeight(node: MindNode): number {
     else height += 34
   } else if (node.status === 'waiting' && node.queueMeta?.timedOut) {
     height += 36
+  } else if (node.status === 'waiting' && (node.projectNeedsInput || node.sessionDisconnected)) {
+    height += 32
+  } else if (node.sessionDisconnected) {
+    height += 30
   }
 
   const trimmedConclusion = node.conclusion.trim()
@@ -77,9 +81,14 @@ export function estimateNodeHeight(node: MindNode): number {
       .filter((l) => l.trim()).length
     height += previewLines >= 2 ? 56 : 44
   }
-  if (node.botName || node.chatId) height += 26
+  if (node.botName || node.chatId || node.projectSession) height += 26
   const maxHeight =
-    node.status === 'queued' || (node.status === 'waiting' && node.queueMeta?.timedOut) ? 236 : 196
+    node.status === 'queued' ||
+    (node.status === 'waiting' &&
+      (node.queueMeta?.timedOut || node.projectNeedsInput || node.sessionDisconnected)) ||
+    node.sessionDisconnected
+      ? 236
+      : 196
   return Math.max(94, Math.min(height, maxHeight))
 }
 

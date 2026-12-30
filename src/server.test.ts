@@ -17,8 +17,12 @@ import {
 function createInMemoryBackend(initialTrees: MindTree[] = []): {
   backend: MainViewBackend
   clientCounts: number[]
+  dropRevisionForDowngradeTest: () => void
+  setIoDelayMs: (ms: number) => void
 } {
+  let ioDelayMs = 0
   let state: FullStatePayload = {
+    revision: 0,
     trees: [...initialTrees],
     prefs: {
       viewMode: 'mindmap',
@@ -32,13 +36,23 @@ function createInMemoryBackend(initialTrees: MindTree[] = []): {
   }
   const clientCounts: number[] = []
 
+  const maybeDelay = async () => {
+    if (ioDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, ioDelayMs))
+    }
+  }
+
   const backend: MainViewBackend = {
     async loadState() {
+      await maybeDelay()
       return JSON.parse(JSON.stringify(state)) as FullStatePayload
     },
     async saveState(trees: MindTree[], prefs: UserPrefs) {
+      await maybeDelay()
+      const currentRev = typeof state.revision === 'number' && state.revision >= 0 ? state.revision : 0
       state = {
         ...state,
+        revision: currentRev + 1,
         trees: [...trees].sort((a, b) => b.updatedAt - a.updatedAt),
         prefs: { ...prefs }
       }
@@ -81,7 +95,16 @@ function createInMemoryBackend(initialTrees: MindTree[] = []): {
     }
   }
 
-  return { backend, clientCounts }
+  return {
+    backend,
+    clientCounts,
+    dropRevisionForDowngradeTest() {
+      delete state.revision
+    },
+    setIoDelayMs(ms: number) {
+      ioDelayMs = ms
+    }
+  }
 }
 
 describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => {
@@ -1858,6 +1881,659 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         body: JSON.stringify({ treeId: demo.id, nodeId: parentId, conclusion: '父节点完成定案' })
       })
       assert.equal(okParent.status, 200)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('并发写入串行化：多路 HTTP /api/nodes/add 并发执行且带异步 I/O 延迟时零丢更新、版本号严格递增', async () => {
+    const { backend, setIoDelayMs } = createInMemoryBackend()
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+    try {
+      const createRes = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: '高并发落盘测试树', rootBotName: '架构助手' })
+      })
+      const created = (await createRes.json()) as {
+        tree: MindTree
+        state: { revision: number }
+      }
+      const startRev = created.state.revision
+      assert.equal(startRev, 1)
+
+      // Inject async I/O latency to force overlapping read-modify-write if unserialized
+      setIoDelayMs(6)
+      const parallelCount = 10
+      const responses = await Promise.all(
+        Array.from({ length: parallelCount }, (_, i) =>
+          fetch(`${server.baseUrl}/api/nodes/add`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              treeId: created.tree.id,
+              parentId: created.tree.rootId,
+              role: 'explore',
+              title: `并发子节点-${i + 1}`
+            })
+          })
+        )
+      )
+      for (const r of responses) {
+        assert.equal(r.status, 200)
+      }
+
+      const finalRes = await fetch(`${server.baseUrl}/api/state`, {
+        headers: { Authorization: `Bearer ${server.token}` }
+      })
+      const finalState = (await finalRes.json()) as { revision: number; trees: MindTree[] }
+      assert.equal(finalState.revision, startRev + parallelCount)
+      const finalTree = finalState.trees.find((t) => t.id === created.tree.id)!
+      assert.equal(finalTree.nodes[finalTree.rootId].childrenOrder.length, parallelCount)
+    } finally {
+      setIoDelayMs(0)
+      await server.close()
+    }
+  })
+
+  test('版本号 + 字段基线冲突检测：非冲突他节点更新放行，同节点同字段并发修改返回 409 且绝不静默覆盖，支持 force 覆盖', async () => {
+    const { backend } = createInMemoryBackend()
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+    try {
+      const createRes = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: '并发冲突检测树', rootBotName: '架构助手' })
+      })
+      const { tree } = (await createRes.json()) as { tree: MindTree }
+
+      const addN1 = await fetch(`${server.baseUrl}/api/nodes/add`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ treeId: tree.id, parentId: tree.rootId, role: 'decision', title: '节点 A' })
+      })
+      const n1 = ((await addN1.json()) as { node: { id: string } }).node
+
+      const addN2 = await fetch(`${server.baseUrl}/api/nodes/add`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ treeId: tree.id, parentId: tree.rootId, role: 'explore', title: '节点 B' })
+      })
+      const n2Json = (await addN2.json()) as { node: { id: string }; state: { revision: number } }
+      const n2 = n2Json.node
+      const revAtStart = n2Json.state.revision
+
+      // Window B updates n2.title -> advances global revision
+      const updN2 = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n2.id,
+          patch: { title: '节点 B（已更新）' },
+          expectedRevision: revAtStart,
+          baseFields: { title: '节点 B' }
+        })
+      })
+      assert.equal(updN2.status, 200)
+      const revAfterN2 = ((await updN2.json()) as { state: { revision: number } }).state.revision
+      assert.equal(revAfterN2, revAtStart + 1)
+
+      // Window A still holds stale revAtStart, edits n1.conclusion with matching baseline -> allowed (no spurious 409!)
+      const updN1Ok = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n1.id,
+          patch: { conclusion: '窗口 A 写入的定论' },
+          expectedRevision: revAtStart,
+          baseFields: { conclusion: '' }
+        })
+      })
+      assert.equal(updN1Ok.status, 200)
+      const revAfterA = ((await updN1Ok.json()) as { state: { revision: number } }).state.revision
+      assert.equal(revAfterA, revAfterN2 + 1)
+
+      // Window C also started from baseline conclusion '' and tries to overwrite n1.conclusion -> 409 WRITE_CONFLICT!
+      const conflictRes = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n1.id,
+          patch: { conclusion: '窗口 C 的冲突定论' },
+          expectedRevision: revAtStart,
+          baseFields: { conclusion: '' }
+        })
+      })
+      assert.equal(conflictRes.status, 409)
+      const conflictJson = (await conflictRes.json()) as {
+        ok: boolean
+        code: string
+        error: string
+        conflict: {
+          kind: string
+          fields: string[]
+          currentRevision: number
+          serverValues: Record<string, string>
+        }
+        state: { revision: number; trees: MindTree[] }
+      }
+      assert.equal(conflictJson.ok, false)
+      assert.equal(conflictJson.code, 'WRITE_CONFLICT')
+      assert.equal(conflictJson.conflict.kind, 'node_fields')
+      assert.deepEqual(conflictJson.conflict.fields, ['conclusion'])
+      assert.equal(conflictJson.conflict.serverValues.conclusion, '窗口 A 写入的定论')
+      assert.equal(conflictJson.state.revision, revAfterA)
+
+      // Verify persisted archive was NOT overwritten
+      const persistedAfterConflict = await backend.loadState()
+      assert.equal(
+        persistedAfterConflict.trees[0].nodes[n1.id].conclusion,
+        '窗口 A 写入的定论',
+        '发生 409 冲突时严禁静默覆盖原存档'
+      )
+
+      // Explicit force: true overwrites cleanly and increments revision
+      const forcedRes = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n1.id,
+          patch: { conclusion: '窗口 C 合并后确认覆盖' },
+          expectedRevision: revAfterA,
+          baseFields: { conclusion: '' },
+          force: true
+        })
+      })
+      assert.equal(forcedRes.status, 200)
+      const forcedJson = (await forcedRes.json()) as { state: { revision: number; trees: MindTree[] } }
+      assert.equal(forcedJson.state.revision, revAfterA + 1)
+      assert.equal(forcedJson.state.trees[0].nodes[n1.id].conclusion, '窗口 C 合并后确认覆盖')
+
+      // POST /api/state with stale expectedRevision -> 409
+      const stateConflict = await fetch(`${server.baseUrl}/api/state`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          trees: forcedJson.state.trees,
+          prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false },
+          expectedRevision: revAtStart
+        })
+      })
+      assert.equal(stateConflict.status, 409)
+
+      // POST /api/nodes/decide with stale status/conclusion baseline -> 409
+      const decideConflict = await fetch(`${server.baseUrl}/api/nodes/decide`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n1.id,
+          conclusion: '旧窗口拍板',
+          expectedRevision: revAtStart,
+          baseFields: { status: 'todo', conclusion: '窗口 A 写入的定论' }
+        })
+      })
+      assert.equal(decideConflict.status, 409)
+
+      // POST /api/trees/rename with stale baseTitle -> 409
+      const renameOk = await fetch(`${server.baseUrl}/api/trees/rename`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          title: '主线新标题',
+          expectedRevision: forcedJson.state.revision,
+          baseTitle: '并发冲突检测树'
+        })
+      })
+      assert.equal(renameOk.status, 200)
+
+      const renameConflict = await fetch(`${server.baseUrl}/api/trees/rename`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          title: '他窗旧标题改名',
+          expectedRevision: forcedJson.state.revision,
+          baseTitle: '并发冲突检测树'
+        })
+      })
+      assert.equal(renameConflict.status, 409)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('decide 期间外部 closeChat 慢 I/O 在锁外执行：与并发写入不死锁、不互相覆盖', async () => {
+    const { backend } = createInMemoryBackend()
+    let releaseCloseChat!: () => void
+    const closeChatStarted = new Promise<void>((resolve) => {
+      backend.closeChat = async () => {
+        resolve()
+        await new Promise<void>((r) => {
+          releaseCloseChat = r
+        })
+        return { closed: true }
+      }
+    })
+
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+    try {
+      const createRes = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: '关窗防死锁测试', rootBotName: '架构助手' })
+      })
+      const { tree } = (await createRes.json()) as { tree: MindTree }
+
+      const n1 = ((await (
+        await fetch(`${server.baseUrl}/api/nodes/add`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ treeId: tree.id, parentId: tree.rootId, role: 'decision', title: '待定案节点' })
+        })
+      ).json()) as { node: { id: string } }).node
+      const n2 = ((await (
+        await fetch(`${server.baseUrl}/api/nodes/add`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ treeId: tree.id, parentId: tree.rootId, role: 'explore', title: '并发编辑节点' })
+        })
+      ).json()) as { node: { id: string } }).node
+
+      const st = await backend.loadState()
+      st.trees[0].nodes[n1.id].botName = '架构助手'
+      st.trees[0].nodes[n1.id].chatId = 'chat-slow-close'
+      st.trees[0].nodes[n1.id].status = 'waiting'
+      await backend.saveState(st.trees, st.prefs)
+
+      // Kick off decide (which enters slow closeChat outside the write lock)
+      const decidePromise = fetch(`${server.baseUrl}/api/nodes/decide`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n1.id,
+          conclusion: '已锁定定论',
+          closeChildChat: true
+        })
+      })
+
+      await closeChatStarted
+
+      // While closeChat is blocked, concurrently edit n2 -> MUST succeed immediately without deadlocking!
+      const concurrentUpdate = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: n2.id,
+          patch: { title: '关窗期间修改的新标题' }
+        })
+      })
+      assert.equal(concurrentUpdate.status, 200)
+
+      // Now let closeChat finish
+      releaseCloseChat()
+      const decideRes = await decidePromise
+      assert.equal(decideRes.status, 200)
+      const finalState = await backend.loadState()
+      const finalTree = finalState.trees.find((t) => t.id === tree.id)!
+      assert.equal(finalTree.nodes[n1.id].status, 'decided')
+      assert.equal(finalTree.nodes[n1.id].chatClosed, true)
+      assert.equal(finalTree.nodes[n2.id].title, '关窗期间修改的新标题', 'Phase 3 回写 chatClosed 绝不能覆盖并发编辑')
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('老存档无版本号与降级丢版本号后再升级场景：读写与删除节点永不冲突锁死', async () => {
+    const { backend, dropRevisionForDowngradeTest } = createInMemoryBackend()
+    dropRevisionForDowngradeTest()
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+    try {
+      // 1. Legacy archive with no revision -> GET /api/state normalizes to 0
+      const initState = (await (
+        await fetch(`${server.baseUrl}/api/state`, {
+          headers: { Authorization: `Bearer ${server.token}` }
+        })
+      ).json()) as { revision: number }
+      assert.equal(initState.revision, 0)
+
+      const created = (await (
+        await fetch(`${server.baseUrl}/api/trees/create`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ title: '降级兼容树', rootBotName: '架构助手' })
+        })
+      ).json()) as { tree: MindTree; state: { revision: number } }
+      assert.equal(created.state.revision, 1)
+
+      const added = (await (
+        await fetch(`${server.baseUrl}/api/nodes/add`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            treeId: created.tree.id,
+            parentId: created.tree.rootId,
+            role: 'explore',
+            title: '待删节点'
+          })
+        })
+      ).json()) as { node: { id: string }; state: { revision: number } }
+      assert.equal(added.state.revision, 2)
+
+      // 2. Simulate downgrade to old plugin version overwriting storage without `revision` field
+      dropRevisionForDowngradeTest()
+
+      // 3. Re-upgraded client holding old revision 2 still edits & deletes cleanly via field baseline (never stuck!)
+      const updAfterDowngrade = await fetch(`${server.baseUrl}/api/nodes/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: created.tree.id,
+          nodeId: added.node.id,
+          patch: { conclusion: '再升级后编辑成功' },
+          expectedRevision: 2,
+          baseFields: { conclusion: '' }
+        })
+      })
+      assert.equal(updAfterDowngrade.status, 200)
+      const afterUpd = (await updAfterDowngrade.json()) as { state: { revision: number } }
+      assert.equal(afterUpd.state.revision, 1)
+
+      const delAfterDowngrade = await fetch(`${server.baseUrl}/api/nodes/delete`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: created.tree.id,
+          nodeId: added.node.id,
+          expectedRevision: 99,
+          baseFields: { title: '待删节点', status: 'todo', conclusion: '再升级后编辑成功' }
+        })
+      })
+      assert.equal(delAfterDowngrade.status, 200)
+      const afterDel = (await delAfterDowngrade.json()) as { state: { trees: MindTree[] } }
+      assert.equal(afterDel.state.trees[0].nodes[added.node.id], undefined)
+
+      // 4. Duplicate delete on already-deleted node is idempotent (never locked!)
+      const delAgain = await fetch(`${server.baseUrl}/api/nodes/delete`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: created.tree.id,
+          nodeId: added.node.id,
+          expectedRevision: 1
+        })
+      })
+      assert.equal(delAgain.status, 200)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('Issue #4 HTTP 路由全覆盖：GET /api/project-sessions、项目根建树、重绑会话、项目节点定案严格跳过关窗、分层打开与合回主干 UI 入口', async () => {
+    const closeCalls: Array<{ botName: string; chatId: string }> = []
+    const openCalls: Array<{ botName: string; chatId: string; sessionKind?: string }> = []
+    const dispatchTargets: unknown[] = []
+    const { backend } = createInMemoryBackend([])
+
+    backend.listProjectSessions = async () => [
+      {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        title: '主线项目会话',
+        state: 'done',
+        surface: 'chat',
+        agentType: 'claude',
+        worktreeId: 'repo-1::/ws/orca-mindtree/main',
+        worktreeSelector: 'id:repo-1::/ws/orca-mindtree/main',
+        repoName: 'orca-mindtree',
+        workspaceName: 'main',
+        isChildWorker: false,
+        updatedAt: 5_000
+      }
+    ]
+    backend.openChat = async (botName, chatId, _focus, ctx) => {
+      openCalls.push({ botName, chatId, sessionKind: ctx?.sessionKind })
+      return {
+        chatId,
+        mode: 'workspace_only',
+        title: '主线项目会话',
+        workspaceName: 'orca-mindtree/main'
+      }
+    }
+    backend.closeChat = async (botName, chatId) => {
+      closeCalls.push({ botName, chatId })
+      return { closed: true }
+    }
+    backend.dispatchNodes = async (treeId, nodeIds, targetBotName, _refs, opts) => {
+      dispatchTargets.push(opts?.target ?? targetBotName)
+      const st = await backend.loadState()
+      const t = st.trees.find((item) => item.id === treeId)!
+      return {
+        tree: t,
+        results: nodeIds.map((id) => ({
+          nodeId: id,
+          ok: true,
+          botName: '',
+          sessionKind: 'project' as const,
+          chatId: '22222222-2222-4222-8222-222222222222'
+        }))
+      }
+    }
+
+    const server = await startMainViewServer(backend)
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${server.token}`,
+      Origin: server.baseUrl
+    }
+
+    try {
+      // 1. GET /api/project-sessions
+      const psRes = await fetch(`${server.baseUrl}/api/project-sessions`, {
+        headers: { Authorization: `Bearer ${server.token}` }
+      })
+      assert.equal(psRes.status, 200)
+      const psJson = (await psRes.json()) as { ok: boolean; sessions: Array<{ sessionId: string }> }
+      assert.equal(psJson.ok, true)
+      assert.equal(psJson.sessions.length, 1)
+
+      // 2. POST /api/trees/create with rootSessionKind: 'project' (rejects missing rootChatId, accepts valid project root)
+      const badCreate = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: '缺会话ID', rootSessionKind: 'project' })
+      })
+      assert.equal(badCreate.status, 400)
+
+      const okCreate = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: '项目脉络测试',
+          rootBotName: '',
+          rootSessionKind: 'project',
+          rootChatId: '11111111-1111-4111-8111-111111111111',
+          rootChatTitle: '主线项目会话',
+          rootProjectSession: {
+            worktreeId: 'repo-1::/ws/orca-mindtree/main',
+            repoName: 'orca-mindtree',
+            workspaceName: 'main',
+            agentType: 'claude',
+            surface: 'chat'
+          }
+        })
+      })
+      assert.equal(okCreate.status, 200)
+      const createdJson = (await okCreate.json()) as { ok: boolean; tree: MindTree }
+      const treeId = createdJson.tree.id
+      assert.equal(createdJson.tree.rootSessionKind, 'project')
+      assert.equal(createdJson.tree.rootBotName, '')
+
+      // 3. Add a child and rebind it to a project session -> decide with closeChildChat: true MUST skip closeChat!
+      const addRes = await fetch(`${server.baseUrl}/api/nodes/add`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          parentId: createdJson.tree.rootId,
+          role: 'implement',
+          title: '项目分叉子任务'
+        })
+      })
+      assert.equal(addRes.status, 200)
+      const addJson = (await addRes.json()) as { node: { id: string } }
+      const childId = addJson.node.id
+
+      const rebindRes = await fetch(`${server.baseUrl}/api/nodes/rebind-session`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeId: childId,
+          sessionId: '22222222-2222-4222-8222-222222222222',
+          projectSession: {
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repoName: 'matebridge',
+            workspaceName: 'dev',
+            agentType: 'codex',
+            surface: 'terminal'
+          },
+          chatTitle: '新绑定终端会话'
+        })
+      })
+      assert.equal(rebindRes.status, 200)
+      const rebindJson = (await rebindRes.json()) as { tree: MindTree }
+      assert.equal(rebindJson.tree.nodes[childId].sessionKind, 'project')
+      assert.equal(rebindJson.tree.nodes[childId].chatId, '22222222-2222-4222-8222-222222222222')
+
+      // 4. Open project session without botName succeeds and returns layered mode
+      const openRes = await fetch(`${server.baseUrl}/api/chats/open`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          botName: '',
+          chatId: '11111111-1111-4111-8111-111111111111',
+          sessionKind: 'project',
+          treeId,
+          nodeId: createdJson.tree.rootId
+        })
+      })
+      assert.equal(openRes.status, 200)
+      const openJson = (await openRes.json()) as { ok: boolean; mode?: string; title?: string }
+      assert.equal(openJson.mode, 'workspace_only')
+      assert.equal(openJson.title, '主线项目会话')
+      assert.equal(openCalls[0].sessionKind, 'project')
+
+      // 5. Decide project node with closeChildChat: true -> MUST NOT call closeChat
+      const decRes = await fetch(`${server.baseUrl}/api/nodes/decide`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeId: childId,
+          conclusion: '项目分叉已验证通过',
+          closeChildChat: true
+        })
+      })
+      assert.equal(decRes.status, 200)
+      assert.equal(closeCalls.length, 0, '项目会话节点定案绝不得触发自动关窗')
+
+      // 6. Dispatch with explicit target: { kind: 'project', ... }
+      const dispRes = await fetch(`${server.baseUrl}/api/dispatch`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeIds: [childId],
+          targetBotName: '',
+          target: {
+            kind: 'project',
+            sessionId: '33333333-3333-4333-8333-333333333333',
+            projectSession: {
+              worktreeId: 'repo-2::/ws/matebridge/dev',
+              repoName: 'matebridge',
+              workspaceName: 'dev'
+            }
+          }
+        })
+      })
+      assert.equal(dispRes.status, 200)
+      assert.equal(
+        (dispatchTargets[0] as { kind?: string })?.kind,
+        'project'
+      )
+
+      // 7. MainView HTML exposes merge-to-trunk triggers & rebind entry without touching top toolbar
+      const html = await (await fetch(`${server.baseUrl}/mindtree?token=${server.token}`)).text()
+      assert.ok(html.includes('id="btn-insp-merge-trunk"'))
+      assert.ok(html.includes('id="btn-outline-merge-trunk"'))
+      assert.ok(html.includes('id="btn-insp-rebind"'))
+      assert.ok(html.includes('📦 合回主干'))
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('POST /api/distill 在手动重试返回同文本时仍清除残留的 distillMeta.status=error', async () => {
+    const demo = buildDemoTrees(1000)[0]
+    const targetId = 'demo_n_storage'
+    demo.nodes[targetId].conclusion = '优先采用轻量本地存储方案。'
+    demo.nodes[targetId].distillMeta = {
+      sourceVersion: 'v1:1000',
+      lastAutoText: '优先采用轻量本地存储方案。',
+      status: 'error',
+      errorMessage: '本机静默 AI 提炼超时（超过 30s）',
+      updatedAt: 1000
+    }
+    const { backend } = createInMemoryBackend([demo])
+    backend.distillConclusion = async () => ({
+      conclusion: '优先采用轻量本地存储方案。',
+      source: 'heuristic',
+      lastSaid: '优先采用轻量本地存储方案。'
+    })
+
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+
+    try {
+      const res = await fetch(`${server.baseUrl}/api/distill`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ treeId: demo.id, nodeId: targetId })
+      })
+      assert.equal(res.status, 200)
+      const json = (await res.json()) as {
+        state: { trees: MindTree[] }
+      }
+      const updated = json.state.trees[0].nodes[targetId]
+      assert.equal(updated.conclusion, '优先采用轻量本地存储方案。')
+      assert.equal(updated.distillMeta?.status, 'idle')
+      assert.equal(updated.distillMeta?.errorMessage, undefined)
     } finally {
       await server.close()
     }

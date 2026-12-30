@@ -4562,4 +4562,1136 @@ describe('MindTree Worker 端到端请求协议', () => {
       await worker.deactivate()
     }
   })
+
+  test('Worker 写锁串行化：refreshChatting 外部 CLI I/O 期间并发保存另一节点，两者变更 100% 保留且无死锁', async () => {
+    let tree = createTree({
+      id: 'tree_worker_conc',
+      title: 'Worker 并发串行测试',
+      rootBotName: '架构助手',
+      now: 1000
+    })
+    const c1 = addChildNode(tree, tree.rootId, { id: 'n_chat', role: 'explore', title: '运行中分叉', now: 1100 })
+    tree = c1.tree
+    tree = markNodeDispatched(tree, 'n_chat', {
+      botName: '架构助手',
+      chatId: 'chat-conc-1',
+      chatTitle: '运行中分叉',
+      dispatchedAt: 1200
+    })
+    const c2 = addChildNode(tree, tree.rootId, { id: 'n_edit', role: 'decision', title: '手改分叉', now: 1300 })
+    tree = c2.tree
+
+    let releaseListChats!: () => void
+    const listChatsStarted = new Promise<void>((resolve) => {
+      // resolved inside custom cli.listChats below
+      void resolve
+    })
+    let markStarted!: () => void
+    const startedPromise = new Promise<void>((r) => {
+      markStarted = r
+    })
+    void listChatsStarted
+
+    const cli = createMockCli()
+    cli.listChats = async (botName) => {
+      if (botName === '架构助手') {
+        markStarted()
+        await new Promise<void>((r) => {
+          releaseListChats = r
+        })
+        return [
+          {
+            id: 'chat-conc-1',
+            title: '运行中分叉',
+            lastActivityAt: 5000,
+            lastSaid: '后台分析已完成，建议采用串行队列。',
+            lastTurn: { state: 'settled', at: 5000, outcome: 'success' },
+            closed: false
+          }
+        ]
+      }
+      return []
+    }
+
+    const host = mockHost({
+      settings: { closeChildChatOnDecide: false, enableLocalAiAssist: false },
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            ai: mockAi,
+            now: () => 6000,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      const refreshPromise = worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await startedPromise
+
+      // While refreshChatting is awaiting slow CLI I/O, user concurrently edits n_edit and saves
+      const beforeEdit = await worker.request('mindtree.loadState')
+      const editedTree = updateNode(
+        beforeEdit.trees[0],
+        'n_edit',
+        { conclusion: '用户在后台刷新期间亲手写下的定论' },
+        5500
+      )
+      const saveRes = await worker.request('mindtree.saveState', {
+        trees: [editedTree],
+        prefs: beforeEdit.prefs,
+        expectedRevision: beforeEdit.revision
+      })
+      assert.equal(saveRes.ok, true)
+
+      releaseListChats()
+      const refRes = await refreshPromise
+      assert.deepEqual(refRes.changedNodeIds, ['n_chat'])
+
+      const finalState = await worker.request('mindtree.loadState')
+      const finalTree = finalState.trees[0]
+      assert.equal(finalTree.nodes['n_chat'].status, 'waiting', '后台刷新状态应生效')
+      assert.equal(
+        finalTree.nodes['n_edit'].conclusion,
+        '用户在后台刷新期间亲手写下的定论',
+        '后台刷新 Phase 1 必须基于锁内最新 state 合并，绝不可覆盖并发手改内容'
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('mindtree.saveState 乐观锁版本号冲突返回结构化 WRITE_CONFLICT、不覆盖原存档，并兼容老存档及降级丢版本号后再升级', async () => {
+    let tree = createTree({
+      id: 'tree_rev_rpc',
+      title: '老存档无版本号树',
+      rootBotName: '架构助手',
+      now: 1000
+    })
+    tree = addChildNode(tree, tree.rootId, { id: 'n_1', role: 'decision', title: '分叉 1', now: 1100 }).tree
+
+    // Legacy storage payload intentionally omits `revision`
+    const host = mockHost({
+      settings: { closeChildChatOnDecide: false, enableLocalAiAssist: false },
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    let capturedOrca: OrcaWorkerApi | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          capturedOrca = orca
+          handle = registerWorkerHandlers(orca, {
+            cli: createMockCli(),
+            ai: mockAi,
+            now: () => 2000,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Legacy archive without revision loads cleanly as revision 0
+      const s0 = await worker.request('mindtree.loadState')
+      assert.equal(s0.revision, 0)
+
+      // 2. Window A saves with expectedRevision 0 -> succeeds, revision becomes 1
+      const treeA = updateNode(s0.trees[0], 'n_1', { conclusion: '窗口 A 先落盘' }, 2100)
+      const saveA = await worker.request('mindtree.saveState', {
+        trees: [treeA],
+        prefs: s0.prefs,
+        expectedRevision: 0
+      })
+      assert.equal(saveA.ok, true)
+      if (saveA.ok) assert.equal(saveA.revision, 1)
+
+      // 3. Window B still holds stale expectedRevision 0 -> rejected with structured WRITE_CONFLICT
+      const treeB = updateNode(s0.trees[0], 'n_1', { conclusion: '窗口 B 迟到覆盖' }, 2200)
+      const saveB = await worker.request('mindtree.saveState', {
+        trees: [treeB],
+        prefs: s0.prefs,
+        expectedRevision: 0
+      })
+      assert.equal(saveB.ok, false)
+      if (!saveB.ok) {
+        assert.equal(saveB.code, 'WRITE_CONFLICT')
+        assert.equal(saveB.conflict.kind, 'state_revision')
+        assert.equal(saveB.conflict.expectedRevision, 0)
+        assert.equal(saveB.conflict.currentRevision, 1)
+        assert.equal(saveB.state.revision, 1)
+        assert.equal(saveB.state.trees[0].nodes['n_1'].conclusion, '窗口 A 先落盘')
+      }
+
+      // Persisted archive remains untouched (Window A intact)
+      const afterConflict = await worker.request('mindtree.loadState')
+      assert.equal(afterConflict.revision, 1)
+      assert.equal(afterConflict.trees[0].nodes['n_1'].conclusion, '窗口 A 先落盘')
+
+      // 4. Explicit force: true succeeds and increments revision to 2
+      const saveForce = await worker.request('mindtree.saveState', {
+        trees: [treeB],
+        prefs: s0.prefs,
+        expectedRevision: 0,
+        force: true
+      })
+      assert.equal(saveForce.ok, true)
+      if (saveForce.ok) assert.equal(saveForce.revision, 2)
+
+      // 5. Simulate downgrade to old plugin saving without `revision` field, then re-upgrade
+      const rawDowngraded = JSON.parse(
+        JSON.stringify({
+          version: 1,
+          trees: [treeA],
+          prefs: s0.prefs
+        })
+      ) as JsonValue
+      await capturedOrca!.storage.set('mindtree.state.v1', rawDowngraded)
+
+      const sAfterDowngrade = await worker.request('mindtree.loadState')
+      assert.equal(sAfterDowngrade.revision, 0)
+      const saveAfterDowngrade = await worker.request('mindtree.saveState', {
+        trees: [updateNode(sAfterDowngrade.trees[0], 'n_1', { title: '再升级后改名成功' }, 3000)],
+        prefs: sAfterDowngrade.prefs,
+        expectedRevision: sAfterDowngrade.revision
+      })
+      assert.equal(saveAfterDowngrade.ok, true)
+      if (saveAfterDowngrade.ok) assert.equal(saveAfterDowngrade.revision, 1)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('Issue #4 端到端项目会话闭环：首次派发基线防误判、同树占用拦截、单次 worktree ps 刷新、消失兜底、跳过自动收窗、续派失联检测与重绑、无 botName 拆叉/抽选项/提炼', async () => {
+    const cli = createMockCli()
+    const sentProject: Array<{
+      sessionId: string
+      subject: string
+      body: string
+      terminalHandle?: string
+    }> = []
+    let listBotsCalls = 0
+    let worktreePsCalls = 0
+    let agentShowCalls = 0
+    let agentReadLimit5Calls = 0
+
+    const rootSid = '11111111-1111-4111-8111-111111111111'
+    const branchSid = '22222222-2222-4222-8222-222222222222'
+    const reboundSid = '33333333-3333-4333-8333-333333333333'
+
+    let currentInspection: Record<string, Awaited<ReturnType<NonNullable<OrcaCli['inspectAgentSession']>>>> = {
+      [branchSid]: {
+        found: true,
+        sessionId: branchSid,
+        kind: 'terminal',
+        places: [
+          {
+            kind: 'terminal',
+            agent: 'codex',
+            state: 'done',
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repo: 'matebridge',
+            workspace: 'dev',
+            terminalHandle: 'term_branch_1',
+            title: '已有旧对话的终端会话',
+            lastAssistantMessage: '这是派发前的旧历史回复，不应触发秒完结',
+            updatedAt: 5_000
+          }
+        ],
+        activePlaces: [
+          {
+            kind: 'terminal',
+            agent: 'codex',
+            state: 'done',
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repo: 'matebridge',
+            workspace: 'dev',
+            terminalHandle: 'term_branch_1',
+            title: '已有旧对话的终端会话',
+            lastAssistantMessage: '这是派发前的旧历史回复，不应触发秒完结',
+            updatedAt: 5_000
+          }
+        ],
+        terminalHandle: 'term_branch_1',
+        state: 'done',
+        title: '已有旧对话的终端会话',
+        lastSaid: '这是派发前的旧历史回复，不应触发秒完结',
+        updatedAt: 5_000,
+        worktreeId: 'repo-2::/ws/matebridge/dev',
+        repoName: 'matebridge',
+        workspaceName: 'dev',
+        agentType: 'codex'
+      },
+      [reboundSid]: {
+        found: true,
+        sessionId: reboundSid,
+        kind: 'chat',
+        places: [
+          {
+            kind: 'chat',
+            agent: 'claude',
+            state: 'done',
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repo: 'matebridge',
+            workspace: 'dev',
+            title: '重绑后的新会话',
+            lastAssistantMessage: '新会话就绪',
+            updatedAt: 30_000
+          }
+        ],
+        activePlaces: [
+          {
+            kind: 'chat',
+            agent: 'claude',
+            state: 'done',
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repo: 'matebridge',
+            workspace: 'dev',
+            title: '重绑后的新会话',
+            lastAssistantMessage: '新会话就绪',
+            updatedAt: 30_000
+          }
+        ],
+        state: 'done',
+        title: '重绑后的新会话',
+        lastSaid: '新会话就绪',
+        updatedAt: 30_000,
+        worktreeId: 'repo-2::/ws/matebridge/dev',
+        repoName: 'matebridge',
+        workspaceName: 'dev',
+        agentType: 'claude'
+      }
+    }
+
+    let currentProjectSnapshots: Record<
+      string,
+      {
+        sessionId: string
+        state: string
+        lastSaid?: string
+        updatedAt: number
+        worktreeId?: string
+        repoName?: string
+        workspaceName?: string
+        agentType?: string
+        terminalHandle?: string
+      }
+    > = {
+      [branchSid]: {
+        sessionId: branchSid,
+        state: 'done',
+        lastSaid: '这是派发前的旧历史回复，不应触发秒完结',
+        updatedAt: 5_000,
+        worktreeId: 'repo-2::/ws/matebridge/dev',
+        repoName: 'matebridge',
+        workspaceName: 'dev',
+        agentType: 'codex',
+        terminalHandle: 'term_branch_1'
+      }
+    }
+
+    let historyBySession: Record<string, { messages: Array<{ role: 'user' | 'assistant'; text: string }>; state?: string }> = {
+      [rootSid]: {
+        messages: [
+          {
+            role: 'assistant',
+            text: '核心拆解方向：\n1. 方案 A：独立状态机分支处理项目会话\n2. 方案 B：统一代理层转发'
+          }
+        ],
+        state: 'done'
+      },
+      [branchSid]: {
+        messages: [
+          { role: 'assistant', text: '项目分叉已落地并通过核心测试，最终确认采用独立状态机方案。' }
+        ],
+        state: 'done'
+      }
+    }
+
+    cli.listBots = async () => {
+      listBotsCalls += 1
+      return []
+    }
+    cli.listWorktreeRuntimeSnapshot = async () => {
+      worktreePsCalls += 1
+      return {
+        runtimeByChatId: {},
+        projectSnapshotsBySessionId: { ...currentProjectSnapshots }
+      }
+    }
+    cli.inspectAgentSession = async (sessionId) => {
+      agentShowCalls += 1
+      return (
+        currentInspection[sessionId] ?? {
+          found: false,
+          sessionId,
+          places: [],
+          activePlaces: []
+        }
+      )
+    }
+    cli.sendToProjectSession = async (sessionId, subject, body, opts) => {
+      sentProject.push({ sessionId, subject, body, terminalHandle: opts?.terminalHandle })
+      return { raw: { ok: true }, recipient: opts?.terminalHandle || `orca_session_id:${sessionId}` }
+    }
+    cli.readChatHistory = async (chatId, opts) => {
+      if (opts?.limit === 5) agentReadLimit5Calls += 1
+      const h = historyBySession[chatId] ?? { messages: [] }
+      return { messages: h.messages, limited: false, state: h.state }
+    }
+
+    let nowClock = 10_000
+    let tree = createTree({
+      title: 'Issue #4 端到端项目脉络',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: {
+        worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+        repoName: 'orca-mindtree',
+        workspaceName: 'feat-project-session',
+        agentType: 'claude',
+        surface: 'chat'
+      },
+      rootChatId: rootSid,
+      rootChatTitle: '主开发项目会话',
+      now: 1_000
+    })
+    tree = addChildNode(tree, tree.rootId, {
+      id: 'n_proj_1',
+      role: 'implement',
+      title: '实现项目会话派发',
+      now: 1_200
+    }).tree
+    tree = addChildNode(tree, tree.rootId, {
+      id: 'n_proj_2',
+      role: 'explore',
+      title: '另一待派发叉',
+      now: 1_300
+    }).tree
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: {
+              viewMode: 'mindmap',
+              closeChildChatOnDecide: true,
+              autoCloseDefaultMigrated: true,
+              activeTreeId: tree.id
+            }
+          })
+        ) as JsonValue
+      },
+      settings: { closeChildChatOnDecide: true, enableLocalAiAssist: false }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            now: () => nowClock,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: true }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Occupation guard: trying to dispatch n_proj_1 to rootSid (occupied by root) is blocked
+      const occupiedRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1'],
+        targetBotName: '',
+        target: {
+          kind: 'project',
+          sessionId: rootSid,
+          projectSession: tree.rootProjectSession!
+        }
+      })
+      assert.equal(occupiedRes.results[0].ok, false)
+      assert.match(occupiedRes.results[0].error ?? '', /已被节点.*占用/)
+
+      // 2. Batch multi-node guard: cannot bind 2 nodes to 1 existing project session
+      const batchGuardRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1', 'n_proj_2'],
+        targetBotName: '',
+        target: {
+          kind: 'project',
+          sessionId: branchSid,
+          projectSession: {
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repoName: 'matebridge',
+            workspaceName: 'dev',
+            agentType: 'codex',
+            surface: 'terminal'
+          }
+        }
+      })
+      assert.equal(batchGuardRes.results.every((r) => !r.ok), true)
+
+      // 3. First dispatch to existing project session: skips listBots, uses live terminalHandle, records dispatchBaselineVersion
+      const firstDisp = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1'],
+        targetBotName: '',
+        target: {
+          kind: 'project',
+          sessionId: branchSid,
+          projectSession: {
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repoName: 'matebridge',
+            workspaceName: 'dev',
+            agentType: 'codex',
+            surface: 'terminal'
+          },
+          chatTitle: '已有旧对话的终端会话'
+        }
+      })
+      assert.equal(firstDisp.results[0].ok, true)
+      assert.equal(firstDisp.results[0].sessionKind, 'project')
+      assert.equal(listBotsCalls, 0, '纯项目会话派发必须跳过 listBots / knownBots 校验')
+      assert.equal(sentProject.length, 1)
+      assert.equal(sentProject[0].terminalHandle, 'term_branch_1')
+      assert.ok(firstDisp.tree.nodes['n_proj_1'].dispatchBaselineVersion)
+
+      // 4. Refresh while worktree ps still shows pre-dispatch old `done` reply -> baseline blocks premature waiting!
+      nowClock = 11_000
+      const staleRefresh = await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      assert.equal(staleRefresh.tree?.nodes['n_proj_1'].status, 'chatting')
+      assert.equal(staleRefresh.waitingNodeIds?.length ?? 0, 0)
+      assert.equal(cli.closed.length, 0)
+
+      // 5. New reply arrives -> single worktree ps flips to `waiting`, auto-distills, and STRICTLY SKIPS auto-close!
+      nowClock = 14_000
+      currentProjectSnapshots[branchSid] = {
+        ...currentProjectSnapshots[branchSid],
+        state: 'done',
+        lastSaid: '项目分叉已落地并通过核心测试，最终确认采用独立状态机方案。',
+        updatedAt: 13_500
+      }
+      const beforePs = worktreePsCalls
+      const doneRefresh = await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      assert.equal(worktreePsCalls - beforePs, 1, '刷新必须复用单次 worktree ps')
+      assert.equal(doneRefresh.tree?.nodes['n_proj_1'].status, 'waiting')
+      assert.equal(doneRefresh.autoClosedNodeIds?.length ?? 0, 0)
+      assert.equal(cli.closed.length, 0, '项目会话完结严禁自动收窗')
+      await handle!.waitForIdleDistills()
+
+      // 6. Follow-up on project node succeeds, then session disappears from worktree ps -> on-demand agent show + agent read --limit 5 fallback!
+      nowClock = 20_000
+      currentInspection[branchSid] = {
+        ...currentInspection[branchSid],
+        lastSaid: '项目分叉已落地并通过核心测试，最终确认采用独立状态机方案。',
+        updatedAt: 13_500
+      }
+      const followUpOk = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1'],
+        targetBotName: '',
+        followUpInstruction: '继续补齐边界测试'
+      })
+      assert.equal(followUpOk.results[0].ok, true)
+      assert.equal(followUpOk.results[0].isFollowUp, true)
+      assert.equal(listBotsCalls, 0, '项目会话续派必须跳过 knownBots')
+
+      // Now session disappears from worktree ps AND agent show reports agent_unknown, while agent read --limit 5 still has the final reply
+      nowClock = 25_000
+      delete currentProjectSnapshots[branchSid]
+      delete currentInspection[branchSid]
+      historyBySession[branchSid] = {
+        messages: [
+          { role: 'assistant', text: '已补齐全部边界测试，随后关闭了终端标签。' }
+        ],
+        state: 'done'
+      }
+      const beforeShow = agentShowCalls
+      const beforeRead5 = agentReadLimit5Calls
+      const disappearedRefresh = await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      assert.equal(agentShowCalls - beforeShow, 1)
+      assert.equal(agentReadLimit5Calls - beforeRead5, 1)
+      const lostNode = disappearedRefresh.tree?.nodes['n_proj_1']
+      assert.equal(lostNode?.status, 'waiting')
+      assert.equal(lostNode?.sessionDisconnected, true)
+      assert.ok(lostNode?.lastSaid?.includes('已补齐全部边界测试'))
+      await handle!.waitForIdleDistills()
+
+      // 7. Follow-up while disconnected is explicitly blocked with disconnected=true
+      const lostFollowUp = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1'],
+        targetBotName: '',
+        followUpInstruction: '失联后续派'
+      })
+      assert.equal(lostFollowUp.results[0].ok, false)
+      assert.equal(lostFollowUp.results[0].disconnected, true)
+      assert.match(lostFollowUp.results[0].error ?? '', /已失联|已关闭/)
+
+      // 8. Rebind to fresh live project session -> clears disconnected flag & resumes follow-up cleanly
+      const reboundRes = await worker.request('mindtree.rebindNodeSession', {
+        treeId: tree.id,
+        nodeId: 'n_proj_1',
+        sessionId: reboundSid,
+        projectSession: {
+          worktreeId: 'repo-2::/ws/matebridge/dev',
+          repoName: 'matebridge',
+          workspaceName: 'dev',
+          agentType: 'claude',
+          surface: 'chat'
+        },
+        chatTitle: '重绑后的新会话'
+      })
+      assert.equal(reboundRes.tree.nodes['n_proj_1'].chatId, reboundSid)
+      assert.equal(reboundRes.tree.nodes['n_proj_1'].sessionDisconnected, undefined)
+
+      nowClock = 32_000
+      const resumedFollowUp = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_proj_1'],
+        targetBotName: '',
+        followUpInstruction: '在新会话继续'
+      })
+      assert.equal(resumedFollowUp.results[0].ok, true)
+      assert.equal(sentProject.at(-1)?.sessionId, reboundSid)
+      assert.equal(sentProject.at(-1)?.terminalHandle, undefined)
+
+      // 9. splitBranches, extractParentOptions, and distillConclusion work on project nodes with NO botName!
+      const splitRes = await worker.request('mindtree.splitBranches', { treeId: tree.id })
+      assert.ok(splitRes.candidates.length >= 1)
+      const optRes = await worker.request('mindtree.extractParentOptions', {
+        treeId: tree.id,
+        parentId: tree.rootId,
+        mode: 'heuristic'
+      })
+      assert.equal(optRes.sourceType, 'history')
+      assert.ok(optRes.options.length >= 2)
+      const distRes = await worker.request('mindtree.distillConclusion', {
+        treeId: tree.id,
+        nodeId: tree.rootId
+      })
+      assert.ok(distRes.conclusion.trim().length > 0)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('Issue #4 分层聚焦（terminal / git chat / folder）、合回主干（项目根正常/无ID/失联）与配对服务器按 preferredWorktreeId 优先回退', async () => {
+    const cli = createMockCli()
+    const switchedTerminals: string[] = []
+    const sentProject: Array<{ sessionId: string; subject: string; body: string }> = []
+
+    const termSid = 'aaaa0000-0000-4000-8000-000000000001'
+    const gitChatSid = 'aaaa0000-0000-4000-8000-000000000002'
+    const folderChatSid = 'aaaa0000-0000-4000-8000-000000000003'
+    const rootSid = 'aaaa0000-0000-4000-8000-000000000009'
+
+    let rootAlive = true
+    cli.inspectAgentSession = async (sessionId) => {
+      if (sessionId === termSid) {
+        return {
+          found: true,
+          sessionId,
+          kind: 'terminal',
+          places: [{ kind: 'terminal', terminalHandle: 'term_ok_1', worktreeId: 'repo-1::/ws/a', title: 'Live 终端' }],
+          activePlaces: [{ kind: 'terminal', terminalHandle: 'term_ok_1', worktreeId: 'repo-1::/ws/a', title: 'Live 终端' }],
+          terminalHandle: 'term_ok_1',
+          worktreeId: 'repo-1::/ws/a',
+          repoName: 'my-repo',
+          workspaceName: 'feat-a',
+          title: 'Live 终端'
+        }
+      }
+      if (sessionId === gitChatSid) {
+        return {
+          found: true,
+          sessionId,
+          kind: 'chat',
+          places: [{ kind: 'chat', worktreeId: 'repo-1::/ws/b', title: 'Git Chat 会话' }],
+          activePlaces: [{ kind: 'chat', worktreeId: 'repo-1::/ws/b', title: 'Git Chat 会话' }],
+          worktreeId: 'repo-1::/ws/b',
+          repoName: 'my-repo',
+          workspaceName: 'feat-b',
+          title: 'Git Chat 会话'
+        }
+      }
+      if (sessionId === folderChatSid) {
+        return {
+          found: true,
+          sessionId,
+          kind: 'chat',
+          places: [{ kind: 'chat', worktreeId: 'folder:plain-home', title: 'Folder Chat 会话' }],
+          activePlaces: [{ kind: 'chat', worktreeId: 'folder:plain-home', title: 'Folder Chat 会话' }],
+          worktreeId: 'folder:plain-home',
+          workspaceName: 'Home',
+          title: 'Folder Chat 会话'
+        }
+      }
+      if (sessionId === rootSid && rootAlive) {
+        return {
+          found: true,
+          sessionId,
+          kind: 'chat',
+          places: [{ kind: 'chat', worktreeId: 'repo-1::/ws/root-proj', title: '主线项目会话' }],
+          activePlaces: [{ kind: 'chat', worktreeId: 'repo-1::/ws/root-proj', title: '主线项目会话' }],
+          worktreeId: 'repo-1::/ws/root-proj',
+          repoName: 'orca-mindtree',
+          workspaceName: 'feat-project-session',
+          title: '主线项目会话'
+        }
+      }
+      return { found: false, sessionId, places: [], activePlaces: [] }
+    }
+    cli.switchTerminal = async (handle) => {
+      switchedTerminals.push(handle)
+      return { navigated: handle === 'term_ok_1' }
+    }
+    cli.sendToProjectSession = async (sessionId, subject, body) => {
+      sentProject.push({ sessionId, subject, body })
+      return { raw: { ok: true }, recipient: `orca_session_id:${sessionId}` }
+    }
+    cli.listWorktrees = async () => [
+      {
+        worktreeId: 'wsl-repo::/home/u/remote',
+        selector: 'id:wsl-repo::/home/u/remote',
+        displayName: 'remote-wsl',
+        hostId: 'runtime:wsl-ubuntu',
+        isActive: true,
+        isPairedServer: true
+      },
+      {
+        worktreeId: 'folder:bot-local',
+        selector: 'folder:bot-local',
+        displayName: '架构助手',
+        botName: '架构助手',
+        hostId: 'local',
+        isActive: false,
+        isPairedServer: false
+      },
+      {
+        worktreeId: 'repo-1::/ws/root-proj',
+        selector: 'id:repo-1::/ws/root-proj',
+        displayName: 'feat-project-session',
+        repoName: 'orca-mindtree',
+        hostId: 'local',
+        isActive: false,
+        isPairedServer: false
+      }
+    ]
+
+    let tree = createTree({
+      title: '项目根主线',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: {
+        worktreeId: 'repo-1::/ws/root-proj',
+        repoName: 'orca-mindtree',
+        workspaceName: 'feat-project-session',
+        agentType: 'claude',
+        surface: 'chat'
+      },
+      rootChatId: rootSid,
+      rootChatTitle: '主线项目会话',
+      now: 1_000
+    })
+    const decidedChild = addChildNode(tree, tree.rootId, {
+      id: 'n_decided',
+      role: 'decision',
+      title: '定案分叉',
+      now: 1_100
+    })
+    tree = decideNode(decidedChild.tree, 'n_decided', '采用双轨数据模型', 1_200)
+
+    // Tree with missing rootChatId
+    const unboundProjTree = createTree({
+      title: '缺主会话的项目树',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: { worktreeId: 'repo-1::/ws/unbound', repoName: 'r', workspaceName: 'w' },
+      now: 900
+    })
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree, unboundProjTree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: true, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Layered focus: live terminal -> terminal switch verified
+      const openTerm = await worker.request('mindtree.openChat', {
+        botName: '',
+        chatId: termSid,
+        sessionKind: 'project'
+      })
+      assert.equal(openTerm.mode, 'terminal')
+      assert.deepEqual(switchedTerminals, ['term_ok_1'])
+
+      // 2. Layered focus: Git chat -> worktree activate + workspace_only with session title
+      const openGit = await worker.request('mindtree.openChat', {
+        botName: '',
+        chatId: gitChatSid,
+        sessionKind: 'project'
+      })
+      assert.equal(openGit.mode, 'workspace_only')
+      assert.equal(openGit.title, 'Git Chat 会话')
+      assert.ok(cli.activatedWorktrees.includes('repo-1::/ws/b'))
+
+      // 3. Layered focus: Plain folder without terminal -> manual_guide (does NOT activate folder:)
+      const beforeActCount = cli.activatedWorktrees.length
+      const openFolder = await worker.request('mindtree.openChat', {
+        botName: '',
+        chatId: folderChatSid,
+        sessionKind: 'project'
+      })
+      assert.equal(openFolder.mode, 'manual_guide')
+      assert.match(openFolder.message ?? '', /文件夹工作区/)
+      assert.equal(cli.activatedWorktrees.length, beforeActCount)
+
+      // 4. mergeToMain on Project root succeeds via sendToProjectSession
+      const merged = await worker.request('mindtree.mergeToMain', {
+        treeId: tree.id,
+        nodeIds: ['n_decided'],
+        summaryText: '阶段汇总：采用双轨数据模型'
+      })
+      assert.equal(merged.sessionKind, 'project')
+      assert.equal(merged.chatId, rootSid)
+      assert.equal(merged.tree.merges.length, 1)
+      assert.equal(sentProject.length, 1)
+      assert.equal(sentProject[0].sessionId, rootSid)
+
+      // 5. mergeToMain on Project root with missing rootChatId throws clear error
+      await assert.rejects(
+        () =>
+          worker.request('mindtree.mergeToMain', {
+            treeId: unboundProjTree.id,
+            nodeIds: [],
+            summaryText: '测试汇总'
+          }),
+        /尚未绑定有效会话 ID/
+      )
+
+      // 6. mergeToMain on disconnected Project root throws clear error and marks root disconnected
+      rootAlive = false
+      await assert.rejects(
+        () =>
+          worker.request('mindtree.mergeToMain', {
+            treeId: tree.id,
+            nodeIds: ['n_decided'],
+            summaryText: '再次合回'
+          }),
+        /已失联或已关闭/
+      )
+
+      // 7. openMainView on paired server prioritizes project root's preferredWorktreeId over local Bot worktrees!
+      const mvRes = await worker.request('mindtree.openMainView', { treeId: tree.id })
+      assert.equal(mvRes.ok, true)
+      assert.equal(mvRes.fallbackWorkspaceName, 'feat-project-session')
+      assert.equal(mvRes.fallbackWorkspaceActivated, true)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('回归修复：未手改多轮续聊 AI 不可用自动走统一本地增量兜底不报失败；手改节点区分未登录(暂存待确认)/纯过程播报(静默收口)/真超时(如实报错)', async () => {
+    let round = 1
+    let aiMode: 'timeout' | 'unauthenticated' = 'timeout'
+
+    const cli = createMockCli()
+    cli.listChats = async () => {
+      if (round === 1) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 10_000,
+            lastSaid: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。',
+            lastTurn: { state: 'settled', at: 10_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 2) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 20_000,
+            lastSaid: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。',
+            lastTurn: { state: 'settled', at: 20_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 3) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 30_000,
+            lastSaid: '补充敲定：同步关闭关联的 Issue #2，把零侵入长方案纳入下个小版本。',
+            lastTurn: { state: 'settled', at: 30_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 4) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 40_000,
+            lastSaid: '🚀 **已派出**：按你拍板的方案在独立分支开发，完成后回来汇报。',
+            lastTurn: { state: 'settled', at: 40_000, outcome: 'success' }
+          }
+        ]
+      }
+      return [
+        {
+          id: 'cccc1111-1111-4111-8111-111111111111',
+          title: 'PR 评估追踪',
+          lastActivityAt: 50_000,
+          lastSaid: '最终确认新增主线多窗口冲突检测，保留自动回滚兜底。',
+          lastTurn: { state: 'settled', at: 50_000, outcome: 'success' }
+        }
+      ]
+    }
+
+    cli.readChatHistory = async () => {
+      if (round === 1) {
+        return {
+          messages: [{ role: 'assistant', text: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。' }],
+          limited: false
+        }
+      }
+      if (round === 2) {
+        return {
+          messages: [
+            { role: 'assistant', text: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。' },
+            { role: 'assistant', text: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。' }
+          ],
+          limited: false
+        }
+      }
+      if (round === 3) {
+        return {
+          messages: [
+            { role: 'assistant', text: '补充敲定：同步关闭关联的 Issue #2，把零侵入长方案纳入下个小版本。' }
+          ],
+          limited: false
+        }
+      }
+      if (round === 4) {
+        return {
+          messages: [
+            { role: 'user', text: '继续执行吧' },
+            { role: 'assistant', text: '🚀 **已派出**：按你拍板的方案在独立分支开发，完成后回来汇报。' }
+          ],
+          limited: false
+        }
+      }
+      return {
+        messages: [
+          { role: 'assistant', text: '最终确认新增主线多窗口冲突检测，保留自动回滚兜底。' }
+        ],
+        limited: false
+      }
+    }
+
+    const ai = createAiAssist({
+      invokeModelDetailed: async () =>
+        aiMode === 'unauthenticated'
+          ? {
+              text: null,
+              failureKind: 'unauthenticated',
+              failureReason: '本机 Claude CLI 未登录，已自动切换本地结构化抽取'
+            }
+          : {
+              text: null,
+              failureKind: 'timeout',
+              failureReason: '本机静默 AI 提炼超时（超过 30s）'
+            }
+    })
+
+    let tree = createTree({
+      id: 'tree_auto_fix',
+      title: '自动提炼失败根因回归测试',
+      rootBotName: '技术主管',
+      rootChatId: '00000000-0000-4000-8000-000000000001',
+      now: 1_000
+    })
+    const added = addChildNode(tree, tree.rootId, {
+      id: 'n_pr',
+      role: 'decision',
+      title: 'PR 评估追踪',
+      now: 1_100
+    })
+    tree = markNodeDispatched(added.tree, 'n_pr', {
+      botName: '技术主管',
+      chatId: 'cccc1111-1111-4111-8111-111111111111',
+      dispatchedAt: 1_200
+    })
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            ai,
+            now: () => 60_000,
+            backgroundSync: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // Round 1 (empty conclusion, AI fails): falls back to local heuristic -> idle
+      round = 1
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s1 = await worker.request('mindtree.loadState')
+      const n1 = s1.trees[0].nodes['n_pr']
+      assert.equal(n1.distillMeta?.status, 'idle')
+      assert.match(n1.conclusion, /PR #3/)
+      assert.equal(n1.conclusion, n1.distillMeta?.lastAutoText)
+
+      // Round 2 (ORIGINAL BUG REPRO): node already has auto-distilled conclusion (`isUserEdited=false`),
+      // follow-up finishes while AI fails -> MUST fall back to unified incremental heuristic, NOT `status='error'`!
+      round = 2
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s2 = await worker.request('mindtree.loadState')
+      const n2 = s2.trees[0].nodes['n_pr']
+      assert.equal(n2.distillMeta?.status, 'idle', '未手改节点续聊完结时 AI 不可用应走本地增量兜底而非报自动提炼失败')
+      assert.equal(n2.distillMeta?.errorMessage, undefined)
+      assert.match(n2.conclusion, /关闭 PR #3/)
+      assert.equal(n2.conclusion, n2.distillMeta?.lastAutoText)
+
+      // User manually edits conclusion (`isUserEdited=true`)
+      const editedTree = s2.trees[0]
+      editedTree.nodes['n_pr'].conclusion = '主人手写保留：先观察社区反馈再统一收口。'
+      await worker.request('mindtree.saveState', { trees: [editedTree], prefs: s2.prefs })
+
+      // Round 3 (`isUserEdited=true` + host Claude CLI unauthenticated):
+      // switches to local heuristic & stages `pendingAutoConclusion`, NEVER overwriting user text and NOT flashing error
+      round = 3
+      aiMode = 'unauthenticated'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s3 = await worker.request('mindtree.loadState')
+      const n3 = s3.trees[0].nodes['n_pr']
+      assert.equal(n3.conclusion, '主人手写保留：先观察社区反馈再统一收口。', '必须严格保护主人手写结论')
+      assert.equal(n3.distillMeta?.status, 'idle')
+      assert.equal(n3.distillMeta?.errorMessage, undefined)
+      assert.match(n3.distillMeta?.pendingAutoConclusion ?? '', /Issue #2/)
+
+      // Round 4 (`isUserEdited=true` + pure process-receipt turn):
+      // settles cleanly to `idle` without overwriting user text and without flashing error
+      round = 4
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s4 = await worker.request('mindtree.loadState')
+      const n4 = s4.trees[0].nodes['n_pr']
+      assert.equal(n4.conclusion, '主人手写保留：先观察社区反馈再统一收口。')
+      assert.equal(n4.distillMeta?.status, 'idle', '纯过程播报不应误报为自动提炼失败')
+      assert.equal(n4.distillMeta?.errorMessage, undefined)
+
+      // Round 5 (`isUserEdited=true` + genuine runtime AI timeout):
+      // preserves user text AND truthfully surfaces `status='error'` with clear timeout reason
+      round = 5
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s5 = await worker.request('mindtree.loadState')
+      const n5 = s5.trees[0].nodes['n_pr']
+      assert.equal(n5.conclusion, '主人手写保留：先观察社区反馈再统一收口。', 'AI 超时绝不能覆盖主人手写结论')
+      assert.equal(n5.distillMeta?.status, 'error', '手改节点遇到真实 AI 超时仍应如实暴露错误状态')
+      assert.match(n5.distillMeta?.errorMessage ?? '', /超时/)
+    } finally {
+      await worker.deactivate()
+    }
+  })
 })

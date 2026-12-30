@@ -4,8 +4,8 @@ import { assert, describe, test } from 'orca/testing'
 import { addChildNode, createTree, decideNode } from '../core/tree.ts'
 import { adoptPlanSuggestions, buildMainExecutionPayload, parsePlanSuggestions, saveMainPlan } from '../core/mainPlan.ts'
 
-function harness(treeId: string) {
-  let tree = createTree({ id: treeId, title: '主线 UI', rootBotName: '主线Bot', rootChatId: 'root-chat' })
+function harness(treeId: string, project = false) {
+  let tree = createTree({ id: treeId, title: '主线 UI', rootBotName: project ? '' : '主线Bot', rootChatId: 'root-chat', rootSessionKind: project ? 'project' : 'bot', ...(project ? { rootProjectSession: { worktreeId: 'repo::workspace', repoName: '项目仓库', workspaceName: '项目分支' } } : {}) })
   tree = addChildNode(tree, tree.rootId, { id: 'choice', role: 'decision', title: '认证' }).tree
   tree = decideNode(tree, 'choice', '采用标准接口。')
   class Element {
@@ -47,6 +47,22 @@ function harness(treeId: string) {
 }
 
 describe('主线宽屏双栏弹窗实际接线（本地模拟 DOM）', () => {
+  test('项目主线执行弹窗无 Bot 仍能预览，打开原窗时传项目会话类型', async () => {
+    const h = harness('ui-project', true)
+    h.openExecution()
+    await h.flush()
+    assert.equal(h.input('目标主线项目会话').disabled, true)
+    assert.ok(h.input('目标主线项目会话').options[0].textContent.includes('项目分支'))
+    assert.equal(h.find('确认发回主线执行').disabled, false)
+    assert.equal(h.requests.filter((request) => request.path === '/api/bots').length, 0)
+    await h.find('确认发回主线执行').fire()
+    await h.find('↗ 打开主线原窗').fire()
+    assert.equal(h.requests.find((request) => request.path === '/api/chats/open')!.body.sessionKind, 'project')
+    const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+    assert.ok(html.includes('id="btn-insp-merge-trunk"'))
+    assert.ok(html.includes('id="insp-main-plan"'))
+    assert.ok(html.indexOf('id="btn-insp-merge-trunk"') < html.indexOf('id="insp-main-plan"'), '合回主干保留在会话卡，工作台独立并列')
+  })
   test('抽屉只有紧凑入口，正文、摘要和安全预览都在独立宽弹窗', async () => {
     const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
     const workbench = html.slice(html.indexOf('<section id="insp-main-plan"'), html.indexOf('<!-- Queue / Relay'))
