@@ -69,6 +69,8 @@ export interface DistillConclusionInput {
   enableAi: boolean
   /** Defaults to true; callers may disable fallback to protect existing hand-edited or chat-only conclusions. */
   allowHeuristicFallback?: boolean
+  /** Complete request of a run with selected sources. Nothing is added to it. */
+  prompt?: string
 }
 
 export interface AiAssist {
@@ -646,7 +648,7 @@ export function createAiAssist(options?: {
     let aiFailureReason: string | undefined
 
     if (params.enableAi && hasInput) {
-      const prompt = buildDistillPrompt({
+      const prompt = params.prompt ?? buildDistillPrompt({
         nodeTitle: params.nodeTitle,
         nodePrompt: params.nodePrompt,
         lastSaid: cleanedLastSaid,

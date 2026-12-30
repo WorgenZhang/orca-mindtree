@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { readPlanHistory } from './history.ts'
+import { readChatRecord, readPlanHistory } from './history.ts'
 import { splitHistory } from './core/rebuild.ts'
 
 if (existsSync('/usr/bin/sqlite3'))
@@ -90,9 +90,18 @@ if (existsSync('/usr/bin/sqlite3'))
       assert.equal(history.messages.at(-1)?.text, long + '尾')
       assert.ok(history.gaps.includes('有已移除轮次'))
       assert.ok(splitHistory(history).length > 1)
+      const record = await readChatRecord(id, db)
+      assert.equal(new Set(record.lines.map((l) => l.id)).size, record.lines.length)
+      assert.deepEqual(record.removedAt, [1008])
+      assert.equal(record.lines.filter((l) => l.nontext).length, 1)
+      assert.ok(!record.cleared && !record.imported)
       await assert.rejects(readPlanHistory(id.slice(-8), db), /完整/)
       execFileSync('/usr/bin/sqlite3', [db, 'UPDATE journal_items SET context_clear=1,hidden=1 WHERE sequence=3'])
       assert.equal((await readPlanHistory(id, db)).messages[0].text, '消息0')
+      assert.equal((await readChatRecord(id, db)).clearedAt, 1003)
+      // 存在但没有可见消息的窗是空，不是读失败。
+      execFileSync('/usr/bin/sqlite3', [db, `UPDATE journal_items SET hidden=1 WHERE session_id='${other}'`])
+      assert.deepEqual((await readChatRecord(other, db)).lines, [])
       execFileSync('/usr/bin/sqlite3', [
         db,
         `INSERT INTO agent_session_store_meta VALUES ('journal.forgotten-chat:${id}')`

@@ -32,6 +32,13 @@ export interface NodeDistillMeta {
   pendingAutoConclusion?: string
   pendingSourceVersion?: string
   pendingSubtreeSourceVersion?: string
+  // Text and run the candidate was produced for. Only set for runs with selected sources.
+  pendingBase?: string
+  pendingRunId?: string
+  // Identity of this very candidate. Adoption must name the one the user looked at.
+  pendingId?: string
+  // Known gaps of the reply it was distilled from. Adoption needs explicit consent.
+  pendingGaps?: string[]
   status?: DistillStatus
   updatedAt?: number
   errorMessage?: string
@@ -65,6 +72,8 @@ export interface MindNode {
   prompt?: string
   optionSplit?: boolean
   conclusion: string
+  // Counts edits of this node, so an old snapshot can be told from a new edit.
+  rev?: number
   rejectReason: string
   botName?: string
   botId?: string
@@ -80,10 +89,21 @@ export interface MindNode {
   dispatchHistory?: DispatchHistoryEntry[]
   dispatchRefNodeIds?: string[]
   distillMeta?: NodeDistillMeta
+  // Latest dispatch that used selected sources. Its results need explicit adoption.
+  contextRunId?: string
+  // The bound chat holds material of earlier runs up to this time. Later unsourced
+  // distillation starts here.
+  contextFence?: number
+  // Last message before that point. Survives equal timestamps.
+  contextFenceAfter?: string
+  // Adopted runs, oldest first. Details live in the tree's context store.
+  evidenceIds?: string[]
   queueMeta?: NodeQueueMeta
   createdAt: number
   updatedAt: number
   childrenOrder: string[]
+  // Set by the server. See core/sync.ts.
+  stamp?: unknown
 }
 
 export interface MergeRecord {
@@ -105,6 +125,7 @@ export interface MindTree {
   merges: MergeRecord[]
   createdAt: number
   updatedAt: number
+  stamp?: unknown
 }
 
 export interface UserPrefs {
@@ -157,6 +178,7 @@ export interface MindTreeSettings {
 
 export interface StoredMindTreeState {
   version: 1
+  sync?: unknown
   trees: MindTree[]
   prefs: UserPrefs
 }

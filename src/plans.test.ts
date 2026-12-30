@@ -384,7 +384,9 @@ describe('主线方案正文', () => {
       worker = await mount()
       await assert.rejects(handle.ensureServerRunning(), /synthetic/)
       assert.deepEqual(await read(), { doc: { revision: 1, markdown } })
-      assert.deepEqual((await worker.request('mindtree.loadState')).trees[0], tree)
+      // Every field as before. Loads add version stamps on top.
+      const plain = JSON.parse(JSON.stringify((await worker.request('mindtree.loadState')).trees[0], (k, v) => (k === 'stamp' ? undefined : v)))
+      assert.deepEqual(plain, tree)
       await assert.rejects(backend.plan!({ ...base, action: 'read', rootId: 'wrong' }), /主线/)
       await worker.request('mindtree.saveState', {
         trees: [],
@@ -392,7 +394,9 @@ describe('主线方案正文', () => {
         removedTree: { id: tree.id, rootId: tree.rootId, createdAt: tree.createdAt }
       })
       await worker.request('mindtree.saveState', { trees: stale.trees, prefs: stale.prefs })
-      assert.deepEqual(await read(), { doc: { revision: 0, markdown: '' } })
+      // The deleted tree stays gone, and its text with it.
+      assert.deepEqual((await worker.request('mindtree.loadState')).trees, [])
+      await assert.rejects(read(), /主线已移除/)
     } finally {
       await worker.deactivate()
     }

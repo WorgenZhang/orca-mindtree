@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { readPlanHistory, type PlanHistory } from './history.ts'
+import { readChatRecord, readChatRecords, readPlanHistory, type PlanHistory } from './history.ts'
+import type { ChatRecord } from './core/context.ts'
 import { PLAN_MARKER, PLAN_SUBJECT } from './core/plan.ts'
 import { sanitizeChatHistoryMessage } from './core/distill.ts'
 import {
@@ -138,6 +139,12 @@ export interface CloseChatResult {
   reason?: string
 }
 
+/**
+ * Runs right before each CLI send. Throwing there sends nothing. A returned function is
+ * called in the same tick as the send, after everything asynchronous is over.
+ */
+export type BeforeSend = () => Promise<void | (() => void)>
+
 export interface OrcaCli {
   listBots(): Promise<BotInfo[]>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
@@ -145,20 +152,29 @@ export interface OrcaCli {
   listAutomations?(): Promise<ChatAutomationInfo[]>
   listWaitingBotItems?(botName: string): Promise<WaitingBotItemInfo[]>
   readPlanHistory?(id: string): Promise<PlanHistory>
+  readChatRecord?(id: string): Promise<ChatRecord>
+  // All chats as of one instant.
+  readChatRecords?(ids: readonly string[]): Promise<ChatRecord[]>
   readPlanAnswer?(chatId: string, messageId: string): Promise<string | undefined>
-  sendPlanChat?(bot: string, subject: string, body: string, beforeSend: () => Promise<void>): Promise<{ chatId: string; messageId?: string }>
+  sendPlanChat?(bot: string, subject: string, body: string, beforeSend: BeforeSend): Promise<{ chatId: string; messageId?: string }>
   readChatHistory?(
     chatId: string,
     options?: { limit?: number; maxChars?: number; verbatim?: boolean }
   ): Promise<ChatHistoryResult>
   openChat(botName: string, chatId: string, focus?: boolean): Promise<void>
   closeChat(botName: string, chatId: string): Promise<CloseChatResult>
-  sendToNewChat(botName: string, subject: string, body: string): Promise<SendNewChatResult>
+  sendToNewChat(
+    botName: string,
+    subject: string,
+    body: string,
+    beforeSend?: BeforeSend
+  ): Promise<SendNewChatResult>
   sendToExistingChat(
     botName: string,
     chatId: string,
     subject: string,
-    body: string
+    body: string,
+    beforeSend?: BeforeSend
   ): Promise<{ raw: unknown }>
   getActiveWorktree(): Promise<ActiveWorktreeInfo | null>
   listWorktrees?(options?: { environment?: string }): Promise<ActiveWorktreeInfo[]>
@@ -1129,13 +1145,14 @@ export function createOrcaCli(options?: {
   }
 
   // Only an exact, unique new chat may supply a plan. Never guess by recency.
-  async function sendPlanChat(bot: string, subject: string, body: string, beforeSend: () => Promise<void>) {
+  async function sendPlanChat(bot: string, subject: string, body: string, beforeSend: BeforeSend) {
     const before = new Set((await listChats(bot, true)).map(chat => chat.id))
     // A managed Orca agent already has a verified caller. Standalone plugin workers
     // use the same plugin sender as the existing branch dispatch path.
     const sender = process.env.ORCA_AGENT_SESSION_ID ? [] : ['--from', senderHandle]
     const receipt = await withTempBodyFile(body, async file => {
-      await beforeSend()
+      const confirm = await beforeSend()
+      confirm?.()
       return callOrcaJson([
         'orchestration', 'send', ...sender, '--to', 'bot:' + bot,
         '--chat', 'new', '--type', 'question', '--subject', subject,
@@ -1154,7 +1171,8 @@ export function createOrcaCli(options?: {
   async function sendToNewChat(
     botName: string,
     subject: string,
-    body: string
+    body: string,
+    beforeSend?: BeforeSend
   ): Promise<SendNewChatResult> {
     const cleanSubject = sanitizeSubject(subject)
     const beforeTs = Date.now()
@@ -1166,8 +1184,10 @@ export function createOrcaCli(options?: {
       // Proceed even if pre-snapshot fails; receipt may directly include chatId
     }
 
-    const receipt = await withTempBodyFile(body, async (bodyFile) =>
-      callOrcaJson([
+    const receipt = await withTempBodyFile(body, async (bodyFile) => {
+      const confirm = await beforeSend?.()
+      confirm?.()
+      return callOrcaJson([
         'orchestration',
         'send',
         '--from',
@@ -1185,7 +1205,7 @@ export function createOrcaCli(options?: {
         '--json',
         '--full'
       ])
-    )
+    })
 
     let chatId = extractChatIdFromSendReceipt(receipt)
     let chatTitle = cleanSubject
@@ -1255,7 +1275,8 @@ export function createOrcaCli(options?: {
     botName: string,
     chatId: string,
     subject: string,
-    body: string
+    body: string,
+    beforeSend?: BeforeSend
   ): Promise<{ raw: unknown }> {
     if (!isValidChatId(chatId)) {
       throw new Error(`无效的聊窗 ID（${chatId}），无法向该聊窗发送消息。`)
@@ -1274,8 +1295,10 @@ export function createOrcaCli(options?: {
     }
 
     const sendOnce = () =>
-      withTempBodyFile(body, async (bodyFile) =>
-        callOrcaJson([
+      withTempBodyFile(body, async (bodyFile) => {
+        const confirm = await beforeSend?.()
+        confirm?.()
+        return callOrcaJson([
           'orchestration',
           'send',
           '--from',
@@ -1293,7 +1316,7 @@ export function createOrcaCli(options?: {
           '--json',
           '--full'
         ])
-      )
+      })
 
     try {
       const raw = await sendOnce()
@@ -1562,6 +1585,8 @@ export function createOrcaCli(options?: {
     sendPlanChat,
     readPlanAnswer,
     readPlanHistory,
+    readChatRecord,
+    readChatRecords,
     openChat,
     closeChat,
     sendToNewChat,

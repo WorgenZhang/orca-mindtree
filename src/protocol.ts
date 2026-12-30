@@ -18,6 +18,8 @@ export interface DispatchNodeResult {
   healed?: boolean
   dispatchCount?: number
   unlockedAncestorIds?: string[]
+  // Sent, but cancelled or outdated before the node was written.
+  cancelled?: string
   error?: string
 }
 
@@ -33,10 +35,28 @@ declare module 'orca' {
     'mindtree.saveState': {
       input: {
         removedTree?: Pick<MindTree, 'id' | 'rootId' | 'createdAt'>
+        // As loaded, with stamps, then edited. Omitting a tree does not delete it.
         trees: MindTree[]
+        base?: string
         prefs: UserPrefs
       }
-      output: { ok: true }
+      // The state as stored, stamps included. Go on from this.
+      output: { ok: true; trees: MindTree[]; prefs: UserPrefs; base?: string }
+    }
+    // Changes from the sidebar. They are applied to the stored trees, never replace them.
+    'mindtree.editTrees': {
+      input: {
+        create?: MindTree[]
+        // Reference sources of the created tree, stored in the same step.
+        sources?: unknown[]
+        // `from` is the name the user saw.
+        rename?: { treeId: string; title: string; from?: string }
+        // `base` of the state this was decided on.
+        base?: string
+        remove?: Pick<MindTree, 'id' | 'rootId' | 'createdAt'>
+        prefs?: Partial<UserPrefs>
+      }
+      output: { ok: true; base?: string }
     }
     'mindtree.listBots': {
       output: { bots: BotInfo[] }
@@ -84,6 +104,15 @@ declare module 'orca' {
         mode?: 'auto' | 'heuristic'
       }
       output: ExtractParentOptionsResult
+    }
+    // Same picker as the main view. Reads metadata or counts, never sends.
+    'mindtree.draftSources': {
+      input: { action: 'draft' | 'open'; sources?: unknown[]; inspect?: boolean; botId?: string; chatId?: string }
+      output: Record<string, unknown>
+    }
+    'mindtree.attachSources': {
+      input: { tree: MindTree; sources: unknown[] }
+      output: { ok: true }
     }
     'mindtree.dispatchNodes': {
       input: {

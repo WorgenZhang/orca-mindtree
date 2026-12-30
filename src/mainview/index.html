@@ -198,6 +198,12 @@
               <div id="insp-queue-reason" class="mv-queue-banner-reason" hidden></div>
             </div>
 
+            <div id="insp-conflict" class="mv-queue-banner" role="alert" hidden>
+              <div id="insp-conflict-text" class="ctx-error"></div>
+              <div class="mv-muted">你的文字仍留在输入框中，可先复制。</div>
+              <button id="btn-insp-conflict" class="mv-btn mv-btn-subtle mv-btn-xs" type="button">载入最新内容</button>
+            </div>
+
             <!-- Title & Role -->
             <div class="mv-field">
               <label for="insp-title" class="mv-label">节点标题</label>
@@ -252,6 +258,7 @@
                   </div>
                   <div id="plan-source" class="mv-muted"></div>
                   <button type="button" id="plan-check" class="mv-btn mv-btn-subtle mv-btn-sm" hidden>重新读取这次回复</button>
+                  <button type="button" id="plan-retry" class="mv-btn mv-btn-subtle mv-btn-sm" hidden>重试当前段</button>
                   <button type="button" id="plan-discard" class="mv-link-btn" hidden>放弃本次提炼</button>
                   <div id="plan-candidate" hidden>
                     <strong>候选内容 · 尚未写入</strong>
@@ -305,7 +312,7 @@
               <div id="core-hint" class="mv-muted" hidden>旧核心记录供查阅，与正文和卡片摘要分开保存。</div>
               <div id="insp-pending-banner" class="mv-pending-banner" hidden>
                 <div class="mv-pending-banner-head">
-                  <span class="mv-pending-banner-title">✨ 已自动提炼出更新版核心记录</span>
+                  <span id="insp-pending-title" class="mv-pending-banner-title">✨ 已自动提炼出更新版核心记录</span>
                   <div class="mv-pending-banner-actions">
                     <button
                       id="btn-insp-pending-accept"
@@ -324,6 +331,10 @@
                   </div>
                 </div>
                 <div id="insp-pending-preview" class="mv-pending-banner-preview"></div>
+                <label id="insp-pending-gaps" class="mv-checkbox-row ctx-error" hidden>
+                  <input type="checkbox" id="chk-pending-gaps" /><span id="insp-pending-gaps-text"></span>
+                </label>
+                <div id="insp-pending-error" class="ctx-error" role="alert"></div>
               </div>
               <textarea
                 id="insp-conclusion"

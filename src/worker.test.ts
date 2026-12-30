@@ -344,7 +344,9 @@ describe('MindTree Worker 端到端请求协议', () => {
     assert.equal(cli.closed.length, 1)
 
     // 8. Lock decision & merge to main twice
-    const decidedTree = decideNode(refRes.tree, c1.node.id, '主通道选 SSE', 9999)
+    // The distilled text changed the node since step 5, so this starts from what is stored now.
+    const current = (await worker.request('mindtree.loadState')).trees[0]
+    const decidedTree = decideNode(current, c1.node.id, '主通道选 SSE', 9999)
     await worker.request('mindtree.saveState', {
       trees: [decidedTree],
       prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: 't1' }
@@ -3884,8 +3886,10 @@ describe('MindTree Worker 端到端请求协议', () => {
         chatId: 'chat-q-main',
         dispatchedAt: 2_000
       })
+      // Added next to the tree already stored. Leaving that one out is not a deletion.
+      const loaded = await worker.request('mindtree.loadState')
       await worker.request('mindtree.saveState', {
-        trees: [errTree],
+        trees: [errTree, ...loaded.trees],
         prefs: {
           viewMode: 'mindmap',
           closeChildChatOnDecide: false,

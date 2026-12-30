@@ -1,7 +1,9 @@
+import type { PluginRequests } from 'orca'
 import type { JsonValue } from 'orca/host'
 import { buildDemoTrees } from './core/sample.ts'
-import { createTree, getSyncableNodes, normalizeTreeRoles, renameTree, searchTrees } from './core/tree.ts'
+import { createTree, getSyncableNodes, normalizeTreeRoles, searchTrees } from './core/tree.ts'
 import { formatReplyPreviewInline } from './mainview/replyPreview.js'
+import { createContextUi } from './mainview/context.js'
 import {
   normalizeUserPrefs,
   type BotChatInfo,
@@ -13,6 +15,8 @@ import {
 import './protocol.ts'
 
 const STORAGE_KEY = 'mindtree.state.v1'
+// Names the stored version this panel shows. New trees are created on top of it.
+let savedBase: string | undefined
 
 interface SidebarState {
   trees: MindTree[]
@@ -173,7 +177,8 @@ async function hydrateFromStorage(): Promise<void> {
   }
 
   if (rawState && typeof rawState === 'object') {
-    const obj = rawState as { trees?: MindTree[]; prefs?: Partial<UserPrefs> }
+    const obj = rawState as { trees?: MindTree[]; prefs?: Partial<UserPrefs>; sync?: { base?: string } }
+    savedBase = obj.sync?.base
     applyLoadedState({
       trees: Array.isArray(obj.trees) ? obj.trees : [],
       prefs: obj.prefs,
@@ -184,31 +189,26 @@ async function hydrateFromStorage(): Promise<void> {
   }
 }
 
-async function persistState(removedTree?: MindTree): Promise<void> {
-  if (state.activeTreeId) {
-    state.prefs.activeTreeId = state.activeTreeId
-  } else {
-    delete state.prefs.activeTreeId
-  }
-  const sortedTrees = [...state.trees].sort((a, b) => b.updatedAt - a.updatedAt)
-  state.trees = sortedTrees
+/**
+ * Send one change. The worker applies it to the stored trees. This panel's own copy may be
+ * old, so it is never written back.
+ */
+async function applyEdit(
+  edit: PluginRequests['mindtree.editTrees']['input'],
+  activeTreeId = state.activeTreeId ?? undefined
+): Promise<void> {
   lastLocalSaveAt = Date.now()
-  const cleanTrees = cleanForIpc(sortedTrees)
-  const cleanPrefs = cleanForIpc(state.prefs)
-
   try {
-    await orca.plugin.request('mindtree.saveState', {
-      trees: cleanTrees,
-      prefs: cleanPrefs,
-      ...(removedTree ? { removedTree: { id: removedTree.id, rootId: removedTree.rootId, createdAt: removedTree.createdAt } } : {})
-    })
-  } catch (error) {
-    if (removedTree) throw error
-    // Fallback to direct storage write (e.g. during static panel checks without worker)
-    await orca.storage.set(
-      STORAGE_KEY,
-      cleanForIpc({ version: 1 as const, trees: cleanTrees, prefs: cleanPrefs }) as unknown as JsonValue
-    )
+    await orca.plugin.request('mindtree.editTrees', cleanForIpc({
+      ...edit,
+      ...(savedBase ? { base: savedBase } : {}),
+      ...(activeTreeId ? { prefs: { activeTreeId } } : {})
+    }))
+    if (activeTreeId) state.activeTreeId = activeTreeId
+  } finally {
+    // Show what is stored, whether the change went in or not.
+    await hydrateFromStorage()
+    render()
   }
 }
 
@@ -470,6 +470,20 @@ function render(): void {
 
 /* ---------------- Modals ---------------- */
 
+// The main view's source picker, with its requests answered over the panel bridge.
+const contextUi = createContextUi({
+  notify: (text, bad) => showToast(text, bad),
+  async api(path, options) {
+    if (path === '/api/bots') return orca.plugin.request('mindtree.listBots')
+    if (path.startsWith('/api/chats?')) {
+      const botName = new URLSearchParams(path.split('?')[1]).get('botName') ?? ''
+      return orca.plugin.request('mindtree.listChats', { botName, includeClosed: true })
+    }
+    const input = cleanForIpc(options!.body) as { action: 'draft' | 'open' }
+    return { result: await orca.plugin.request('mindtree.draftSources', input) }
+  }
+})
+
 function closeModal(): void {
   dom.modalBackdrop.hidden = true
   dom.modalDialog.innerHTML = ''
@@ -532,7 +546,8 @@ async function openNewTreeModal(): Promise<void> {
   titleInput.placeholder = '输入本次要拆解拍板的方案主题…'
   titleField.appendChild(titleInput)
 
-  wrap.append(botField, chatField, titleField)
+  const draft = contextUi.draftPicker()
+  wrap.append(botField, chatField, titleField, draft.element)
 
   let selectedChat: BotChatInfo | null = null
 
@@ -553,6 +568,10 @@ async function openNewTreeModal(): Promise<void> {
       showToast('请先选择一个 Bot', true)
       return
     }
+    if (draft.pending()) {
+      showToast('请先添加或取消正在填写的来源', true)
+      return
+    }
     const created = createTree({
       title,
       rootBotName: botName,
@@ -561,11 +580,16 @@ async function openNewTreeModal(): Promise<void> {
       rootLastSaid: selectedChat?.lastSaid,
       rootLastActivityAt: selectedChat?.lastActivityAt
     })
-    state.trees = [created, ...state.trees]
-    state.activeTreeId = created.id
-    render()
+    btnCreate.disabled = true
+    try {
+      await applyEdit({ create: [created], sources: draft.sources() }, created.id)
+    } catch (error) {
+      // The form stays open with everything the user entered.
+      showToast(`创建失败：${error instanceof Error ? error.message : String(error)}`, true)
+      btnCreate.disabled = false
+      return
+    }
     closeModal()
-    await persistState()
     await openMainView(created.id)
   })
 
@@ -657,11 +681,15 @@ function openRenameTreeModal(tree: MindTree): void {
   const submit = async () => {
     const next = input.value.trim()
     if (!next) return
-    state.trees = state.trees.map((t) => (t.id === tree.id ? renameTree(t, next) : t))
-    render()
-    closeModal()
-    await persistState()
-    showToast('已重命名脉络')
+    btnOk.disabled = true
+    try {
+      await applyEdit({ rename: { treeId: tree.id, title: next, from: tree.title } })
+      closeModal()
+      showToast('已重命名脉络')
+    } catch (error) {
+      btnOk.disabled = false
+      showToast(`重命名失败：${error instanceof Error ? error.message : String(error)}`, true)
+    }
   }
 
   const btnOk = document.createElement('button')
@@ -697,18 +725,12 @@ function openConfirmDeleteTreeModal(tree: MindTree): void {
   btnDel.className = 'mt-btn-sm mt-btn-danger'
   btnDel.textContent = '确认删除'
   btnDel.addEventListener('click', async () => {
-    state.trees = state.trees.filter((t) => t.id !== tree.id)
-    if (state.activeTreeId === tree.id) {
-      state.activeTreeId = state.trees[0]?.id ?? null
-    }
-    render()
     closeModal()
     try {
-      await persistState(tree)
+      const next = state.activeTreeId === tree.id ? state.trees.find((t) => t.id !== tree.id)?.id : state.activeTreeId
+      await applyEdit({ remove: { id: tree.id, rootId: tree.rootId, createdAt: tree.createdAt } }, next ?? undefined)
       showToast('已删除该脉络')
     } catch {
-      await hydrateFromStorage()
-      render()
       showToast('未能确认删除结果，请刷新核对脉络和方案正文。')
     }
   })
@@ -720,11 +742,12 @@ async function handleLoadDemo(): Promise<void> {
   const demos = buildDemoTrees()
   const existingIds = new Set(state.trees.map((t) => t.id))
   const unique = demos.filter((d) => !existingIds.has(d.id))
-  state.trees = [...unique, ...state.trees]
-  state.activeTreeId = unique[0]?.id ?? demos[0].id
-  render()
-  await persistState()
-  showToast('已加载示例脉络，点击任意卡片可在主窗口打开大视图')
+  try {
+    await applyEdit({ create: unique }, unique[0]?.id ?? demos[0].id)
+    showToast('已加载示例脉络，点击任意卡片可在主窗口打开大视图')
+  } catch (error) {
+    showToast(`加载示例失败：${error instanceof Error ? error.message : String(error)}`, true)
+  }
 }
 
 function wireEvents(): void {

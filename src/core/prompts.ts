@@ -270,6 +270,23 @@ interface DispatchLockedItem {
   priority: 1 | 2 | 3 | 4 | 5
 }
 
+/**
+ * Selected reference sources of one dispatch. With it the legacy extras drawn from
+ * the rest of the tree are left out: locked conclusions, sibling options, latest
+ * replies, reference sessions and the root record.
+ */
+export interface DispatchContext {
+  section: string
+  // Saved text of the direct parent, only when the user opted in.
+  parentBody?: string
+}
+
+function parentBodySection(context: DispatchContext, parent: MindNode | undefined): string[] {
+  return context.parentBody
+    ? ['## 🧩 父节点已保存正文（用户选择引用）\n**' + (parent?.title ?? '') + '**\n\n' + context.parentBody]
+    : []
+}
+
 function collectDispatchLockedLines(
   tree: MindTree,
   node: MindNode,
@@ -525,7 +542,8 @@ export function buildDispatchPayload(
   tree: MindTree,
   nodeId: string,
   targetBotName?: string,
-  referenceNodeIds?: readonly string[]
+  referenceNodeIds?: readonly string[],
+  context?: DispatchContext
 ): DispatchPayload {
   const node = tree.nodes[nodeId]
   if (!node) {
@@ -534,7 +552,7 @@ export function buildDispatchPayload(
 
   const root = tree.nodes[tree.rootId]
   const ancestors = getAncestors(tree, nodeId)
-  const lockedLines = collectDispatchLockedLines(tree, node, ancestors)
+  const lockedLines = context ? [] : collectDispatchLockedLines(tree, node, ancestors)
 
   const role = normalizeNodeRole(node.role, { isRoot: node.id === tree.rootId })
   const roleInfo = ROLE_META[role]
@@ -544,7 +562,7 @@ export function buildDispatchPayload(
   // - For option-split children, include non-implement siblings even under root.
   // - For normal non-implement children under a non-root parent, include non-implement siblings.
   const parallelCandidateSiblings: MindNode[] = []
-  if (role !== 'implement' && directParent) {
+  if (!context && role !== 'implement' && directParent) {
     const allowUnderRoot = Boolean(node.optionSplit)
     if (allowUnderRoot || directParent.id !== tree.rootId) {
       const siblingNodes = (directParent.childrenOrder ?? [])
@@ -568,6 +586,7 @@ export function buildDispatchPayload(
   // Undecided non-root direct parent provides pending background context
   let undecidedParentBrief = ''
   if (
+    !context &&
     directParent &&
     directParent.id !== tree.rootId &&
     directParent.status !== 'decided' &&
@@ -589,7 +608,7 @@ export function buildDispatchPayload(
   const isSingleOptionFocus = Boolean(node.optionSplit) && role !== 'implement'
 
   const subject = `[脉络·${roleInfo.shortLabel}] ${node.title}`.slice(0, 90)
-  const rootBackground = extractDispatchRootBackground(tree, root)
+  const rootBackground = context ? '' : extractDispatchRootBackground(tree, root)
 
   const sections: string[] = []
   sections.push(`# 前情提要（来自「脉络 · MindTree」决策树）`)
@@ -614,6 +633,8 @@ export function buildDispatchPayload(
       ].join('\n')
     )
   }
+
+  if (context) sections.push(...parentBodySection(context, directParent))
 
   const lineagePath = [...ancestors.map((a) => a.title), node.title].join(' → ')
   const questionBlock: string[] = [
@@ -641,12 +662,13 @@ export function buildDispatchPayload(
   }
   sections.push(questionBlock.join('\n'))
 
-  const referenceSessions = resolveDispatchReferenceNodes(tree, nodeId, referenceNodeIds)
+  const referenceSessions = context ? [] : resolveDispatchReferenceNodes(tree, nodeId, referenceNodeIds)
   if (referenceSessions.length > 0) {
     sections.push(buildReferenceSessionsSection(referenceSessions))
   }
 
   sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus }))
+  if (context) sections.push(context.section)
 
   return {
     subject,
@@ -659,6 +681,7 @@ export interface FollowUpDispatchOptions {
   referenceNodeIds?: readonly string[]
   followUpInstruction?: string
   dispatchRound?: number
+  context?: DispatchContext
 }
 
 /**
@@ -675,8 +698,9 @@ export function buildFollowUpDispatchPayload(
     throw new Error(`找不到要继续派发的节点: ${nodeId}`)
   }
 
+  const context = options?.context
   const ancestors = getAncestors(tree, nodeId)
-  const lockedLines = collectDispatchLockedLines(tree, node, ancestors)
+  const lockedLines = context ? [] : collectDispatchLockedLines(tree, node, ancestors)
   const role = normalizeNodeRole(node.role, { isRoot: node.id === tree.rootId })
   const roleInfo = ROLE_META[role]
 
@@ -692,20 +716,26 @@ export function buildFollowUpDispatchPayload(
       : Math.max(2, prevCount + 1)
 
   const subject = `[脉络·续派 #${round}] ${node.title}`.slice(0, 90)
-  const referenceSessions = resolveDispatchReferenceNodes(tree, nodeId, options?.referenceNodeIds)
+  const referenceSessions = context
+    ? []
+    : resolveDispatchReferenceNodes(tree, nodeId, options?.referenceNodeIds)
   const cleanInstruction = options?.followUpInstruction?.trim() ?? ''
 
   const sections: string[] = []
   sections.push(
     [
-      `# 🔁 脉络追加派发（第 ${round} 轮 · 继续原会话）`,
-      `基于当前聊窗已有讨论继续推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}），无需重复之前已经讲过的内容。`
+      `# 🔁 脉络追加派发（第 ${round} 轮${context ? '' : ' · 继续原会话'}）`,
+      context
+        ? `请推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}）。本轮依据只有下方选定材料，本聊窗更早的对话不属于本轮材料，请勿引用。`
+        : `基于当前聊窗已有讨论继续推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}），无需重复之前已经讲过的内容。`
     ].join('\n')
   )
 
   const instructionText =
     cleanInstruction ||
-    (referenceSessions.length > 0
+    (context
+      ? '请仅依据下方本次选定的参考上下文，给出当前分叉的结论或改动。'
+      : referenceSessions.length > 0
       ? '请结合下方本次附带的最新参考会话与已锁定定论，补充核查并更新当前分叉的结论或改动。'
       : '请结合当前最新已锁定定论与原会话既有上下文，继续推进并补充当前分叉的结论或改动。')
   sections.push(['## 📝 本轮追加要求', instructionText].join('\n'))
@@ -725,10 +755,13 @@ export function buildFollowUpDispatchPayload(
   sections.push(
     [
       '## ✅ 期望回复方式',
-      '请直接基于原会话已有上下文输出本轮增量分析、改动与验证结果，最后用 **2～3 句大白话** 总结更新后的核心结论。',
+      context
+        ? '请仅依据本轮材料输出分析、改动与验证结果，最后用 **2～3 句大白话** 总结核心结论。'
+        : '请直接基于原会话已有上下文输出本轮增量分析、改动与验证结果，最后用 **2～3 句大白话** 总结更新后的核心结论。',
       '（本任务由「脉络 · MindTree」插件追加投递，请在当前聊窗直接回复即可，无需调用 `orca orchestration reply`。）'
     ].join('\n')
   )
+  if (context) sections.push(...parentBodySection(context, node.parentId ? tree.nodes[node.parentId] : undefined), context.section)
 
   return {
     subject,

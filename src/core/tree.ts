@@ -340,6 +340,10 @@ export function updateNode(
       | 'dispatchHistory'
       | 'dispatchRefNodeIds'
       | 'distillMeta'
+      | 'contextRunId'
+      | 'contextFence'
+      | 'contextFenceAfter'
+      | 'evidenceIds'
       | 'queueMeta'
     >
   >,
@@ -371,6 +375,7 @@ export function updateNode(
     role: nextRole,
     updatedAt: now
   }
+  nextNode.rev = (existing.rev ?? 0) + 1
 
   const shouldClearQueueMeta =
     ('queueMeta' in patch && patch.queueMeta === undefined) ||
@@ -701,6 +706,11 @@ export function markNodeDispatched(
     isFollowUp?: boolean
     followUpInstruction?: string
     dispatchBaselineVersion?: string
+    contextRunId?: string
+    startedAt?: number
+    // The chat holds rounds that must not be read again.
+    fenced?: boolean
+    fenceAfter?: string
   }
 ): MindTree {
   const now = info.dispatchedAt ?? Date.now()
@@ -772,6 +782,10 @@ export function markNodeDispatched(
       dispatchHistory: nextDispatchHistory,
       ...refIdsPatch,
       queueMeta: undefined,
+      ...(info.contextRunId || existing.contextRunId ? { contextRunId: info.contextRunId } : {}),
+      ...(!info.contextRunId && (existing.contextRunId || existing.contextFence || info.fenced)
+        ? { contextFence: info.startedAt ?? now, contextFenceAfter: info.fenceAfter }
+        : {}),
       ...(resetMeta ? { distillMeta: resetMeta } : {})
     },
     now
@@ -851,7 +865,8 @@ export function applyAutoDistillResult(
     return { tree, applied: 'skipped' }
   }
   const now = input.now ?? Date.now()
-  if (!isAutoDistillEligibleNode(tree, node)) {
+  // Text of an unsourced distillation never lands on a node that has moved to a sourced run.
+  if (!isAutoDistillEligibleNode(tree, node) || node.contextRunId) {
     if (node.distillMeta?.status === 'distilling') {
       const nextMeta: NodeDistillMeta = {
         ...node.distillMeta,
@@ -917,6 +932,49 @@ export function applyAutoDistillResult(
   }
 }
 
+/** Take a candidate off the node. With `runId`, only one that belongs to that run. */
+export function clearCandidate(tree: MindTree, nodeId: string, runId?: string, now = Date.now()): MindTree {
+  const node = tree.nodes[nodeId]
+  const meta = node?.distillMeta
+  if (!meta?.pendingAutoConclusion || (runId !== undefined && meta.pendingRunId !== runId)) return tree
+  const {
+    pendingAutoConclusion: _t, pendingSourceVersion: _v, pendingSubtreeSourceVersion: _s,
+    pendingBase: _b, pendingRunId: _r, pendingId: _i, pendingGaps: _g, ...rest
+  } = meta
+  return updateNode(tree, nodeId, { distillMeta: { ...rest, status: 'idle', updatedAt: now } }, now)
+}
+
+/** Stage the result of one sourced run. A result of any other run changes nothing. */
+export function stageRunCandidate(
+  tree: MindTree,
+  nodeId: string,
+  input: { runId: string; conclusion: string; candidateId: string; gaps?: string[]; sourceVersion?: string; now?: number }
+): MindTree {
+  const node = tree.nodes[nodeId]
+  const conclusion = input.conclusion.trim()
+  if (!node || !conclusion || node.contextRunId !== input.runId) return tree
+  const now = input.now ?? Date.now()
+  const { errorMessage: _, pendingGaps: _g, ...meta } = node.distillMeta ?? {}
+  return updateNode(
+    tree,
+    nodeId,
+    {
+      distillMeta: {
+        ...meta,
+        ...(input.sourceVersion ? { sourceVersion: input.sourceVersion, pendingSourceVersion: input.sourceVersion } : {}),
+        pendingAutoConclusion: conclusion,
+        pendingBase: node.conclusion.trim(),
+        pendingRunId: input.runId,
+        pendingId: input.candidateId,
+        ...(input.gaps?.length ? { pendingGaps: input.gaps } : {}),
+        status: 'idle',
+        updatedAt: now
+      }
+    },
+    now
+  )
+}
+
 /**
  * Applies a user-initiated manual distillation ("✨ 提炼定论"): actively overwrites
  * `conclusion`, syncs `lastAutoText`, `sourceVersion` & `subtreeSourceVersion`,
@@ -935,7 +993,7 @@ export function applyManualDistillResult(
 ): MindTree {
   const node = tree.nodes[nodeId]
   const cleanConclusion = input.conclusion.trim()
-  if (!node || !cleanConclusion) return tree
+  if (!node || !cleanConclusion || node.contextRunId) return tree
   const now = input.now ?? Date.now()
   const nextSourceVersion = input.sourceVersion || node.distillMeta?.sourceVersion
   const nextSubtreeVersion =

@@ -638,6 +638,7 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
       lastAutoText: '- 旧版自动提炼',
       pendingAutoConclusion: '- 新一轮自动提炼要点 1\n- 新一轮自动提炼要点 2',
       pendingSourceVersion: 'v1:200',
+      pendingId: 'staged-200',
       status: 'idle'
     }
     const { backend } = createInMemoryBackend([demo])
@@ -656,7 +657,9 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         body: JSON.stringify({
           treeId: demo.id,
           nodeId: 'demo_n_storage',
-          action: 'dismiss'
+          action: 'dismiss',
+          runId: '',
+          candidateId: 'staged-200'
         })
       })
       assert.equal(dismissRes.status, 200)
@@ -675,6 +678,7 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         lastAutoText: '- 旧版自动提炼',
         pendingAutoConclusion: '- 采纳后的新版要点 A\n- 采纳后的新版要点 B',
         pendingSourceVersion: 'v1:300',
+        pendingId: 'staged-300',
         status: 'idle'
       }
       await backend.saveState(curState.trees, curState.prefs)
@@ -685,7 +689,10 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         body: JSON.stringify({
           treeId: demo.id,
           nodeId: 'demo_n_storage',
-          action: 'accept'
+          action: 'accept',
+          runId: '',
+          candidateId: 'staged-300',
+          base: '- 主人手改的核心记录'
         })
       })
       assert.equal(acceptRes.status, 200)
@@ -1046,6 +1053,7 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         lastAutoText: '1. 结论：旧版主线定论。',
         pendingAutoConclusion: '1. 结论：子树级联重炼出的新版主线定论。',
         pendingSubtreeSourceVersion: 'st1:2:abc',
+        pendingId: 'staged-root',
         status: 'idle'
       }
       await backend.saveState(stateBeforeRootPending.trees, stateBeforeRootPending.prefs)
@@ -1053,7 +1061,10 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
       const acceptRootRes = await fetch(`${server.baseUrl}/api/nodes/pending-conclusion`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ treeId: tree.id, nodeId: tree.rootId, action: 'accept' })
+        body: JSON.stringify({
+          treeId: tree.id, nodeId: tree.rootId, action: 'accept',
+          runId: '', candidateId: 'staged-root', base: '1. 结论：主人手改主线定论。'
+        })
       })
       assert.equal(acceptRootRes.status, 200)
       const acceptRootJson = (await acceptRootRes.json()) as {
@@ -1492,7 +1503,9 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
           await fetch(`${server.baseUrl}/api/nodes/decide`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ treeId: tree.id, nodeId: parent.id, conclusion: '中层重新定案' })
+            body: JSON.stringify({
+              treeId: tree.id, nodeId: parent.id, conclusion: '中层重新定案', base: { conclusion: '中层原有草稿' }
+            })
           })
         ).status,
         200
@@ -1502,7 +1515,9 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
           await fetch(`${server.baseUrl}/api/nodes/decide`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ treeId: tree.id, nodeId: grand.id, conclusion: '顶层重新定案' })
+            body: JSON.stringify({
+              treeId: tree.id, nodeId: grand.id, conclusion: '顶层重新定案', base: { conclusion: '顶层已定论' }
+            })
           })
         ).status,
         200

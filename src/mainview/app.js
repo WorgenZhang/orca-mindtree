@@ -2049,34 +2049,69 @@ function applyServerState(payload, opts = {}) {
   ensurePollingState()
 }
 
+// Text the open node's fields were last filled with. An edit is sent together with it, so
+// the server can refuse one made on text that has changed since.
+const shown = { key: '' }
+// Set when such an edit was refused. The user's text then stays until they load the new one.
+let editConflict = null
+const nodeKey = (treeId, nodeId) => treeId + '\n' + nodeId
+function showField(el, field, value, key) {
+  if (editConflict?.key === key && field in editConflict.patch) return
+  if (document.activeElement === el && shown.key === key) return
+  if (el.value !== value) el.value = value
+  shown[field] = value
+}
+let patchInFlight = Promise.resolve()
+
+/** Resolves to false if the edit was refused or failed. */
 async function flushPendingNodePatch() {
   if (nodePatchTimer !== null) {
     window.clearTimeout(nodePatchTimer)
     nodePatchTimer = null
   }
-  if (!pendingNodePatch) return
-  const { treeId, nodeId, patch } = pendingNodePatch
+  if (!pendingNodePatch) return patchInFlight
+  const edit = pendingNodePatch
   pendingNodePatch = null
+  // One at a time: each edit builds on the text the one before it saved.
+  patchInFlight = patchInFlight.then(() => sendNodePatch(edit))
+  return patchInFlight
+}
+async function sendNodePatch({ treeId, nodeId, patch, base }) {
+  const key = nodeKey(treeId, nodeId)
   try {
     const res = await apiRequest('/api/nodes/update', {
-      body: { treeId, nodeId, patch }
+      body: { treeId, nodeId, patch, base }
     })
     applyServerState(res.state)
+    return true
   } catch (err) {
+    if (err.code === 'CONFLICT') {
+      editConflict = { key, patch: { ...editConflict?.patch, ...patch }, message: err.message }
+      const tree = getActiveTree()
+      if (tree) renderInspector(tree)
+    } else if (shown.key === key) Object.assign(shown, base)
     showToast(`自动保存失败：${err.message}`, true)
+    return false
   }
 }
 
 function queueNodePatch(treeId, nodeId, patch) {
+  const base = {}
+  for (const [field, value] of Object.entries(patch)) {
+    if (!pendingNodePatch || pendingNodePatch.nodeId !== nodeId || !(field in pendingNodePatch.base)) base[field] = shown[field]
+    // The next edit continues from this one.
+    if (editConflict?.key !== nodeKey(treeId, nodeId)) shown[field] = value
+  }
   if (
     pendingNodePatch &&
     pendingNodePatch.treeId === treeId &&
     pendingNodePatch.nodeId === nodeId
   ) {
     pendingNodePatch.patch = { ...pendingNodePatch.patch, ...patch }
+    pendingNodePatch.base = { ...base, ...pendingNodePatch.base }
   } else {
     if (pendingNodePatch) void flushPendingNodePatch()
-    pendingNodePatch = { treeId, nodeId, patch: { ...patch } }
+    pendingNodePatch = { treeId, nodeId, patch: { ...patch }, base }
   }
   if (nodePatchTimer !== null) window.clearTimeout(nodePatchTimer)
   nodePatchTimer = window.setTimeout(() => {
@@ -3340,6 +3375,31 @@ async function handleResetNodeStatus(tree, nodeId) {
   }
 }
 
+let contextUi = null
+let ctx = null
+async function wireContext() {
+  const { createContextUi } = await import('./context.js')
+  contextUi = createContextUi({ api: apiRequest, notify: (text, bad) => showToast(text, bad) })
+  ctx = contextUi.panel({
+    rootBusy: () => Boolean(visiblePlan?.busy),
+    // The saved choice changed: whatever ran before is no longer valid.
+    rootInvalidate: () => { if (visiblePlan) { cancelPreview(visiblePlan); drawPlan(visiblePlan) } },
+    changed: () => { if (visiblePlan) drawPlan(visiblePlan) },
+    refresh: () => void apiRequest('/api/state').then(applyServerState, () => {})
+  })
+  ctx.opened()
+}
+function showContext(tree, node) {
+  if (tree) {
+    // Above the run controls of the main line, below the task text of a branch.
+    const isRoot = node.id === tree.rootId
+    const anchor = isRoot ? planEl('tools') : dom.inspPromptWrap.nextElementSibling
+    if (anchor !== ctx.element && (isRoot ? ctx.element.parentNode?.id !== 'plan' : ctx.element.parentNode?.id === 'plan' || !ctx.element.parentNode))
+      anchor.before(ctx.element)
+  }
+  ctx.show(tree, node)
+}
+
 // Each root has its own draft. SSE tree updates never replace this editor.
 const cardSummaries = new Map()
 function planIdentity(tree) { return JSON.stringify([tree.id, tree.rootId, tree.createdAt]) }
@@ -3380,7 +3440,7 @@ function drawChanges(p) {
       drawPlan(p)
     }
     const quote = document.createElement('div')
-    quote.textContent = '依据 · ' + row.ref + ' ' + ({ U: '用户', A: '助手', D: '已保存正文' })[row.ref[0]] + '「' + row.quote + '」'
+    quote.textContent = '依据 · ' + row.ref + ' ' + ({ U: '用户', A: '助手', D: '已保存正文' })[row.ref.replace(/^S\d+-/, '')[0]] + '「' + row.quote + '」'
     const drop = document.createElement('button')
     drop.className = 'mv-link-btn'
     drop.textContent = '放弃此项'
@@ -3434,6 +3494,7 @@ function drawPlan(p) {
   bot.value = p.botId
   bot.disabled = busy
   const first = !p.doc?.markdown.trim()
+  const sourced = ctx.rootRun()
   const o = p.origin
   const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
   planEl('owner').textContent = '来源 · ' + (p.owner || '未绑定') + (p.chatId ? ' · ' + p.chatId.slice(-8) : '')
@@ -3444,16 +3505,18 @@ function drawPlan(p) {
   planEl('title').title = planEl('full').textContent = o?.title || ''
   planEl('range').textContent = o ? date(o.start) + ' 至 ' + date(o.end) + ' · ' + o.count + ' 条文字 · ' +
     (o.gaps.join('、') || '本地可见文字完整') + (first && o.segments > 1 ? ' · 分 ' + o.segments + ' 段后汇总' : '') : p.originError || (p.hasChat ? '核对范围会只读本机 Orca 会话数据库，不发送消息。' : '')
-  planEl('option').hidden = first
+  planEl('binding').hidden = !!sourced
+  planEl('option').hidden = first || !!sourced
   planEl('chat').disabled = busy || !p.hasChat
   planEl('chat').checked = p.withChat
-  planEl('notice').textContent = (first ? '首次将标题和本机可读原窗文字按顺序发送，长历史会新建多个独立聊窗后汇总。' : '增量建议需勾选近期消息，同时发送标题和已保存正文。生成摘要只发已保存正文。') +
+  planEl('notice').textContent = (sourced ? '仅发送标题、' + (first ? '' : '已保存正文和') + '「参考上下文」中 ' + sourced.count + ' 个来源的所选消息。' : first ? '首次将标题和本机可读原窗文字按顺序发送，长历史会新建多个独立聊窗后汇总。' : '增量建议需勾选近期消息，同时发送标题和已保存正文。生成摘要只发已保存正文。') +
     '所选 Bot 可能使用云端并保留会话。采纳后才写入。'
   planEl('summaryOnly').hidden = first
-  planEl('prepare').disabled = busy || !p.doc || dirty || !p.botId || p.inspecting || (first ? !o : !p.withChat || !p.hasChat)
+  planEl('prepare').disabled = busy || !p.doc || dirty || !p.botId || p.inspecting || (sourced ? !sourced.ready : first ? !o : !p.withChat || !p.hasChat)
   planEl('prepare').textContent = dirty ? '请先保存修改' : busy && preview ? '提炼中…' : first ? '生成完整正文' : '生成增量建议'
   planEl('source').textContent = (preview?.source || '') + (preview?.chatId ? ' · 提炼会话 ' + preview.chatId.slice(-8) : '')
   planEl('check').hidden = !preview?.chatId || !!preview?.candidate || busy
+  planEl('retry').hidden = !preview?.retry || busy
   drawChanges(p)
   planEl('preview').inert = busy
   const count = selectedChanges(preview).length
@@ -3478,8 +3541,9 @@ async function planAction(p, action) {
   if (action === 'adopt' && !selectedChanges(preview).length) return
   p.error = false
   p.busy = action
+  if (preview) preview.retry = false
   p.message = ({ read: '正在读取正文…', save: '正在保存…', prepare: '正在本机整理材料…', summaryOnly: '正在整理正文…',
-    send: '正在新建独立聊窗…', result: '正在读取回复…', adopt: '正在核对版本与材料…' })[action]
+    send: '正在新建独立聊窗…', retry: '正在重发当前段…', result: '正在读取回复…', adopt: '正在核对版本与材料…' })[action]
   drawPlan(p)
   try {
     if (action === 'read' || action === 'save' || action === 'adopt') {
@@ -3492,12 +3556,14 @@ async function planAction(p, action) {
       if (visiblePlan === p) render()
       p.preview = null
       p.origin = null
+      ctx.reload()
       p.message = action === 'read' ? '' : '已保存修改'
     } else {
-      if (action !== 'result') {
+      if (action === 'retry') Object.assign(preview, await planRequest(p, 'retry', { request: preview.request }))
+      else if (action !== 'result') {
         cancelPreview(p)
         preview = null
-        const result = await planRequest(p, 'prepare', { historyHash: p.origin?.hash, botId: p.botId, summaryOnly: action === 'summaryOnly', withChat: action === 'prepare' && p.withChat })
+        const result = await planRequest(p, 'prepare', { historyHash: p.origin?.hash, botId: p.botId, summaryOnly: action === 'summaryOnly', withChat: action === 'prepare' && p.withChat, ...(action === 'prepare' ? ctx.rootRun()?.fields : {}) })
         if (binding !== p.binding || dirtyPlan(p) || visiblePlan !== p ||
             !window.confirm(result.source + '\n所选 Bot 可能使用云端并保留消息。确认发送上述材料？')) {
           await planRequest(p, 'cancel', { request: result.request })
@@ -3534,8 +3600,10 @@ async function planAction(p, action) {
     }
   } catch (error) {
     if (preview && p.preview !== preview) return
+    if (preview) preview.retry = error.code === 'RETRY'
+    if (error.code === 'PARTIAL') ctx.needPartial()
     p.error = true
-    p.message = error.message + (p.busy === 'send' ? ' 请先核对独立聊窗，避免重复发送。' : '')
+    p.message = error.message + (p.busy === 'send' && error.code !== 'RETRY' && !preview?.chatId && error.code !== 'STALE' ? ' 请先核对独立聊窗，避免重复发送。' : '')
   } finally {
     p.busy = ''
     drawPlan(p)
@@ -3645,7 +3713,7 @@ function wirePlan() {
   planEl('reload').onclick = () => {
     if (!dirtyPlan(visiblePlan) || window.confirm('丢弃未保存的修改，加载已保存的正文？')) void planAction(visiblePlan, 'read')
   }
-  for (const [id, action] of Object.entries({ save: 'save', summaryOnly: 'summaryOnly', prepare: 'prepare', check: 'result', adopt: 'adopt' })) {
+  for (const [id, action] of Object.entries({ save: 'save', summaryOnly: 'summaryOnly', prepare: 'prepare', check: 'result', retry: 'retry', adopt: 'adopt' })) {
     planEl(id).onclick = () => void planAction(visiblePlan, action)
   }
   window.addEventListener('beforeunload', event => {
@@ -3658,12 +3726,17 @@ function renderInspector(tree) {
   if (!tree || !node || !state.drawerOpen) {
     closeDecisionMenu()
     showPlan(null)
+    showContext(null)
     dom.inspector.hidden = true
     return
   }
 
   dom.inspector.hidden = false
   const isRoot = node.id === tree.rootId || node.role === 'root'
+  const key = nodeKey(tree.id, node.id)
+  if (editConflict && editConflict.key !== key) editConflict = null
+  document.getElementById('insp-conflict').hidden = !editConflict
+  document.getElementById('insp-conflict-text').textContent = editConflict?.message || ''
   const canonicalRole = normalizeRole(node.role, isRoot)
   const roleMeta = ROLE_META[canonicalRole]
   const statusMeta = STATUS_META[node.status] || STATUS_META.todo
@@ -3742,9 +3815,7 @@ function renderInspector(tree) {
     dom.inspQueueReason.textContent = ''
   }
 
-  if (document.activeElement !== dom.inspTitle) {
-    dom.inspTitle.value = node.title
-  }
+  showField(dom.inspTitle, 'title', node.title, key)
   dom.inspRole.value = canonicalRole
   dom.inspRole.disabled = isRoot
 
@@ -3778,15 +3849,14 @@ function renderInspector(tree) {
     }
   }
 
+  showContext(tree, node)
   showPlan(isRoot ? tree : null)
   document.getElementById('core-label').textContent = isRoot ? '旧核心记录' : '定论 / 核心记录'
   dom.inspPromptWrap.hidden = isRoot
   if (!isRoot) {
     dom.inspPrompt.placeholder =
       roleMeta.promptPlaceholder || '补充要查清的问题、方案约束条件，或具体要改动与验证的功能点…'
-    if (document.activeElement !== dom.inspPrompt) {
-      dom.inspPrompt.value = node.prompt || ''
-    }
+    showField(dom.inspPrompt, 'prompt', node.prompt || '', key)
   }
 
   if (node.lastSaid && node.lastSaid.trim()) {
@@ -3804,9 +3874,7 @@ function renderInspector(tree) {
     dom.inspLastSaid.innerHTML = ''
   }
 
-  if (document.activeElement !== dom.inspConclusion) {
-    dom.inspConclusion.value = node.conclusion || ''
-  }
+  showField(dom.inspConclusion, 'conclusion', node.conclusion || '', key)
   syncConclusionMetaUi(dom.inspConclusion.value)
   const distillMeta = node.distillMeta || {}
   const isAutoDistilling = distillMeta.status === 'distilling'
@@ -3829,8 +3897,29 @@ function renderInspector(tree) {
     Boolean(pendingAuto) && node.status !== 'decided' && node.status !== 'rejected'
   dom.inspPendingBanner.hidden = !showPendingBanner
   if (showPendingBanner) {
+    // What the user is looking at. The buttons act on exactly this, even if it is replaced.
+    seenCandidate = {
+      treeId: tree.id, nodeId: node.id,
+      runId: distillMeta.pendingRunId || '', candidateId: distillMeta.pendingId || '',
+      base: shown.conclusion ?? '', gaps: distillMeta.pendingGaps || []
+    }
+    const gapBox = document.getElementById('insp-pending-gaps')
+    const consent = document.getElementById('chk-pending-gaps')
+    if (consent.dataset.id !== seenCandidate.candidateId) consent.checked = false
+    consent.dataset.id = seenCandidate.candidateId
+    gapBox.hidden = !seenCandidate.gaps.length
+    document.getElementById('insp-pending-gaps-text').textContent = '本轮回复有缺口：' + seenCandidate.gaps.join('；') + '。仍然采纳'
+    dom.btnInspPendingAccept.disabled = pendingActionBusy || (seenCandidate.gaps.length > 0 && !consent.checked)
     dom.inspPendingPreview.textContent = pendingAuto
-  }
+    // Results of selected sources are checked again and never overwrite a hand edit.
+    dom.btnInspPendingAccept.textContent = node.contextRunId ? '核验来源并采纳' : '覆盖采用'
+    document.getElementById('insp-pending-title').textContent = node.contextRunId
+      ? '✨ 所选来源的派发结果 · 尚未写入'
+      : '✨ 已自动提炼出更新版核心记录'
+    const failure = document.getElementById('insp-pending-error')
+    if (failure.dataset.id !== seenCandidate.candidateId) failure.textContent = ''
+    failure.dataset.id = seenCandidate.candidateId
+  } else seenCandidate = null
 
   const hasOwnDialogue = hasBoundChat || Boolean(node.lastSaid && node.lastSaid.trim())
   const subtree2B = countEligibleSubtreeConclusionsLocal(tree, node.id)
@@ -3850,10 +3939,9 @@ function renderInspector(tree) {
 
   const showReject = node.status === 'rejected'
   dom.inspRejectWrap.hidden = !showReject
-  if (showReject && document.activeElement !== dom.inspRejectReason) {
-    dom.inspRejectReason.value = node.rejectReason || ''
-  }
+  if (showReject) showField(dom.inspRejectReason, 'rejectReason', node.rejectReason || '', key)
 
+  shown.key = key
   dom.inspDecisionSection.hidden = isRoot
   dom.btnInspDecide.hidden = isRoot
   dom.btnInspReject.hidden = isRoot
@@ -3899,6 +3987,7 @@ function render() {
     dom.mindmapView.hidden = true
     dom.outlineView.hidden = true
     showPlan(null)
+    showContext(null)
     dom.inspector.hidden = true
     return
   }
@@ -4382,11 +4471,13 @@ async function handleDistillConclusion() {
     const hasBoundChat = Boolean(node.chatId && node.botName)
     const hasOwnDialogue = hasBoundChat || Boolean(node.lastSaid && node.lastSaid.trim())
     const hasSubtree2B = countEligibleSubtreeConclusionsLocal(tree, node.id).total > 0
-    if (typeof res.conclusion === 'string' && res.conclusion.trim()) {
-      dom.inspConclusion.value = res.conclusion
+    if (!node.contextRunId && typeof res.conclusion === 'string' && res.conclusion.trim()) {
+      dom.inspConclusion.value = shown.conclusion = res.conclusion
     }
     applyServerState(res.state)
-    if (hasSubtree2B && !hasOwnDialogue) {
+    if (node.contextRunId) {
+      showToast('已提炼本轮回复，请在候选区核验来源后采纳')
+    } else if (hasSubtree2B && !hasOwnDialogue) {
       showToast(
         res.source === 'ai'
           ? '✨ AI 已综合后代子树定案归纳核心结论，可随时手改'
@@ -4413,22 +4504,33 @@ async function handleDistillConclusion() {
   }
 }
 
+// The candidate on screen, captured when it was drawn.
+let seenCandidate = null
+let pendingActionBusy = false
 async function handlePendingConclusionAction(action) {
-  const tree = getActiveTree()
-  const node = getSelectedNode(tree)
-  if (!tree || !node) return
+  const seen = seenCandidate
+  const failure = document.getElementById('insp-pending-error')
+  failure.textContent = ''
+  if (!seen || pendingActionBusy) return
+  const acceptGaps = document.getElementById('chk-pending-gaps').checked
+  const node = getActiveTree()?.nodes?.[seen.nodeId]
 
+  pendingActionBusy = true
   dom.btnInspPendingAccept.disabled = true
   dom.btnInspPendingDismiss.disabled = true
   try {
     if (
       action === 'accept' &&
+      !node?.contextRunId &&
       pendingNodePatch &&
-      pendingNodePatch.treeId === tree.id &&
-      pendingNodePatch.nodeId === node.id &&
+      pendingNodePatch.treeId === seen.treeId &&
+      pendingNodePatch.nodeId === seen.nodeId &&
       'conclusion' in pendingNodePatch.patch
     ) {
+      // Overwriting the text anyway: drop the unsent edit and go back to what it started from.
+      seen.base = shown.conclusion = pendingNodePatch.base.conclusion
       delete pendingNodePatch.patch.conclusion
+      delete pendingNodePatch.base.conclusion
       if (Object.keys(pendingNodePatch.patch).length === 0) {
         if (nodePatchTimer !== null) {
           window.clearTimeout(nodePatchTimer)
@@ -4440,22 +4542,32 @@ async function handlePendingConclusionAction(action) {
     await flushPendingNodePatch()
 
     const res = await apiRequest('/api/nodes/pending-conclusion', {
-      body: { treeId: tree.id, nodeId: node.id, action }
+      body: {
+        treeId: seen.treeId, nodeId: seen.nodeId, action,
+        runId: seen.runId, candidateId: seen.candidateId, base: seen.base, acceptGaps
+      }
     })
-    if (action === 'accept' && res.node && typeof res.node.conclusion === 'string') {
-      dom.inspConclusion.value = res.node.conclusion
+    if (res.changed && action === 'accept' && typeof res.node?.conclusion === 'string' &&
+        shown.key === nodeKey(seen.treeId, seen.nodeId)) {
+      dom.inspConclusion.value = shown.conclusion = res.node.conclusion
     }
     applyServerState(res.state)
     showToast(
-      action === 'accept'
-        ? '✨ 已覆盖采用新版核心记录'
-        : '已忽略新版提炼，保留你的手改内容'
+      !res.changed
+        ? res.message || '没有可处理的候选，内容未变化。'
+        : action === 'accept'
+          ? '✨ 已覆盖采用新版核心记录'
+          : '已忽略新版提炼，保留你的手改内容'
     )
   } catch (err) {
+    failure.textContent = err.message
     showToast(`处理新版核心记录失败：${err.message}`, true)
   } finally {
-    dom.btnInspPendingAccept.disabled = false
+    pendingActionBusy = false
     dom.btnInspPendingDismiss.disabled = false
+    dom.btnInspPendingAccept.disabled = false
+    const active = getActiveTree()
+    if (active) renderInspector(active)
   }
 }
 
@@ -4630,7 +4742,8 @@ async function openNewTreeModal() {
   titleInput.placeholder = '输入本次要拆解拍板的方案主题…'
   titleField.appendChild(titleInput)
 
-  wrap.append(botField, chatField, titleField)
+  const draft = contextUi.draftPicker()
+  wrap.append(botField, chatField, titleField, draft.element)
 
   let selectedChat = null
 
@@ -4651,12 +4764,17 @@ async function openNewTreeModal() {
       showToast('请先选择一个 Bot', true)
       return
     }
+    if (draft.pending()) {
+      showToast('请先添加或取消正在填写的来源', true)
+      return
+    }
     btnCreate.disabled = true
     try {
       const res = await apiRequest('/api/trees/create', {
         body: {
           title,
           rootBotName,
+          sources: draft.sources(),
           rootChatId: selectedChat?.id,
           rootChatTitle: selectedChat?.title,
           rootLastSaid: selectedChat?.lastSaid,
@@ -5043,7 +5161,9 @@ function openAddChildModal(tree, parentId) {
     addRowFoot
   )
 
-  wrap.append(modeTabs, singlePane, multiPane)
+  // Applies to every node this dialog creates.
+  const draft = contextUi.draftPicker()
+  wrap.append(modeTabs, singlePane, multiPane, draft.element)
 
   /* ---------- Footer Buttons (switched cleanly by active mode) ---------- */
   const btnCancel = document.createElement('button')
@@ -5322,6 +5442,10 @@ function openAddChildModal(tree, parentId) {
       showToast('请至少勾选并填写一个有效选项标题', true)
       return
     }
+    if (draft.pending()) {
+      showToast('请先添加或取消正在填写的来源', true)
+      return
+    }
     multiBusy = true
     btnMultiCreate.disabled = true
     btnMultiCreateAndDispatch.disabled = true
@@ -5335,6 +5459,7 @@ function openAddChildModal(tree, parentId) {
         body: {
           treeId: tree.id,
           parentId,
+          sources: draft.sources(),
           items: picked.map((row) => ({
             role: normalizeRole(row.role, false),
             title: row.title.trim(),
@@ -5412,6 +5537,10 @@ function openAddChildModal(tree, parentId) {
       showToast('请输入分叉标题', true)
       return
     }
+    if (draft.pending()) {
+      showToast('请先添加或取消正在填写的来源', true)
+      return
+    }
     btnAddSingle.disabled = true
     try {
       await flushPendingNodePatch()
@@ -5423,6 +5552,7 @@ function openAddChildModal(tree, parentId) {
           parentId,
           role: selectedRole,
           title,
+          sources: draft.sources(),
           prompt: promptInput.value.trim()
         }
       })
@@ -6099,9 +6229,25 @@ async function openDispatchModal(tree, targetNodeId) {
     showToast(resolved.message)
     return
   }
+  if (await openSourcedNode(latestTree, [resolved.node.id])) return
   await openFixedNodesDispatchModal(latestTree, [resolved.node], resolved.defaultBotName, {
     mode: resolved.mode
   })
+}
+
+/** Nodes with selected sources are checked and dispatched in their own panel. */
+async function openSourcedNode(tree, nodeIds) {
+  for (const id of nodeIds) {
+    // The worker refuses the old path as well, should this lookup fail.
+    if (!(await ctx.hasSources(tree, id).catch(() => false))) continue
+    state.drawerOpen = true
+    selectNodeInPlace(tree, id)
+    renderInspector(getActiveTree())
+    ctx.open()
+    if (nodeIds.length > 1) showToast('已附带参考来源，请逐个核对后派发')
+    return true
+  }
+  return false
 }
 
 async function openCreatedNodesDispatchModal(tree, createdNodeIds) {
@@ -6119,6 +6265,7 @@ async function openCreatedNodesDispatchModal(tree, createdNodeIds) {
     showToast('当前没有可派发的新建子分叉节点')
     return
   }
+  if (await openSourcedNode(latestTree, targets.map((n) => n.id))) return
   const defaultBot =
     targets.length === 1
       ? (targets[0].botName && targets[0].botName.trim()) || latestTree.rootBotName
@@ -6143,7 +6290,7 @@ function openRenameTreeModal(tree) {
     btnOk.disabled = true
     try {
       const res = await apiRequest('/api/trees/rename', {
-        body: { treeId: tree.id, title: next }
+        body: { treeId: tree.id, title: next, from: tree.title }
       })
       applyServerState(res.state)
       closeModal()
@@ -6773,6 +6920,22 @@ function wireEvents() {
   })
 
   dom.btnInspDistill.addEventListener('click', () => void handleDistillConclusion())
+  document.getElementById('chk-pending-gaps').addEventListener('change', () => {
+    const active = getActiveTree()
+    if (active) renderInspector(active)
+  })
+  document.getElementById('btn-insp-conflict').addEventListener('click', async () => {
+    try {
+      // The local copy still holds the refused text.
+      const latest = await apiRequest('/api/state')
+      editConflict = null
+      pendingNodePatch = null
+      shown.key = ''
+      applyServerState(latest)
+    } catch (err) {
+      showToast(`载入失败：${err.message}`, true)
+    }
+  })
   dom.btnInspPendingAccept.addEventListener('click', () => void handlePendingConclusionAction('accept'))
   dom.btnInspPendingDismiss.addEventListener('click', () => void handlePendingConclusionAction('dismiss'))
 
@@ -6793,13 +6956,14 @@ function wireEvents() {
     const wasQueued = node.status === 'queued'
     state.decisionActionBusy = true
     closeDecisionMenu()
-    await flushPendingNodePatch()
     try {
+      if ((await flushPendingNodePatch()) === false) return
       const res = await apiRequest('/api/nodes/decide', {
         body: {
           treeId: tree.id,
           nodeId: node.id,
           conclusion: dom.inspConclusion.value,
+          base: { conclusion: shown.conclusion },
           closeChildChat: Boolean(state.prefs.closeChildChatOnDecide)
         }
       })
@@ -6953,6 +7117,7 @@ function wireEvents() {
 async function init() {
   initTheme()
   wireEvents()
+  await wireContext()
 
   try {
     const initial = await apiRequest('/api/state')
