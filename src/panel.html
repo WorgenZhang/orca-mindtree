@@ -55,6 +55,18 @@
         <div id="list-subtitle" class="mt-list-subtitle">历史脉络 · 按最近更新倒序</div>
       </div>
 
+      <!-- Concurrency Write Conflict Banner -->
+      <div id="conflict-banner" class="mt-conflict-banner" hidden role="alert" aria-live="assertive">
+        <div class="mt-conflict-title">⚠️ 其他窗口或后台刚更新过数据，你的操作已暂停</div>
+        <div id="conflict-desc" class="mt-conflict-desc"></div>
+        <div class="mt-conflict-actions">
+          <button id="btn-conflict-reload" class="mt-btn-sm" type="button">拉取最新</button>
+          <button id="btn-conflict-retry" class="mt-btn-sm mt-btn-primary" type="button">
+            仍以我的修改覆盖
+          </button>
+        </div>
+      </div>
+
       <!-- History Tree Card List -->
       <main class="mt-side-body">
         <section id="empty-state" class="mt-empty" hidden>

@@ -155,8 +155,54 @@ export interface MindTreeSettings {
   enableLocalAiAssist: boolean
 }
 
+export type EditableNodeField =
+  | 'title'
+  | 'role'
+  | 'prompt'
+  | 'conclusion'
+  | 'rejectReason'
+  | 'chatClosed'
+
+export interface NodeFieldBaseline {
+  title?: string
+  role?: NodeRole | LegacyNodeRole
+  status?: NodeStatus
+  prompt?: string
+  conclusion?: string
+  rejectReason?: string
+  chatClosed?: boolean
+  parentId?: string | null
+  pendingAutoConclusion?: string
+}
+
+export type WriteConflictKind =
+  | 'state_revision'
+  | 'node_fields'
+  | 'node_deleted'
+  | 'tree_deleted'
+  | 'tree_title'
+
+export interface WriteConflictInfo {
+  kind: WriteConflictKind
+  treeId?: string
+  nodeId?: string
+  fields?: string[]
+  fieldLabels?: string[]
+  expectedRevision?: number
+  currentRevision: number
+  summary: string
+  serverValues?: Record<string, string | boolean | null>
+}
+
+export interface SaveStateOptions {
+  expectedRevision?: number
+  force?: boolean
+  skipCascadeDiff?: boolean
+}
+
 export interface StoredMindTreeState {
   version: 1
+  revision?: number
   trees: MindTree[]
   prefs: UserPrefs
 }
