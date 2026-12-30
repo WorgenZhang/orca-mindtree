@@ -1,5 +1,5 @@
 import { execFile as execFileCb } from 'node:child_process'
-import { accessSync, constants as fsConstants } from 'node:fs'
+import { accessSync, constants as fsConstants, statSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -39,7 +39,7 @@ export interface ExecFileResult {
 export type ExecFileFn = (
   file: string,
   args: readonly string[],
-  options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv }
+  options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; windowsHide?: boolean }
 ) => Promise<ExecFileResult>
 
 export interface SendNewChatResult {
@@ -223,43 +223,274 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export function resolveOrcaBinary(): string {
-  const fromEnv = process.env.ORCA_CLI_PATH?.trim() || process.env.ORCA_CLI_COMMAND?.trim()
-  if (fromEnv) return fromEnv
+export interface ResolveOrcaBinaryOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+  homedir?: string
+  exists?: (filePath: string) => boolean
+}
 
-  const candidates = [
-    '/Applications/Orca.app/Contents/Resources/bin/orca',
-    path.join(os.homedir(), 'Applications/Orca.app/Contents/Resources/bin/orca'),
-    '/usr/local/bin/orca',
-    '/opt/homebrew/bin/orca'
-  ]
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, fsConstants.X_OK)
+export interface BuildAugmentedEnvOptions {
+  platform?: NodeJS.Platform
+  execPath?: string
+  homedir?: string
+}
+
+function normalizeEnvPathValue(raw: string | undefined): string {
+  if (typeof raw !== 'string') return ''
+  let value = raw.trim()
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim()
+  }
+  return value
+}
+
+function getEnvVar(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform
+): string | undefined {
+  if (env[key] !== undefined) return env[key]
+  if (platform !== 'win32') return undefined
+  const target = key.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) return v
+  }
+  return undefined
+}
+
+function defaultExecutableFileExists(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const mode = platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK
+    accessSync(filePath, mode)
+    return statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function normalizePathDedupKey(entry: string, isWin: boolean): string {
+  if (!isWin) return entry
+  const trimmed = entry.trim()
+  // Strip trailing backslashes except drive roots like `C:\`
+  const withoutTrailing = /^[A-Za-z]:\\+$/.test(trimmed)
+    ? `${trimmed.slice(0, 2)}\\`
+    : trimmed.replace(/\\+$/, '')
+  return withoutTrailing.toLowerCase()
+}
+
+export function resolveOrcaBinary(options?: ResolveOrcaBinaryOptions): string {
+  const platform = options?.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathApi = isWin ? path.win32 : path.posix
+  const env = options?.env ?? process.env
+  const exists = options?.exists ?? ((filePath: string) => defaultExecutableFileExists(filePath, platform))
+
+  const fromPath = normalizeEnvPathValue(getEnvVar(env, 'ORCA_CLI_PATH', platform))
+  if (fromPath) return fromPath
+
+  const fromCommand = normalizeEnvPathValue(getEnvVar(env, 'ORCA_CLI_COMMAND', platform))
+  if (fromCommand) {
+    if (!isWin) return fromCommand
+    // On Windows, a bare `orca` / `orca.exe` risks resolving to Electron's `Orca.exe`
+    // in the app root directory; keep probing concrete `resources\bin\orca.exe` candidates first.
+    if (!/^orca(?:\.exe)?$/i.test(fromCommand)) {
+      if (!/\.exe$/i.test(fromCommand) && exists(`${fromCommand}.exe`)) {
+        return `${fromCommand}.exe`
+      }
+      return fromCommand
+    }
+  }
+
+  const execPath = normalizeEnvPathValue(
+    options?.execPath !== undefined
+      ? options.execPath
+      : platform === process.platform
+        ? process.execPath
+        : ''
+  )
+  const homedir = normalizeEnvPathValue(
+    options?.homedir !== undefined
+      ? options.homedir
+      : isWin
+        ? getEnvVar(env, 'USERPROFILE', platform) ?? (platform === process.platform ? os.homedir() : '')
+        : platform === process.platform
+          ? os.homedir()
+          : ''
+  )
+  const binDir = normalizeEnvPathValue(getEnvVar(env, 'ORCA_CLI_BIN_DIR', platform))
+
+  const rawCandidates: string[] = []
+  if (isWin) {
+    if (binDir) {
+      rawCandidates.push(pathApi.join(binDir, 'orca.exe'))
+    }
+    if (execPath) {
+      rawCandidates.push(pathApi.join(pathApi.dirname(execPath), 'resources', 'bin', 'orca.exe'))
+    }
+    const localAppData = normalizeEnvPathValue(getEnvVar(env, 'LOCALAPPDATA', platform))
+    if (localAppData) {
+      rawCandidates.push(pathApi.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
+    }
+    if (homedir) {
+      rawCandidates.push(
+        pathApi.join(homedir, 'AppData', 'Local', 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+      )
+    }
+    const programFiles = normalizeEnvPathValue(getEnvVar(env, 'PROGRAMFILES', platform))
+    if (programFiles) {
+      rawCandidates.push(pathApi.join(programFiles, 'Orca', 'resources', 'bin', 'orca.exe'))
+    }
+    const programFilesX86 = normalizeEnvPathValue(getEnvVar(env, 'PROGRAMFILES(X86)', platform))
+    if (programFilesX86) {
+      rawCandidates.push(pathApi.join(programFilesX86, 'Orca', 'resources', 'bin', 'orca.exe'))
+    }
+  } else {
+    if (binDir) {
+      rawCandidates.push(pathApi.join(binDir, 'orca'))
+    }
+    rawCandidates.push('/Applications/Orca.app/Contents/Resources/bin/orca')
+    if (homedir) {
+      rawCandidates.push(
+        pathApi.join(homedir, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca')
+      )
+    }
+    rawCandidates.push('/usr/local/bin/orca', '/opt/homebrew/bin/orca')
+    if (homedir) {
+      rawCandidates.push(pathApi.join(homedir, '.local', 'bin', 'orca'))
+    }
+  }
+
+  const seen = new Set<string>()
+  for (const candidate of rawCandidates) {
+    const key = normalizePathDedupKey(candidate, isWin)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    if (exists(candidate)) {
       return candidate
-    } catch {
-      // try next candidate
     }
   }
   return 'orca'
 }
 
-export function buildAugmentedEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const extraPaths = [
-    '/Applications/Orca.app/Contents/Resources/bin',
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    path.join(os.homedir(), '.local/bin')
-  ]
-  const existing = baseEnv.PATH ?? ''
-  const parts = existing.split(path.delimiter).filter(Boolean)
-  for (const p of extraPaths) {
-    if (!parts.includes(p)) parts.push(p)
+export function buildAugmentedEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  options?: BuildAugmentedEnvOptions
+): NodeJS.ProcessEnv {
+  const platform = options?.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathApi = isWin ? path.win32 : path.posix
+  const delimiter = isWin ? ';' : ':'
+
+  const execPath = normalizeEnvPathValue(
+    options?.execPath !== undefined
+      ? options.execPath
+      : platform === process.platform
+        ? process.execPath
+        : ''
+  )
+  const homedir = normalizeEnvPathValue(
+    options?.homedir !== undefined
+      ? options.homedir
+      : isWin
+        ? getEnvVar(baseEnv, 'USERPROFILE', platform) ??
+          (platform === process.platform ? os.homedir() : '')
+        : platform === process.platform
+          ? os.homedir()
+          : ''
+  )
+  const binDir = normalizeEnvPathValue(getEnvVar(baseEnv, 'ORCA_CLI_BIN_DIR', platform))
+
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+
+  // Strip ELECTRON_RUN_AS_NODE inherited from the Electron plugin worker so spawned
+  // child binaries are never forced into Node script execution mode.
+  if (isWin) {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === 'electron_run_as_node') {
+        delete env[key]
+      }
+    }
+  } else {
+    delete env.ELECTRON_RUN_AS_NODE
   }
-  return {
-    ...baseEnv,
-    PATH: parts.join(path.delimiter)
+
+  // Resolve PATH / Path cleanly without creating duplicate case-variant keys on Windows.
+  let pathKey = 'PATH'
+  const rawExistingSegments: string[] = []
+  if (isWin) {
+    const pathKeys = Object.keys(env).filter((k) => k.toLowerCase() === 'path')
+    pathKey = pathKeys.includes('Path') ? 'Path' : (pathKeys[0] ?? 'PATH')
+    for (const key of pathKeys) {
+      const val = env[key]
+      if (typeof val === 'string' && val.length > 0) {
+        rawExistingSegments.push(...val.split(delimiter))
+      }
+      if (key !== pathKey) {
+        delete env[key]
+      }
+    }
+  } else {
+    const existing = env.PATH ?? ''
+    if (existing) {
+      rawExistingSegments.push(...existing.split(delimiter))
+    }
   }
+
+  const extraPaths: string[] = []
+  if (isWin) {
+    if (binDir) extraPaths.push(binDir)
+    if (execPath) {
+      extraPaths.push(pathApi.join(pathApi.dirname(execPath), 'resources', 'bin'))
+    }
+    const localAppData = normalizeEnvPathValue(getEnvVar(baseEnv, 'LOCALAPPDATA', platform))
+    if (localAppData) {
+      extraPaths.push(pathApi.join(localAppData, 'Programs', 'orca', 'resources', 'bin'))
+    } else if (homedir) {
+      extraPaths.push(
+        pathApi.join(homedir, 'AppData', 'Local', 'Programs', 'orca', 'resources', 'bin')
+      )
+    }
+    if (homedir) {
+      extraPaths.push(pathApi.join(homedir, '.local', 'bin'))
+    }
+    const appData = normalizeEnvPathValue(getEnvVar(baseEnv, 'APPDATA', platform))
+    if (appData) {
+      extraPaths.push(pathApi.join(appData, 'npm'))
+    }
+  } else {
+    if (binDir) extraPaths.push(binDir)
+    extraPaths.push(
+      '/Applications/Orca.app/Contents/Resources/bin',
+      '/opt/homebrew/bin',
+      '/usr/local/bin'
+    )
+    if (homedir) {
+      extraPaths.push(pathApi.join(homedir, '.local', 'bin'))
+    }
+  }
+
+  const parts: string[] = []
+  const seen = new Set<string>()
+  const appendUnique = (entry: string) => {
+    const cleaned = entry.trim()
+    if (!cleaned) return
+    const key = normalizePathDedupKey(cleaned, isWin)
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    parts.push(cleaned)
+  }
+
+  for (const seg of rawExistingSegments) appendUnique(seg)
+  for (const extra of extraPaths) appendUnique(extra)
+
+  env[pathKey] = parts.join(delimiter)
+  return env
 }
 
 export { isValidChatId, normalizeChatId }
@@ -1375,7 +1606,8 @@ export function createOrcaCli(options?: {
         timeout: opts.timeout,
         maxBuffer: opts.maxBuffer,
         env: opts.env,
-        encoding: 'utf8'
+        encoding: 'utf8',
+        windowsHide: opts.windowsHide ?? true
       })
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
     })
@@ -1389,7 +1621,8 @@ export function createOrcaCli(options?: {
       const { stdout, stderr } = await runExec(binary, args, {
         timeout: timeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
-        env
+        env,
+        windowsHide: true
       })
       const parsed = parseJsonSafe(stdout)
       if (parsed && typeof parsed === 'object' && (parsed as Record<string, unknown>).ok === false) {

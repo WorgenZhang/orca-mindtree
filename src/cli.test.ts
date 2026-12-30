@@ -1,6 +1,7 @@
 import { access } from 'node:fs/promises'
 import { assert, describe, test } from 'orca/testing'
 import {
+  buildAugmentedEnv,
   computeChatRuntimeMap,
   createOrcaCli,
   extractChatIdFromSendReceipt,
@@ -20,6 +21,7 @@ import {
   parseWaitingBotItemsOutput,
   parseWorktreePsSnapshot,
   rankLocalFallbackWorktrees,
+  resolveOrcaBinary,
   sanitizeChatHistoryMessage,
   type ExecFileFn
 } from './cli.ts'
@@ -1826,5 +1828,278 @@ describe('Orca CLI 安全封装层', () => {
       { preferredWorktreeId: 'repo-1::/ws/proj' }
     )
     assert.equal(rankedByWt[0].worktreeId, 'repo-1::/ws/proj')
+  })
+
+  test('Issue #5 resolveOrcaBinary（Windows win32）：严格按优先级定位 resources\\bin\\orca.exe，清洗引号并避免回落命中同目录 Orca.exe', () => {
+    const winExecPath = 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\Orca.exe'
+    const winSiblingCli =
+      'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+    const winLocalAppDataCli =
+      'D:\\LocalApp\\Programs\\orca\\resources\\bin\\orca.exe'
+    const winProgramFilesCli = 'C:\\Program Files\\Orca\\resources\\bin\\orca.exe'
+    const winBinDirCli = 'E:\\CustomOrca\\bin\\orca.exe'
+
+    const makeExists = (files: readonly string[]) => {
+      const lowered = new Set(files.map((f) => f.toLowerCase()))
+      return (p: string) => lowered.has(p.toLowerCase())
+    }
+
+    // 1. ORCA_CLI_PATH highest priority + strips wrapping quotes & whitespace while keeping internal spaces
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: {
+          ORCA_CLI_PATH: '  "C:\\Program Files\\Orca\\resources\\bin\\orca.exe"  ',
+          ORCA_CLI_COMMAND: 'C:\\other\\orca.exe',
+          LOCALAPPDATA: 'D:\\LocalApp'
+        },
+        execPath: winExecPath,
+        exists: makeExists([winSiblingCli, winLocalAppDataCli])
+      }),
+      winProgramFilesCli
+    )
+
+    // 2. Empty / whitespace / empty-quotes ORCA_CLI_PATH falls through to ORCA_CLI_COMMAND
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: {
+          ORCA_CLI_PATH: '  ""  ',
+          ORCA_CLI_COMMAND: "'C:\\Program Files\\Orca\\resources\\bin\\orca.exe'"
+        },
+        execPath: winExecPath,
+        exists: makeExists([winSiblingCli])
+      }),
+      winProgramFilesCli
+    )
+
+    // 3. ORCA_CLI_COMMAND without `.exe` upgrades to `.exe` when sibling `.exe` exists
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: {
+          ORCA_CLI_COMMAND: 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca'
+        },
+        execPath: winExecPath,
+        exists: makeExists([winSiblingCli])
+      }),
+      winSiblingCli
+    )
+
+    // 4. Bare ORCA_CLI_COMMAND=orca on Windows must NOT return bare `orca` when concrete resources\bin\orca.exe exists
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: {
+          ORCA_CLI_COMMAND: 'orca',
+          LOCALAPPDATA: 'D:\\LocalApp'
+        },
+        execPath: winExecPath,
+        exists: makeExists([winSiblingCli, winLocalAppDataCli])
+      }),
+      winSiblingCli
+    )
+
+    // 5. ORCA_CLI_BIN_DIR candidate (when file exists)
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: {
+          ORCA_CLI_BIN_DIR: '"E:\\CustomOrca\\bin"',
+          LOCALAPPDATA: 'D:\\LocalApp'
+        },
+        execPath: winExecPath,
+        exists: makeExists([winBinDirCli, winSiblingCli, winLocalAppDataCli])
+      }),
+      winBinDirCli
+    )
+
+    // 6. Typical Issue #5 trusted-worker env: no ORCA_CLI_* vars -> execPath sibling resources\bin\orca.exe beats LOCALAPPDATA
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: { LOCALAPPDATA: 'D:\\LocalApp' },
+        execPath: winExecPath,
+        exists: makeExists([winSiblingCli, winLocalAppDataCli])
+      }),
+      winSiblingCli
+    )
+
+    // 7. When execPath sibling does not exist -> falls back to LOCALAPPDATA (case-insensitive key `LocalAppData`)
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: { LocalAppData: 'D:\\LocalApp' },
+        execPath: 'C:\\PortableNode\\node.exe',
+        exists: makeExists([winLocalAppDataCli])
+      }),
+      winLocalAppDataCli
+    )
+
+    // 8. When LOCALAPPDATA absent -> USERPROFILE & ProgramFiles fallback
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: { USERPROFILE: 'C:\\Users\\alice' },
+        execPath: 'C:\\PortableNode\\node.exe',
+        exists: makeExists([winSiblingCli])
+      }),
+      winSiblingCli
+    )
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: { ProgramFiles: 'C:\\Program Files' },
+        execPath: 'C:\\PortableNode\\node.exe',
+        exists: makeExists([winProgramFilesCli])
+      }),
+      winProgramFilesCli
+    )
+
+    // 9. Nothing found -> final fallback `'orca'`
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'win32',
+        env: { LOCALAPPDATA: 'D:\\LocalApp' },
+        execPath: winExecPath,
+        exists: () => false
+      }),
+      'orca'
+    )
+  })
+
+  test('Issue #5 resolveOrcaBinary（macOS / Linux）：保持原有候选优先级与环境变量兼容', () => {
+    const probed: string[] = []
+    const res = resolveOrcaBinary({
+      platform: 'darwin',
+      env: {},
+      homedir: '/Users/demo',
+      exists: (p) => {
+        probed.push(p)
+        return p === '/opt/homebrew/bin/orca'
+      }
+    })
+    assert.equal(res, '/opt/homebrew/bin/orca')
+    assert.deepEqual(probed, [
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/Users/demo/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/usr/local/bin/orca',
+      '/opt/homebrew/bin/orca'
+    ])
+
+    // Linux ~/.local/bin/orca fallback
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'linux',
+        env: {},
+        homedir: '/home/dev',
+        exists: (p) => p === '/home/dev/.local/bin/orca'
+      }),
+      '/home/dev/.local/bin/orca'
+    )
+
+    // ORCA_CLI_COMMAND respected on macOS
+    assert.equal(
+      resolveOrcaBinary({
+        platform: 'darwin',
+        env: { ORCA_CLI_COMMAND: '/Applications/Orca.app/Contents/Resources/bin/orca' },
+        exists: () => false
+      }),
+      '/Applications/Orca.app/Contents/Resources/bin/orca'
+    )
+  })
+
+  test('Issue #5 buildAugmentedEnv：Windows 消除 Path/PATH 双键冲突、用分号拼接并去重、剥离 ELECTRON_RUN_AS_NODE 且不混入 POSIX 路径', () => {
+    const winEnv = buildAugmentedEnv(
+      {
+        Path: 'C:\\Windows\\System32;C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\',
+        PATH: 'C:\\Windows\\System32;C:\\Tools',
+        LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local',
+        APPDATA: 'C:\\Users\\alice\\AppData\\Roaming',
+        USERPROFILE: 'C:\\Users\\alice',
+        ELECTRON_RUN_AS_NODE: '1',
+        electron_run_as_node: '1'
+      },
+      {
+        platform: 'win32',
+        execPath: 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\Orca.exe'
+      }
+    )
+
+    // Single `Path` key only — never both `Path` and `PATH`
+    const pathVariantKeys = Object.keys(winEnv).filter((k) => k.toLowerCase() === 'path')
+    assert.deepEqual(pathVariantKeys, ['Path'])
+    assert.equal(winEnv.PATH, undefined)
+
+    // ELECTRON_RUN_AS_NODE stripped completely (all case variants)
+    assert.equal(
+      Object.keys(winEnv).some((k) => k.toLowerCase() === 'electron_run_as_node'),
+      false
+    )
+
+    const winParts = (winEnv.Path ?? '').split(';')
+    assert.ok(winParts.includes('C:\\Windows\\System32'))
+    assert.ok(winParts.includes('C:\\Tools'))
+    assert.ok(winParts.includes('C:\\Users\\alice\\.local\\bin'))
+    assert.ok(winParts.includes('C:\\Users\\alice\\AppData\\Roaming\\npm'))
+    // Deduplicated case-insensitively & ignoring trailing backslash
+    assert.equal(
+      winParts.filter((p) => p.toLowerCase().includes('programs\\orca\\resources\\bin')).length,
+      1
+    )
+    assert.equal(
+      winParts.filter((p) => p.toLowerCase() === 'c:\\windows\\system32').length,
+      1
+    )
+    // Must not inject macOS/Linux paths into Windows Path
+    assert.equal(
+      winParts.some((p) => p.startsWith('/Applications') || p.startsWith('/opt/homebrew') || p.startsWith('/usr/local')),
+      false
+    )
+
+    // macOS/Linux still uses `:` delimiter, retains POSIX extraPaths, and strips ELECTRON_RUN_AS_NODE
+    const macEnv = buildAugmentedEnv(
+      {
+        PATH: '/usr/bin:/bin',
+        ELECTRON_RUN_AS_NODE: '1'
+      },
+      {
+        platform: 'darwin',
+        homedir: '/Users/demo'
+      }
+    )
+    assert.equal(macEnv.ELECTRON_RUN_AS_NODE, undefined)
+    const macParts = (macEnv.PATH ?? '').split(':')
+    assert.ok(macParts.includes('/Applications/Orca.app/Contents/Resources/bin'))
+    assert.ok(macParts.includes('/opt/homebrew/bin'))
+    assert.ok(macParts.includes('/usr/local/bin'))
+    assert.ok(macParts.includes('/Users/demo/.local/bin'))
+  })
+
+  test('Issue #5 createOrcaCli 默认传入 windowsHide: true 并剥离 ELECTRON_RUN_AS_NODE', async () => {
+    const prevElectronNode = process.env.ELECTRON_RUN_AS_NODE
+    process.env.ELECTRON_RUN_AS_NODE = '1'
+    let capturedOpts:
+      | { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; windowsHide?: boolean }
+      | undefined
+    try {
+      const cli = createOrcaCli({
+        binary: '/mock/orca',
+        execFile: async (_file, _args, opts) => {
+          capturedOpts = opts
+          return { stdout: JSON.stringify({ ok: true, result: { bots: [] } }), stderr: '' }
+        }
+      })
+      await cli.listBots()
+    } finally {
+      if (prevElectronNode === undefined) {
+        delete process.env.ELECTRON_RUN_AS_NODE
+      } else {
+        process.env.ELECTRON_RUN_AS_NODE = prevElectronNode
+      }
+    }
+    assert.ok(capturedOpts)
+    assert.equal(capturedOpts.windowsHide, true)
+    assert.equal(capturedOpts.env.ELECTRON_RUN_AS_NODE, undefined)
   })
 })

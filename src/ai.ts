@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { accessSync, constants as fsConstants, readdirSync } from 'node:fs'
+import { accessSync, constants as fsConstants, readdirSync, statSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -379,24 +379,88 @@ export function classifyLocalClaudeFailure(params: {
   }
 }
 
-function isExecutable(filePath: string): boolean {
+function normalizeEnvPath(raw: string | undefined): string {
+  if (typeof raw !== 'string') return ''
+  let value = raw.trim()
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim()
+  }
+  return value
+}
+
+function getEnvValue(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform
+): string | undefined {
+  if (env[key] !== undefined) return env[key]
+  if (platform !== 'win32') return undefined
+  const target = key.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) return v
+  }
+  return undefined
+}
+
+function isExecutable(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
-    accessSync(filePath, fsConstants.X_OK)
-    return true
+    const mode = platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK
+    accessSync(filePath, mode)
+    return statSync(filePath).isFile()
   } catch {
     return false
   }
 }
 
-function resolveClaudeBinary(): string | null {
-  const candidates = [
-    ...(process.env.CLAUDE_CODE_EXECPATH?.trim() ? [process.env.CLAUDE_CODE_EXECPATH.trim()] : []),
-    path.join(os.homedir(), '.local/bin/claude'),
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude'
-  ]
+export interface ResolveLocalAiBinaryOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  homedir?: string
+  exists?: (filePath: string) => boolean
+  readDir?: (dirPath: string) => string[]
+}
+
+export function resolveClaudeBinary(options?: ResolveLocalAiBinaryOptions): string | null {
+  const platform = options?.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathApi = isWin ? path.win32 : path.posix
+  const env = options?.env ?? process.env
+  const exists = options?.exists ?? ((filePath: string) => isExecutable(filePath, platform))
+  const homedir = normalizeEnvPath(
+    options?.homedir !== undefined
+      ? options.homedir
+      : isWin
+        ? getEnvValue(env, 'USERPROFILE', platform) ?? (platform === process.platform ? os.homedir() : '')
+        : platform === process.platform
+          ? os.homedir()
+          : ''
+  )
+
+  const candidates: string[] = []
+  const fromExecPath = normalizeEnvPath(getEnvValue(env, 'CLAUDE_CODE_EXECPATH', platform))
+  if (fromExecPath) candidates.push(fromExecPath)
+
+  if (isWin) {
+    if (homedir) {
+      candidates.push(pathApi.join(homedir, '.local', 'bin', 'claude.exe'))
+    }
+    const localAppData = normalizeEnvPath(getEnvValue(env, 'LOCALAPPDATA', platform))
+    if (localAppData) {
+      candidates.push(pathApi.join(localAppData, 'Programs', 'claude', 'claude.exe'))
+    }
+  } else {
+    if (homedir) {
+      candidates.push(pathApi.join(homedir, '.local', 'bin', 'claude'))
+    }
+    candidates.push('/opt/homebrew/bin/claude', '/usr/local/bin/claude')
+  }
+
   for (const candidate of candidates) {
-    if (isExecutable(candidate)) return candidate
+    if (exists(candidate)) return candidate
   }
   return null
 }
@@ -412,26 +476,70 @@ function compareSemverDesc(a: string, b: string): number {
   return b.localeCompare(a)
 }
 
-function resolveCodexBinary(): string | null {
-  const directCandidates = [
-    path.join(os.homedir(), '.local/bin/codex'),
-    '/opt/homebrew/bin/codex',
-    '/usr/local/bin/codex'
-  ]
-  for (const candidate of directCandidates) {
-    if (isExecutable(candidate)) return candidate
+export function resolveCodexBinary(options?: ResolveLocalAiBinaryOptions): string | null {
+  const platform = options?.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathApi = isWin ? path.win32 : path.posix
+  const env = options?.env ?? process.env
+  const exists = options?.exists ?? ((filePath: string) => isExecutable(filePath, platform))
+  const readDir = options?.readDir ?? ((dirPath: string) => readdirSync(dirPath))
+  const homedir = normalizeEnvPath(
+    options?.homedir !== undefined
+      ? options.homedir
+      : isWin
+        ? getEnvValue(env, 'USERPROFILE', platform) ?? (platform === process.platform ? os.homedir() : '')
+        : platform === process.platform
+          ? os.homedir()
+          : ''
+  )
+
+  const directCandidates: string[] = []
+  if (isWin) {
+    if (homedir) {
+      directCandidates.push(pathApi.join(homedir, '.local', 'bin', 'codex.exe'))
+    }
+  } else {
+    if (homedir) {
+      directCandidates.push(pathApi.join(homedir, '.local', 'bin', 'codex'))
+    }
+    directCandidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex')
   }
-  const orcaDataDirs = [
-    ...(process.env.ORCA_USER_DATA_PATH?.trim() ? [process.env.ORCA_USER_DATA_PATH.trim()] : []),
-    path.join(os.homedir(), 'Library/Application Support/orca')
-  ]
-  for (const dataDir of new Set(orcaDataDirs)) {
-    const runtimesDir = path.join(dataDir, 'agent-runtimes', 'codex')
+  for (const candidate of directCandidates) {
+    if (exists(candidate)) return candidate
+  }
+
+  const orcaDataDirs: string[] = []
+  const envUserData = normalizeEnvPath(getEnvValue(env, 'ORCA_USER_DATA_PATH', platform))
+  if (envUserData) orcaDataDirs.push(envUserData)
+  if (isWin) {
+    const appData = normalizeEnvPath(getEnvValue(env, 'APPDATA', platform))
+    if (appData) orcaDataDirs.push(pathApi.join(appData, 'orca'))
+    const localAppData = normalizeEnvPath(getEnvValue(env, 'LOCALAPPDATA', platform))
+    if (localAppData) orcaDataDirs.push(pathApi.join(localAppData, 'orca'))
+  } else if (homedir) {
+    orcaDataDirs.push(
+      pathApi.join(homedir, 'Library', 'Application Support', 'orca'),
+      pathApi.join(homedir, '.config', 'orca')
+    )
+  }
+
+  const exeName = isWin ? 'codex.exe' : 'codex'
+  const seenDirs = new Set<string>()
+  for (const dataDir of orcaDataDirs) {
+    const key = isWin ? dataDir.toLowerCase() : dataDir
+    if (!key || seenDirs.has(key)) continue
+    seenDirs.add(key)
+    const runtimesDir = pathApi.join(dataDir, 'agent-runtimes', 'codex')
     try {
-      const versions = readdirSync(runtimesDir).sort(compareSemverDesc)
+      const versions = [...readDir(runtimesDir)].sort(compareSemverDesc)
       for (const ver of versions) {
-        const candidate = path.join(runtimesDir, ver, 'bin', 'codex')
-        if (isExecutable(candidate)) return candidate
+        const candidates = [
+          pathApi.join(runtimesDir, ver, 'bin', exeName),
+          ...(isWin ? [pathApi.join(runtimesDir, ver, exeName)] : [])
+        ]
+        for (const candidate of candidates) {
+          if (exists(candidate)) return candidate
+        }
       }
     } catch {
       // try next
@@ -451,7 +559,8 @@ function spawnClaudeOnce(
 
     const child = spawn(binary, [...args], {
       env,
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
     })
 
     let stdout = ''
@@ -539,7 +648,8 @@ async function spawnCodexOnce(
       const child = spawn(binary, args, {
         env,
         cwd: os.tmpdir(),
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
       })
 
       let stdout = ''

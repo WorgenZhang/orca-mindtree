@@ -5,7 +5,9 @@ import {
   classifyLocalClaudeFailure,
   createAiAssist,
   normalizeDistilledBullets,
-  normalizeDistilledConclusion
+  normalizeDistilledConclusion,
+  resolveClaudeBinary,
+  resolveCodexBinary
 } from './ai.ts'
 import {
   buildDistillLineageContext,
@@ -1240,5 +1242,70 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     assert.equal(noiseOnlyProtected.conclusion, '')
     assert.equal(noiseOnlyProtected.skippedNoContent, true)
     assert.equal(noiseOnlyProtected.aiFailed, undefined)
+  })
+
+  test('Issue #5 resolveClaudeBinary 与 resolveCodexBinary 支持 Windows win32 .exe 路径与 %APPDATA%/%LOCALAPPDATA% 运行时目录', () => {
+    const claudeLocal = 'C:\\Users\\alice\\.local\\bin\\claude.exe'
+    const claudePrograms = 'C:\\Users\\alice\\AppData\\Local\\Programs\\claude\\claude.exe'
+    const claudeCustom = 'C:\\Program Files\\Claude\\claude.exe'
+
+    // Quoted CLAUDE_CODE_EXECPATH on Windows
+    assert.equal(
+      resolveClaudeBinary({
+        platform: 'win32',
+        env: {
+          CLAUDE_CODE_EXECPATH: '"C:\\Program Files\\Claude\\claude.exe"',
+          USERPROFILE: 'C:\\Users\\alice'
+        },
+        exists: (p) => p.toLowerCase() === claudeCustom.toLowerCase()
+      }),
+      claudeCustom
+    )
+
+    // %USERPROFILE%\.local\bin\claude.exe
+    assert.equal(
+      resolveClaudeBinary({
+        platform: 'win32',
+        env: { USERPROFILE: 'C:\\Users\\alice' },
+        exists: (p) => p.toLowerCase() === claudeLocal.toLowerCase()
+      }),
+      claudeLocal
+    )
+
+    // %LOCALAPPDATA%\Programs\claude\claude.exe fallback
+    assert.equal(
+      resolveClaudeBinary({
+        platform: 'win32',
+        env: {
+          USERPROFILE: 'C:\\Users\\alice',
+          LocalAppData: 'C:\\Users\\alice\\AppData\\Local'
+        },
+        exists: (p) => p.toLowerCase() === claudePrograms.toLowerCase()
+      }),
+      claudePrograms
+    )
+
+    // Codex in %APPDATA%\orca\agent-runtimes\codex\<ver>\bin\codex.exe (picks highest semver)
+    const codexNew =
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agent-runtimes\\codex\\0.12.0\\bin\\codex.exe'
+    const codexOld =
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agent-runtimes\\codex\\0.9.1\\bin\\codex.exe'
+    assert.equal(
+      resolveCodexBinary({
+        platform: 'win32',
+        env: {
+          USERPROFILE: 'C:\\Users\\alice',
+          APPDATA: 'C:\\Users\\alice\\AppData\\Roaming'
+        },
+        readDir: (dir) => {
+          if (dir === 'C:\\Users\\alice\\AppData\\Roaming\\orca\\agent-runtimes\\codex') {
+            return ['0.9.1', '0.12.0']
+          }
+          throw new Error('ENOENT')
+        },
+        exists: (p) => p === codexNew || p === codexOld
+      }),
+      codexNew
+    )
   })
 })
