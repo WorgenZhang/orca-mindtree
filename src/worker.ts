@@ -25,6 +25,12 @@ import {
   MAX_SUBTREE_CONTEXT_WITH_DIALOGUE_CHARS,
   OPTION_EXTRACT_MESSAGE_MAX_CHARS
 } from './core/distill.ts'
+import {
+  buildMainExecutionPayload, extractMainPlanSummary, MainPlanInputError,
+  MAX_MAIN_PLAN_CHARS, MAIN_PLAN_CHAT_CHARS, MAIN_PLAN_HISTORY_CHARS, MAIN_PLAN_SOURCE_CHARS,
+  normalizePlanChatReferences, saveMainPlan,
+  type MainExecutionInput, type MainPlanSaveInput, type PlanChatReference, type PlanSourceSelection, type PlanSuggestion
+} from './core/mainPlan.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
 import {
   buildDispatchPayload,
@@ -943,9 +949,24 @@ export function registerWorkerHandlers(
   async function saveFullState(
     trees: MindTree[],
     prefs: UserPrefs,
-    options?: { skipCascadeDiff?: boolean }
+    options?: { skipCascadeDiff?: boolean; allowMainPlanWrite?: boolean }
   ): Promise<FullStatePayload> {
     const settings = await readSettings(orca)
+    // Legacy whole-state writers and background distills must not erase a separately saved plan.
+    if (!options?.allowMainPlanWrite) {
+      const latest = await loadStoredState(orca, settings)
+      const latestById = new Map(latest.trees.map((tree) => [tree.id, tree]))
+      trees = trees.map((tree) => {
+        const live = latestById.get(tree.id)
+        if (!live) return tree
+        const executionRecords = live.merges.filter((record) => record.kind === 'main-execution' && !tree.merges.some((candidate) => candidate.kind === record.kind && candidate.mergedAt === record.mergedAt && candidate.summary === record.summary && candidate.chatId === record.chatId))
+        return {
+          ...tree,
+          ...(live.mainPlan ? { mainPlan: live.mainPlan, updatedAt: Math.max(tree.updatedAt, live.updatedAt) } : {}),
+          ...(executionRecords.length ? { merges: [...tree.merges, ...executionRecords], rootChatId: live.rootChatId, rootBotName: live.rootBotName, rootChatTitle: live.rootChatTitle, nodes: { ...tree.nodes, [tree.rootId]: { ...tree.nodes[tree.rootId], chatId: live.rootChatId, botName: live.rootBotName, chatTitle: live.rootChatTitle } } } : {})
+        }
+      })
+    }
     const shouldDiffCascade = autoDistillEnabled && !disposed && !options?.skipCascadeDiff
     let prevTreesById: Map<string, MindTree> | null = null
     if (shouldDiffCascade) {
@@ -2430,6 +2451,116 @@ export function registerWorkerHandlers(
     })
   }
 
+  async function saveMainPlanState(input: MainPlanSaveInput) {
+    return serializeStatePatch(async () => {
+      const current = await loadFullState()
+      const index = current.trees.findIndex((tree) => tree.id === input.treeId)
+      if (index < 0) throw new MainPlanInputError('找不到对应的决策树。')
+      const tree = saveMainPlan(current.trees[index], input, nowFn())
+      const next = [...current.trees]
+      next[index] = tree
+      await saveFullState(next, current.prefs, { skipCascadeDiff: true, allowMainPlanWrite: true })
+      return { tree }
+    })
+  }
+
+  async function generateMainPlanSuggestions(input: { treeId: string; body: string; sources: PlanSourceSelection[]; externalChats: PlanChatReference[] }) {
+    const current = await loadFullState()
+    const tree = current.trees.find((entry) => entry.id === input.treeId)
+    if (!tree) throw new MainPlanInputError('找不到对应的决策树。')
+    if (input.body.length > MAX_MAIN_PLAN_CHARS) throw new MainPlanInputError('方案正文超过 60,000 字符。')
+    const pieces: string[] = [], warnings: string[] = [], localSuggestions: PlanSuggestion[] = []
+    const refs: PlanChatReference[] = []
+    let sourceChars = 0
+    const appendSource = (text: string) => {
+      const separatorChars = pieces.length ? 2 : 0
+      const remaining = MAIN_PLAN_SOURCE_CHARS - sourceChars - separatorChars
+      if (remaining <= 0) { warnings.push('素材超过总预算，后续素材未读取；可减少勾选后重试。'); return }
+      const clipped = text.slice(0, remaining)
+      if (clipped.length < text.length) warnings.push('部分素材已按总字符预算截取。')
+      sourceChars += clipped.length + separatorChars
+      pieces.push(clipped)
+    }
+    for (const source of new Map(input.sources.map((entry) => [entry.nodeId, entry])).values()) {
+      const node = tree.nodes[source.nodeId]
+      if (!node) throw new MainPlanInputError('所选素材节点不存在。')
+      if (node.status === 'rejected') continue
+      const conclusion = node.conclusion.trim()
+      if (conclusion) {
+        appendSource(`节点：${node.title}（${node.status === 'decided' ? '已定案' : '未定案，仅供参考'}）\n${conclusion}`)
+        if (localSuggestions.length < 20) localSuggestions.push({ id: `suggestion-${localSuggestions.length + 1}`, type: 'add', heading: node.title.slice(0, 120), content: `${node.status === 'decided' ? '' : '**未定案参考**\n\n'}${conclusion.slice(0, 4000)}` })
+      }
+      const chatId = node.id === tree.rootId ? tree.rootChatId || node.chatId : node.chatId
+      if (source.readChat && chatId) refs.push({ chatId, botName: node.botName, title: node.title })
+    }
+    refs.push(...input.externalChats)
+    const normalized = normalizePlanChatReferences(refs)
+    if (normalized.omitted) warnings.push(`会话上限为 8 个，已忽略 ${normalized.omitted} 个额外会话。`)
+    let historyChars = 0
+    for (const ref of normalized.chats) {
+      const budget = Math.min(MAIN_PLAN_CHAT_CHARS, MAIN_PLAN_HISTORY_CHARS - historyChars, MAIN_PLAN_SOURCE_CHARS - sourceChars)
+      if (budget <= 0) { warnings.push('近期会话达到总字符预算，剩余会话未读取。'); break }
+      if (!cli.readChatHistory) { warnings.push('当前 CLI 不支持读取近期会话，已仅使用定论。'); break }
+      try {
+        const history = await cli.readChatHistory(ref.chatId, { limit: 60, maxChars: MAIN_PLAN_CHAT_CHARS })
+        const messages = filterDistillMessages(history.messages, MAIN_PLAN_CHAT_CHARS)
+        const rawText = messages.map((message) => `${message.role}: ${message.text}`).join('\n')
+        const text = rawText.slice(-budget)
+        historyChars += text.length
+        appendSource(`近期会话：${ref.title || ref.chatId}\n${text}`)
+        if (history.limited || rawText.length > budget) warnings.push(`「${ref.title || ref.chatId}」仅读取预算内近期对话。`)
+      } catch (error) { warnings.push(`读取「${ref.title || ref.chatId}」失败：${error instanceof Error ? error.message : String(error)}`) }
+    }
+    if (!pieces.length) throw new MainPlanInputError(`所选素材没有可读取内容。${warnings.join(' ')}`)
+    const result = ai.generateMainPlanSuggestions
+      ? await ai.generateMainPlanSuggestions({ body: input.body, sourceText: pieces.join('\n\n'), enableAi: current.settings.enableLocalAiAssist })
+      : { suggestions: [] as PlanSuggestion[], source: 'heuristic' as const, warning: '后台 AI 不可用，使用本地素材补充建议。' }
+    return { ...result, suggestions: result.source === 'heuristic' ? localSuggestions : result.suggestions, warnings: [...warnings, ...(result.warning ? [result.warning] : [])], sourceChars, historyChars }
+  }
+
+  async function summarizeMainPlan(body: string) {
+    if (!body.trim() || body.length > MAX_MAIN_PLAN_CHARS) throw new MainPlanInputError('请先填写不超过 60,000 字符的正文。')
+    const settings = await readSettings(orca)
+    return ai.summarizeMainPlan ? ai.summarizeMainPlan({ body, enableAi: settings.enableLocalAiAssist }) : { summary: extractMainPlanSummary(body), source: 'heuristic' as const }
+  }
+
+  const mainExecutionQueues = new Map<string, Promise<unknown>>()
+  async function sendMainExecution(input: MainExecutionInput & { expectedBody: string }) {
+    const previous = mainExecutionQueues.get(input.treeId) ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(async () => {
+      const current = await loadFullState()
+      const tree = current.trees.find((entry) => entry.id === input.treeId)
+      if (!tree) throw new MainPlanInputError('找不到对应的决策树。')
+      const payload = buildMainExecutionPayload(tree, input)
+      if (!payload.botName) throw new MainPlanInputError('请选择一个主线 Bot。')
+      if (input.expectedBody !== payload.body) throw new MainPlanInputError('素材已变化，请重新预览并确认后发送。')
+      let chatId = payload.chatId, chatTitle = tree.rootChatTitle
+      if (chatId) await cli.sendToExistingChat(payload.botName, chatId, payload.subject, payload.body)
+      else {
+        const created = await cli.sendToNewChat(payload.botName, payload.subject, payload.body)
+        if (!created.chatId || !isValidChatId(created.chatId)) throw new MainPlanInputError('内容已发出但未获取有效主线会话 ID，请先在 Bot 聊窗中确认，不要重复发送。')
+        chatId = normalizeChatId(created.chatId)
+        chatTitle = created.chatTitle
+      }
+      const resolvedChatId = chatId
+      try {
+        return await serializeStatePatch(async () => {
+          const latest = await loadFullState()
+          const index = latest.trees.findIndex((entry) => entry.id === input.treeId)
+          if (index < 0) throw new Error('发送期间决策树被删除。')
+          const live = latest.trees[index], now = nowFn()
+          const updatedTree: MindTree = { ...live, rootBotName: payload.botName, rootChatId: resolvedChatId, rootChatTitle: chatTitle, nodes: { ...live.nodes, [live.rootId]: { ...live.nodes[live.rootId], botName: payload.botName, chatId: resolvedChatId, chatTitle, chatClosed: false, updatedAt: now } }, merges: [...live.merges, { kind: 'main-execution', planRevision: payload.planRevision, mergedAt: now, summary: payload.body, nodeIds: payload.nodeIds, chatId: resolvedChatId, botName: payload.botName }], updatedAt: now }
+          const nextTrees = [...latest.trees]
+          nextTrees[index] = updatedTree
+          await saveFullState(nextTrees, latest.prefs, { skipCascadeDiff: true })
+          return { tree: updatedTree, chatId: resolvedChatId, botName: payload.botName }
+        })
+      } catch (error) { throw new Error(`内容已成功发送至主线会话 ${resolvedChatId}，但本地记录保存失败，请勿重复发送：${error instanceof Error ? error.message : String(error)}`) }
+    })
+    mainExecutionQueues.set(input.treeId, next)
+    try { return await next } finally { if (mainExecutionQueues.get(input.treeId) === next) mainExecutionQueues.delete(input.treeId) }
+  }
+
   function updateStatusBar(connectedClients: number, running: boolean): void {
     const text = running
       ? connectedClients > 0
@@ -2475,6 +2606,10 @@ export function registerWorkerHandlers(
     refreshChatting,
     distillConclusion,
     mergeToMain,
+    saveMainPlan: saveMainPlanState,
+    generateMainPlanSuggestions,
+    summarizeMainPlan,
+    sendMainExecution,
     onClientCountChange: (connectedClients) => {
       const running = Boolean(mainViewServer)
       orca.panels.post('mindtree.mainViewStatus', {

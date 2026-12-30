@@ -4,6 +4,10 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { BrowserTabInfo, CloseChatResult } from './cli.ts'
+import {
+  adoptPlanSuggestions, buildMainExecutionPayload, MainPlanConflict, MainPlanInputError, parsePlanSuggestions,
+  type MainExecutionInput, type MainPlanSaveInput, type PlanChatReference, type PlanSourceSelection, type PlanSuggestion
+} from './core/mainPlan.ts'
 import { computeSubtreeSourceVersion } from './core/distill.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
 import { computeMindMapLayout, type LayoutOptions, type TreeLayout } from './core/layout.ts'
@@ -67,6 +71,10 @@ export interface NodeCloseChatResult extends CloseChatResult {
 }
 
 export interface MainViewBackend {
+  saveMainPlan?(input: MainPlanSaveInput): Promise<{ tree: MindTree }>
+  generateMainPlanSuggestions?(input: { treeId: string; body: string; sources: PlanSourceSelection[]; externalChats: PlanChatReference[] }): Promise<{ suggestions: PlanSuggestion[]; source: 'ai' | 'heuristic'; warnings?: string[]; sourceChars?: number; historyChars?: number }>
+  summarizeMainPlan?(body: string): Promise<{ summary: string; source: 'ai' | 'heuristic'; warning?: string }>
+  sendMainExecution?(input: MainExecutionInput & { expectedBody: string }): Promise<{ tree: MindTree; chatId?: string; botName: string }>
   loadState(): Promise<FullStatePayload>
   saveState(trees: MindTree[], prefs: UserPrefs): Promise<FullStatePayload>
   listBots(): Promise<BotInfo[]>
@@ -326,7 +334,7 @@ const DEFAULT_ASSETS_DIR = fileURLToPath(new URL('./mainview', import.meta.url))
 
 async function computeAssetVersion(assetsDir: string): Promise<string> {
   const hash = crypto.createHash('sha256')
-  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js']
+  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js', 'mainPlan.js']
   let hashedAny = false
   for (const fileName of assetFiles) {
     try {
@@ -459,6 +467,11 @@ export async function startMainViewServer(
       if (method === 'GET' && url.pathname === '/assets/replyPreview.js') {
         const js = await readAsset('replyPreview.js')
         sendText(res, 200, 'application/javascript; charset=utf-8', js)
+        return
+      }
+
+      if (method === 'GET' && url.pathname === '/assets/mainPlan.js') {
+        sendText(res, 200, 'application/javascript; charset=utf-8', await readAsset('mainPlan.js'))
         return
       }
 
@@ -1228,6 +1241,71 @@ export async function startMainViewServer(
         return
       }
 
+      if (method === 'GET' && url.pathname === '/api/main-plan/external-chats') {
+        const botName = url.searchParams.get('botName')?.trim()
+        if (!botName) { sendJson(res, 200, { ok: true, bots: await backend.listBots() }); return }
+        const current = await backend.loadState()
+        const tree = current.trees.find((entry) => entry.id === url.searchParams.get('treeId'))
+        const used = new Set(tree ? [tree.rootChatId, ...Object.values(tree.nodes).map((node) => node.chatId)].filter(Boolean).map((id) => String(id).replace(/^orca_session_id:/, '')) : [])
+        const chats = (await backend.listChats(botName, true)).filter((chat) => !used.has(chat.id.replace(/^orca_session_id:/, ''))).sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, 40).map(({ id, title, closed, lastActivityAt }) => ({ id, title, closed, lastActivityAt }))
+        sendJson(res, 200, { ok: true, botName, chats })
+        return
+      }
+
+      if (method === 'POST' && url.pathname.startsWith('/api/main-plan/')) {
+        const body = await readJsonBody(req)
+        const treeId = typeof body.treeId === 'string' ? body.treeId : ''
+        const text = (key: string) => typeof body[key] === 'string' ? body[key] as string : ''
+        const ids = (key: string) => Array.isArray(body[key]) ? (body[key] as unknown[]).filter((id): id is string => typeof id === 'string') : []
+        const externalChats: PlanChatReference[] = Array.isArray(body.externalChats) ? body.externalChats.map((ref: unknown) => {
+          if (!ref || typeof ref !== 'object' || typeof (ref as Record<string, unknown>).chatId !== 'string') throw new MainPlanInputError('树外会话选择无效。')
+          const obj = ref as Record<string, unknown>
+          return { chatId: obj.chatId as string, botName: typeof obj.botName === 'string' ? obj.botName : undefined, title: typeof obj.title === 'string' ? obj.title : undefined }
+        }) : []
+        if (url.pathname === '/api/main-plan/save') {
+          if (!backend.saveMainPlan) throw new MainPlanInputError('当前后台不支持主线方案，请更新插件。')
+          const result = await backend.saveMainPlan({ treeId, body: text('body'), summary: text('summary'), expectedRevision: body.expectedRevision as number })
+          sendJson(res, 200, { ok: true, ...result, state: attachLayouts(await backend.loadState()) })
+          return
+        }
+        if (url.pathname === '/api/main-plan/suggestions') {
+          if (!backend.generateMainPlanSuggestions) throw new MainPlanInputError('当前后台不支持增量建议。')
+          const sources: PlanSourceSelection[] = Array.isArray(body.sources) ? body.sources.map((source: unknown) => {
+            if (!source || typeof source !== 'object' || typeof (source as Record<string, unknown>).nodeId !== 'string') throw new MainPlanInputError('节点素材选择无效。')
+            const obj = source as Record<string, unknown>
+            return { nodeId: obj.nodeId as string, readChat: obj.readChat === true }
+          }) : []
+          const result = await backend.generateMainPlanSuggestions({ treeId, body: text('body'), sources, externalChats })
+          sendJson(res, 200, { ok: true, ...result })
+          return
+        }
+        if (url.pathname === '/api/main-plan/summary') {
+          if (!backend.summarizeMainPlan) throw new MainPlanInputError('当前后台不支持生成摘要。')
+          sendJson(res, 200, { ok: true, ...await backend.summarizeMainPlan(text('body')) })
+          return
+        }
+        if (url.pathname === '/api/main-plan/adopt') {
+          const suggestions = parsePlanSuggestions(JSON.stringify(body.suggestions ?? []))
+          const resultBody = adoptPlanSuggestions(text('body'), suggestions, ids('selectedIds'))
+          sendJson(res, 200, { ok: true, body: resultBody })
+          return
+        }
+        if (url.pathname === '/api/main-plan/execution/preview' || url.pathname === '/api/main-plan/execution/send') {
+          const input: MainExecutionInput = { treeId, targetBotName: text('targetBotName'), includePlan: body.includePlan !== false, nodeIds: ids('nodeIds'), chatNodeIds: ids('chatNodeIds'), externalChats, includeAutoConclusion: body.includeAutoConclusion === true, instruction: text('instruction'), expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined }
+          if (url.pathname.endsWith('/preview')) {
+            const current = await backend.loadState()
+            const tree = current.trees.find((entry) => entry.id === treeId)
+            if (!tree) throw new MainPlanInputError('找不到对应的决策树。')
+            sendJson(res, 200, { ok: true, ...buildMainExecutionPayload(tree, input) })
+          } else {
+            if (!backend.sendMainExecution) throw new MainPlanInputError('当前后台不支持发回主线执行。')
+            const result = await backend.sendMainExecution({ ...input, expectedBody: text('expectedBody') })
+            sendJson(res, 200, { ok: true, ...result, state: attachLayouts(await backend.loadState()) })
+          }
+          return
+        }
+      }
+
       if (method === 'POST' && url.pathname === '/api/merge/preview') {
         const body = await readJsonBody(req)
         const treeId = typeof body.treeId === 'string' ? body.treeId : ''
@@ -1264,7 +1342,9 @@ export async function startMainViewServer(
       const msg = error instanceof Error ? error.message : String(error)
       backend.log?.(`MainView HTTP 请求异常：${msg}`)
       if (!res.headersSent) {
-        sendJson(res, 500, { ok: false, error: msg })
+        if (error instanceof MainPlanConflict) sendJson(res, 409, { ok: false, error: msg, code: error.code, currentRevision: error.currentRevision })
+        else if (error instanceof MainPlanInputError) sendJson(res, 400, { ok: false, error: msg, code: error.code })
+        else sendJson(res, 500, { ok: false, error: msg })
       }
     }
   })

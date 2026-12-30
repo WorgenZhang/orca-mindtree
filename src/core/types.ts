@@ -87,6 +87,8 @@ export interface MindNode {
 }
 
 export interface MergeRecord {
+  kind?: 'main-execution'
+  planRevision?: number
   mergedAt: number
   summary: string
   nodeIds: string[]
@@ -94,7 +96,15 @@ export interface MergeRecord {
   botName?: string
 }
 
+export interface MainPlan {
+  body: string
+  summary: string
+  revision: number
+  updatedAt: string
+}
+
 export interface MindTree {
+  mainPlan?: MainPlan
   id: string
   title: string
   rootId: string

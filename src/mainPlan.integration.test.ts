@@ -1,0 +1,197 @@
+import type { JsonValue } from 'orca/host'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { createAiAssist } from './ai.ts'
+import type { OrcaCli } from './cli.ts'
+import { createTree, addChildNode, updateNode, decideNode } from './core/tree.ts'
+import { registerWorkerHandlers, type RegisteredWorkerHandle } from './worker.ts'
+import { startMainViewServer, type MainViewServer } from './server.ts'
+import './protocol.ts'
+
+function initialTree(bound = true) {
+  let tree = createTree({ id: 'plan-integration', title: '主线集成', rootBotName: bound ? '主线Bot' : '', rootChatId: bound ? 'root-chat' : undefined, now: 1000 })
+  tree = updateNode(tree, tree.rootId, { conclusion: '原自动汇总结论不丢失' }, 1100)
+  tree = addChildNode(tree, tree.rootId, { id: 'choice', title: '认证定案', role: 'decision', now: 1200 }).tree
+  tree = updateNode(tree, 'choice', { botName: '主线Bot', chatId: 'choice-chat' }, 1300)
+  return decideNode(tree, 'choice', '采用短效令牌并保留撤销能力。', 1400)
+}
+async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?: boolean; failSend?: boolean } = {}) {
+  const calls = { read: [] as Array<{ chatId: string; limit?: number; maxChars?: number }>, new: [] as Array<{ botName: string; body: string }>, existing: [] as Array<{ botName: string; chatId: string; body: string }>, ai: [] as string[], lists: [] as string[] }
+  const cli: OrcaCli = {
+    async listBots() { calls.lists.push('bots'); return [{ id: 'bot', name: '主线Bot' }, { id: 'other', name: '其他Bot' }] },
+    async listChats(botName) { calls.lists.push(botName); return [{ id: 'root-chat', title: '主线旧窗', closed: true, lastActivityAt: 1 }, { id: 'choice-chat', title: '树内会话', lastActivityAt: 3 }, { id: 'outside-chat', title: '<外部参考>', lastActivityAt: 5 }] },
+    async readChatHistory(chatId, opts) { calls.read.push({ chatId, ...opts }); if (options.failRead) throw new Error('模拟会话不可读'); return { messages: [{ role: 'assistant', text: `结论：${'采用标准接口并检查输入参数。'.repeat(1200)}` }], limited: true } },
+    async sendToNewChat(botName, _subject, body) { calls.new.push({ botName, body }); return { chatId: 'created-main-chat', chatTitle: '新主线', raw: {} } },
+    async sendToExistingChat(botName, chatId, _subject, body) { if (options.failSend) throw new Error('模拟发送失败'); calls.existing.push({ botName, chatId, body }); return { raw: {} } },
+    async openChat() {}, async closeChat() { return { closed: true } },
+    async getActiveWorktree() { return null }, async listBrowserTabs() { return [] },
+    async createBrowserTab() { return {} }, async switchBrowserTab() {}, async navigateBrowserTab() {}
+  }
+  const host = mockHost({ settings: { enableLocalAiAssist: options.ai === true, closeChildChatOnDecide: false }, storage: { 'mindtree.state.v1': JSON.parse(JSON.stringify({ version: 1, trees: [tree], prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false } })) as JsonValue } })
+  let handle: RegisteredWorkerHandle | undefined, server: MainViewServer | undefined
+  const worker = await mountWorker({
+    default(orca: OrcaWorkerApi) {
+      handle = registerWorkerHandlers(orca, {
+        cli, ai: createAiAssist({ invokeModel: async (prompt) => { calls.ai.push(prompt); return prompt.includes('JSON 数组') ? '[{"type":"add","heading":"验证","content":"增加边界验证。"}]' : '采用短效令牌并完成边界验证。' } }),
+        backgroundSync: { enabled: false }, autoDistill: { enabled: false },
+        startServer: async (backend) => { server = await startMainViewServer(backend); return server }
+      })
+    },
+    async deactivate() { await handle?.dispose() }
+  }, { host })
+  await handle!.ensureServerRunning()
+  const api = async (path: string, body?: unknown) => {
+    const res = await fetch(`${server!.baseUrl}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${server!.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+    const data = res.headers.get('content-type')?.includes('application/json') ? await res.json() : { text: await res.text() }
+    return { status: res.status, data: data as any }
+  }
+  return { worker, calls, api, server: server! }
+}
+
+describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
+  test('保存方案保留原结论，连续版本递增，409 冲突与并行保存只允许一个成功', async () => {
+    const f = await fixture()
+    try {
+      const first = await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '# 手写方案', summary: '', expectedRevision: 0 })
+      assert.equal(first.status, 200)
+      assert.equal(first.data.tree.mainPlan.revision, 1)
+      assert.equal(first.data.tree.nodes[first.data.tree.rootId].conclusion, '原自动汇总结论不丢失')
+      const conflict = await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '陈旧覆盖', summary: '', expectedRevision: 0 })
+      assert.equal(conflict.status, 409)
+      assert.equal(conflict.data.code, 'MAIN_PLAN_CONFLICT')
+      assert.equal(conflict.data.currentRevision, 1)
+      const results = await Promise.all(['A', 'B'].map((body) => f.api('/api/main-plan/save', { treeId: 'plan-integration', body, summary: '摘要', expectedRevision: 1 })))
+      assert.deepEqual(results.map((result) => result.status).sort(), [200, 409])
+      const final = await f.api('/api/state')
+      assert.equal(final.data.trees[0].mainPlan.revision, 2)
+      const missingRevision = await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '无版本', summary: '' })
+      assert.equal(missingRevision.status, 400)
+    } finally { await f.worker.deactivate() }
+  })
+  test('旧 panel 全状态写入、普通节点编辑和提炼不会擦掉单独保存的方案', async () => {
+    const f = await fixture()
+    try {
+      const old = await f.worker.request('mindtree.loadState')
+      await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '必须保留', summary: '新摘要', expectedRevision: 0 })
+      await f.worker.request('mindtree.saveState', { trees: old.trees, prefs: old.prefs })
+      const current = await f.worker.request('mindtree.loadState')
+      assert.equal(current.trees[0].mainPlan?.body, '必须保留')
+      await f.api('/api/nodes/update', { treeId: 'plan-integration', nodeId: 'choice', patch: { title: '新标题' } })
+      const latest = await f.api('/api/state')
+      assert.equal(latest.data.trees[0].mainPlan.revision, 1)
+    } finally { await f.worker.deactivate() }
+  })
+  test('素材生成只读勾选会话、按 60 条与双预算清洗，AI 只调用单次后台通道', async () => {
+    const f = await fixture(initialTree(), { ai: true })
+    try {
+      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '手写方案原文', sources: [{ nodeId: 'choice', readChat: true }], externalChats: [{ chatId: 'orca_session_id:choice-chat' }, { chatId: 'outside-chat' }] })
+      assert.equal(result.status, 200)
+      assert.equal(result.data.source, 'ai')
+      assert.equal(result.data.suggestions.length, 1)
+      assert.equal(f.calls.ai.length, 1)
+      assert.ok(f.calls.ai[0].includes('手写方案原文'))
+      assert.equal(f.calls.read.length, 2)
+      assert.ok(f.calls.read.every((call) => call.limit === 60 && call.maxChars === 6000))
+      assert.ok(result.data.historyChars <= 12000)
+      assert.ok(result.data.sourceChars <= 32000)
+      assert.equal(f.calls.new.length + f.calls.existing.length, 0)
+      const summary = await f.api('/api/main-plan/summary', { body: '# 正文\n完成边界验证。' })
+      assert.equal(summary.status, 200)
+      assert.equal(summary.data.source, 'ai')
+      assert.equal(f.calls.ai.length, 2)
+    } finally { await f.worker.deactivate() }
+  })
+  test('AI 禁用或会话不可读时清晰提示并本地降级，不建临时 Bot 聊窗', async () => {
+    const f = await fixture(initialTree(), { failRead: true })
+    try {
+      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [{ nodeId: 'choice', readChat: true }], externalChats: [] })
+      assert.equal(result.status, 200)
+      assert.equal(result.data.source, 'heuristic')
+      assert.equal(result.data.suggestions[0].content, '采用短效令牌并保留撤销能力。')
+      assert.ok(result.data.warnings.some((warning: string) => warning.includes('模拟会话不可读')))
+      assert.equal(f.calls.ai.length, 0)
+      assert.equal(f.calls.new.length, 0)
+      const adopt = await f.api('/api/main-plan/adopt', { body: '## 认证定案\n手写原文', suggestions: result.data.suggestions, selectedIds: ['suggestion-1'] })
+      assert.equal(adopt.status, 200)
+      assert.ok(adopt.data.body.includes('手写原文'))
+      assert.ok(adopt.data.body.includes('采用短效令牌'))
+      assert.equal((await f.api('/api/state')).data.trees[0].mainPlan, undefined, '采纳仅更新草稿，不隐式保存')
+    } finally { await f.worker.deactivate() }
+  })
+  test('会话总预算最多 24k，树外列表调用官方封装并过滤当前树、按近期排序', async () => {
+    const f = await fixture(initialTree(), { ai: true })
+    try {
+      const list = await f.api('/api/main-plan/external-chats?treeId=plan-integration&botName=主线Bot')
+      assert.equal(list.status, 200)
+      assert.deepEqual(list.data.chats.map((chat: { id: string }) => chat.id), ['outside-chat'])
+      assert.ok(!('lastSaid' in list.data.chats[0]))
+      assert.equal((await f.api('/api/main-plan/external-chats')).data.bots.length, 2)
+      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [], externalChats: Array.from({ length: 8 }, (_, i) => ({ chatId: `outside-${i}` })) })
+      assert.equal(result.status, 200)
+      assert.ok(result.data.historyChars <= 24000)
+      assert.ok(f.calls.read.length <= 4)
+      assert.ok(result.data.warnings.some((warning: string) => warning.includes('总字符预算')))
+    } finally { await f.worker.deactivate() }
+  })
+  test('执行预览与发送正文完全一致，复用已绑定主线，记录执行次数并拒绝预览后素材变化', async () => {
+    const f = await fixture()
+    try {
+      await f.api('/api/main-plan/save', { treeId: 'plan-integration', body: '# 主线方案\n实施蓝图', summary: '', expectedRevision: 0 })
+      const selection = { treeId: 'plan-integration', expectedRevision: 1, nodeIds: ['choice'], chatNodeIds: ['choice'], externalChats: [{ chatId: 'outside-chat' }], instruction: '完成验证' }
+      const preview = await f.api('/api/main-plan/execution/preview', selection)
+      assert.equal(preview.status, 200)
+      assert.equal(preview.data.stats.chats, 2)
+      assert.ok(!preview.data.body.includes('原自动汇总结论不丢失'))
+      const sent = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: preview.data.body })
+      assert.equal(sent.status, 200)
+      assert.equal(f.calls.existing[0].chatId, 'root-chat')
+      assert.equal(f.calls.existing[0].body, preview.data.body)
+      assert.equal(f.calls.new.length, 0)
+      assert.equal(f.calls.read.length, 0, '发回只附官方指针，不预读取全文')
+      assert.equal(sent.data.tree.merges[0].kind, 'main-execution')
+      assert.equal(sent.data.tree.merges[0].planRevision, 1)
+      const changed = await f.api('/api/main-plan/execution/send', { ...selection, instruction: '改变指令', expectedBody: preview.data.body })
+      assert.equal(changed.status, 400)
+      assert.equal(f.calls.existing.length, 1)
+      const normalRoot = await f.api('/api/dispatch', { treeId: 'plan-integration', nodeIds: [sent.data.tree.rootId], targetBotName: '主线Bot' })
+      assert.equal(normalRoot.status, 200)
+      assert.equal(normalRoot.data.results.length, 0)
+      assert.equal(f.calls.existing.length, 1, '主线普通续派被过滤，未发送')
+      assert.equal(f.calls.new.length, 0)
+    } finally { await f.worker.deactivate() }
+  })
+  test('未绑定时选 Bot 自动新建主线聊窗并回绑 root 字段，再发送续用同窗', async () => {
+    const f = await fixture(initialTree(false))
+    try {
+      const selection = { treeId: 'plan-integration', targetBotName: '其他Bot', instruction: '完成实施' }
+      const preview = await f.api('/api/main-plan/execution/preview', selection)
+      const first = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: preview.data.body })
+      assert.equal(first.status, 200)
+      assert.equal(first.data.tree.rootBotName, '其他Bot')
+      assert.equal(first.data.tree.rootChatId, 'created-main-chat')
+      assert.equal(first.data.tree.nodes[first.data.tree.rootId].chatId, 'created-main-chat')
+      const secondPreview = await f.api('/api/main-plan/execution/preview', selection)
+      const second = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: secondPreview.data.body })
+      assert.equal(second.status, 200)
+      assert.equal(f.calls.new.length, 1)
+      assert.equal(f.calls.existing[0].chatId, 'created-main-chat')
+      assert.equal(second.data.tree.merges.length, 2)
+    } finally { await f.worker.deactivate() }
+  })
+  test('发送失败不写 merges，非法素材、摘要、空执行包均明确拒绝', async () => {
+    const f = await fixture(initialTree(), { failSend: true })
+    try {
+      const selection = { treeId: 'plan-integration', instruction: '推进' }
+      const preview = await f.api('/api/main-plan/execution/preview', selection)
+      const failed = await f.api('/api/main-plan/execution/send', { ...selection, expectedBody: preview.data.body })
+      assert.equal(failed.status, 500)
+      assert.ok(failed.data.error.includes('模拟发送失败'))
+      assert.equal((await f.api('/api/state')).data.trees[0].merges.length, 0)
+      assert.equal((await f.api('/api/main-plan/execution/preview', { treeId: 'plan-integration' })).status, 400)
+      assert.equal((await f.api('/api/main-plan/summary', { body: '' })).status, 400)
+      assert.equal((await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [{ nodeId: '不存在' }] })).status, 400)
+      assert.equal((await f.api('/api/main-plan/execution/preview', { treeId: 'plan-integration', externalChats: [{ chatId: 'msg_no' }] })).status, 400)
+      assert.equal((await f.api('/assets/mainPlan.js')).status, 200)
+    } finally { await f.worker.deactivate() }
+  })
+})

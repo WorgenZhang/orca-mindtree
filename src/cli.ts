@@ -187,7 +187,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 export function resolveOrcaBinary(): string {
-  const fromEnv = process.env.ORCA_CLI_PATH?.trim()
+  const fromEnv = process.env.ORCA_CLI_PATH?.trim() || process.env.ORCA_CLI_COMMAND?.trim()
   if (fromEnv) return fromEnv
 
   const candidates = [

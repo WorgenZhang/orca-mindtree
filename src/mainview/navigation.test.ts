@@ -1,6 +1,7 @@
 import { assert, describe, test } from 'orca/testing'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
+import { getMainPlanDisplayConclusion, hasMainPlanContent } from './mainPlan.js'
 import {
   normalizeCanvasWheel, computeCanvasWheelViewport, isCanvasInputTarget, canNavigateCanvas,
   shouldStartHandPan, getArrowNavigationTarget, getCruiseTargets, getNextCruiseTarget,
@@ -175,12 +176,13 @@ function interactionHarness() {
     matchMedia: () => ({ matches: false })
   })
   const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8')
-    .replace(/^import .*\n/, '')
+    .replace(/^import .*\n/gm, '')
     .replace(/^export /gm, '')
     .replace('  void init()', '')
   const harness = runInNewContext(`${source}\nrenderInspector = () => {};\nwireEvents();\n({ state, canvas, dragReparent, nodeLocator, get focusTimer() { return canvasFocusDelayTimer }, get adjusted() { return userAdjustedViewport }, get space() { return spaceHeld }, arm() { canvasFocusDelayTimer = window.setTimeout(() => {}, 120); canvasPanAnimRaf = window.requestAnimationFrame(() => {}) } })`, {
     window: win, document: doc, URLSearchParams, Element: FakeElement, CSS: { escape: (s: string) => s },
-    formatReplyPreviewInline: (s: string) => s, renderReplyPreviewHtml: (s: string) => s
+    formatReplyPreviewInline: (s: string) => s, renderReplyPreviewHtml: (s: string) => s,
+    getMainPlanDisplayConclusion, hasMainPlanContent
   })
   harness.state.trees = JSON.parse(JSON.stringify([{ ...tree, id: 't', merges: [] }]))
   harness.state.activeTreeId = 't'

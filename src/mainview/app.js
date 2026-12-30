@@ -1,4 +1,5 @@
 import { formatReplyPreviewInline, renderReplyPreviewHtml } from './replyPreview.js'
+import { getMainPlanDisplayConclusion, hasMainPlanContent, openMainPlanEditor, openMainExecutionModal } from './mainPlan.js'
 
 const BRANCH_ROLE_ORDER = ['explore', 'decision', 'implement']
 
@@ -1904,12 +1905,13 @@ async function apiRequest(path, options = {}) {
   }
 
   let res
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const maxAttempts = options.retry === false ? 1 : 2
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       res = await fetch(path, fetchOpts)
       break
     } catch (err) {
-      if (attempt === 0 && isNetworkFetchError(err)) {
+      if (attempt + 1 < maxAttempts && isNetworkFetchError(err)) {
         await new Promise((r) => window.setTimeout(r, 900))
         continue
       }
@@ -2815,8 +2817,9 @@ function renderMindMap(tree) {
       : ''
 
     let noteHtml = ''
-    if (node.conclusion && node.conclusion.trim()) {
-      const cleanNote = node.conclusion.trim()
+    const displayConclusion = getMainPlanDisplayConclusion(tree, node)
+    if (displayConclusion && displayConclusion.trim()) {
+      const cleanNote = displayConclusion.trim()
       const lineCount = countConclusionLines(cleanNote)
       const displayNote =
         cleanNote.includes('\n') || cleanNote.startsWith('- ') ? cleanNote : `✓ ${cleanNote}`
@@ -2852,7 +2855,7 @@ function renderMindMap(tree) {
 
     card.innerHTML =
       `<div class="mv-node-top">` +
-      `<span class="mv-node-role">${dragHandleHtml}<span class="mv-role-pill ${roleMeta.badgeClass}">${roleMeta.icon} ${roleMeta.shortLabel}</span></span>` +
+      `<span class="mv-node-role">${dragHandleHtml}<span class="mv-role-pill ${roleMeta.badgeClass}">${roleMeta.icon} ${roleMeta.shortLabel}</span>${isRootNode && hasMainPlanContent(tree) ? '<span class="mv-plan-md-badge" title="已有可选 Markdown 方案或自定义摘要">MD</span>' : ''}</span>` +
       `<span class="mv-status-dot mv-status-${statusClass}">${statusInner}</span>` +
       `</div>` +
       `<div class="mv-node-title">${escapeHtml(node.title)}</div>` +
@@ -3003,8 +3006,9 @@ function renderOutline(tree) {
       : ''
 
     let detailHtml = ''
-    if (node.conclusion && node.conclusion.trim()) {
-      const cleanConclusion = node.conclusion.trim()
+    const displayConclusion = getMainPlanDisplayConclusion(tree, node)
+    if (displayConclusion && displayConclusion.trim()) {
+      const cleanConclusion = displayConclusion.trim()
       const lineCount = countConclusionLines(cleanConclusion)
       const isBulletBlock = cleanConclusion.includes('\n') || cleanConclusion.startsWith('- ')
       const blockLabel =
@@ -3045,6 +3049,7 @@ function renderOutline(tree) {
       `${dragHandleHtml}` +
       `<span class="mv-role-pill ${roleMeta.badgeClass}">${roleMeta.icon} ${roleMeta.shortLabel}</span>` +
       `<span class="mv-outline-title">${escapeHtml(node.title)}</span>` +
+      (isRootRow && hasMainPlanContent(tree) ? '<span class="mv-plan-md-badge">MD</span>' : '') +
       `</div>` +
       `<span class="mv-status-dot mv-status-${statusClass}">${statusInner}</span>` +
       `</div>` +
@@ -3337,6 +3342,13 @@ function renderInspector(tree) {
 
   dom.inspector.hidden = false
   const isRoot = node.id === tree.rootId || node.role === 'root'
+  const workbench = byId('insp-main-plan')
+  workbench.hidden = !isRoot
+  if (isRoot) {
+    byId('insp-main-plan-status').textContent = `方案 ${(tree.mainPlan?.body || '').length.toLocaleString()} 字符 · 已发回 ${tree.merges.filter((record) => record.kind === 'main-execution').length} 次`
+    byId('btn-main-plan-edit').onclick = () => openMainPlanEditor(tree, mainPlanModalHost())
+    byId('btn-main-plan-execute').onclick = () => openMainExecutionModal(tree, mainPlanModalHost())
+  }
   const canonicalRole = normalizeRole(node.role, isRoot)
   const roleMeta = ROLE_META[canonicalRole]
   const statusMeta = STATUS_META[node.status] || STATUS_META.todo
@@ -4214,6 +4226,14 @@ function ensurePollingState() {
 
 /* ==================== Modals ==================== */
 
+function mainPlanModalHost() {
+  return {
+    doc: document, modal: dom.modalDialog, api: apiRequest,
+    openModal, closeModal, setCleanup: (cleanup) => { activeModalCleanup = cleanup },
+    applyState: applyServerState, getTree: (id) => state.trees.find((tree) => tree.id === id), toast: showToast
+  }
+}
+
 function closeModal() {
   if (typeof activeModalCleanup === 'function') {
     const fn = activeModalCleanup
@@ -4225,7 +4245,7 @@ function closeModal() {
     }
   }
   dom.modalBackdrop.hidden = true
-  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide')
+  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide', 'is-main-plan')
   dom.modalDialog.innerHTML = ''
 }
 
@@ -4242,7 +4262,7 @@ function openModal(title, bodyNode, footerNodes) {
       // ignore
     }
   }
-  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide')
+  dom.modalDialog.classList.remove('is-wide', 'is-dispatch-wide', 'is-main-plan')
   dom.modalDialog.innerHTML = ''
 
   const head = document.createElement('div')
