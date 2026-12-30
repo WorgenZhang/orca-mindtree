@@ -142,7 +142,13 @@ const FAST_CODEX_EXTRA_ARGS = [
   '--web-search',
   'disabled',
   '--effort',
-  'low'
+  'low',
+  '--reasoning-summary',
+  'none',
+  '-c',
+  'approval_policy="never"',
+  '-c',
+  'check_for_update_on_startup=false'
 ] as const
 
 const UNSUPPORTED_FLAG_RE =
@@ -150,6 +156,25 @@ const UNSUPPORTED_FLAG_RE =
 
 const UNAUTHENTICATED_CLAUDE_RE =
   /not logged in|please run \/login|codex login|invalid api key|missing api key|authentication_error|unauthorized|no api key/i
+
+const NON_FATAL_CLI_NOISE_RE =
+  /^\[claude-code:unrecognized_model\]|^Claude Code doesn't recognize the model\b|codex_core::session::session:\s*failed to load skill\b|codex_models_manager::manager:\s*failed to refresh available models\b|^WARNING:\s*This thread is configured to ask a human for approval|^-\s*To (?:review requests|change the thread|disable approval)|^warning:\s*Configured service tier\b|^OpenAI Codex v|^-{4,}$|^(?:workdir|model|provider|approval|sandbox|reasoning effort|reasoning summaries|session id):/i
+
+const LIKELY_FATAL_ERROR_LINE_RE =
+  /\b(?:error|failed|timed out|timeout|refused|denied|invalid|unreachable|disconnect|exception|unauthorized|forbidden|econnreset|etimedout)\b/i
+
+const TRANSIENT_CODEX_NETWORK_RE =
+  /request timed out|reconnecting\.\.\.|econnreset|etimedout|socket hang up|connection reset|broken pipe|unexpected eof|tls handshake|temporary failure/i
+
+const MAX_STDERR_CAPTURE_CHARS = 16_384
+const LOOPBACK_NO_PROXY_HOSTS = ['localhost', '127.0.0.1', '::1'] as const
+const PLUGIN_HOST_STRIP_ENV_KEYS = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'ELECTRON_RUN_AS_NODE',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE'
+] as const
 
 const LOCAL_CLAUDE_UNAVAILABLE_TTL_MS = 5 * 60 * 1000
 const DARWIN_PROXY_CACHE_TTL_MS = 60 * 1000
@@ -179,6 +204,28 @@ export function resetLocalClaudeProbeCache(): void {
   cachedDarwinProxy = null
 }
 
+export function mergeNoProxyValue(
+  existing: string | undefined,
+  extraHosts: readonly string[] = []
+): string {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (raw: string) => {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(trimmed)
+  }
+  if (existing) {
+    for (const part of existing.split(',')) push(part)
+  }
+  for (const host of LOOPBACK_NO_PROXY_HOSTS) push(host)
+  for (const host of extraHosts) push(host)
+  return out.join(',')
+}
+
 /**
  * Parses `scutil --proxy` output on macOS into standard HTTP/HTTPS/ALL_PROXY variables.
  * Used when the Orca plugin worker utility process does not inherit shell proxy env vars.
@@ -188,6 +235,15 @@ export function parseDarwinScutilProxy(output: string): Record<string, string> {
     const match = new RegExp(`^\\s*${key}\\s*:\\s*(.+?)\\s*$`, 'm').exec(output)
     return match?.[1]?.trim() || undefined
   }
+  const exceptions: string[] = []
+  const exceptionsBlock = /ExceptionsList\s*:\s*<array>\s*\{([\s\S]*?)\}/m.exec(output)?.[1]
+  if (exceptionsBlock) {
+    for (const line of exceptionsBlock.split(/\r?\n/)) {
+      const entry = /^\s*\d+\s*:\s*(.+?)\s*$/.exec(line)?.[1]?.trim()
+      if (entry) exceptions.push(entry)
+    }
+  }
+
   const env: Record<string, string> = {}
   const httpEnabled = get('HTTPEnable') === '1'
   const httpHost = get('HTTPProxy')
@@ -211,13 +267,14 @@ export function parseDarwinScutilProxy(output: string): Record<string, string> {
     env.HTTPS_PROXY = httpsUrl
     env.https_proxy = httpsUrl
   }
-  const allUrl = httpsUrl || httpUrl || socksUrl
+  const allUrl = socksUrl || httpsUrl || httpUrl
   if (allUrl) {
     env.ALL_PROXY = allUrl
     env.all_proxy = allUrl
     env.NODE_USE_ENV_PROXY = '1'
-    env.NO_PROXY = 'localhost,127.0.0.1,::1'
-    env.no_proxy = 'localhost,127.0.0.1,::1'
+    const noProxy = mergeNoProxyValue(undefined, exceptions)
+    env.NO_PROXY = noProxy
+    env.no_proxy = noProxy
   }
   return env
 }
@@ -243,20 +300,40 @@ function resolveDarwinSystemProxyEnv(): Record<string, string> {
   }
 }
 
-function buildLocalAiEnv(): NodeJS.ProcessEnv {
-  const env = buildAugmentedEnv()
-  delete env.CLAUDECODE
-  delete env.CLAUDE_CODE_ENTRYPOINT
+export function buildLocalAiEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  darwinProxyOverride?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const env = buildAugmentedEnv(baseEnv)
+  for (const key of PLUGIN_HOST_STRIP_ENV_KEYS) {
+    delete env[key]
+  }
   const hasExplicitProxy = Boolean(
     env.HTTP_PROXY || env.HTTPS_PROXY || env.ALL_PROXY || env.http_proxy || env.https_proxy || env.all_proxy
   )
   if (!hasExplicitProxy) {
-    const sysProxy = resolveDarwinSystemProxyEnv()
+    const sysProxy = darwinProxyOverride ?? resolveDarwinSystemProxyEnv()
     for (const [k, v] of Object.entries(sysProxy)) {
       if (!env[k]) env[k] = v
     }
   }
+  const hasAnyProxy = Boolean(
+    env.HTTP_PROXY || env.HTTPS_PROXY || env.ALL_PROXY || env.http_proxy || env.https_proxy || env.all_proxy
+  )
+  if (hasAnyProxy) {
+    const mergedNoProxy = mergeNoProxyValue(env.NO_PROXY || env.no_proxy)
+    env.NO_PROXY = mergedNoProxy
+    env.no_proxy = mergedNoProxy
+    if (!env.NODE_USE_ENV_PROXY) {
+      env.NODE_USE_ENV_PROXY = '1'
+    }
+  }
   return env
+}
+
+function appendBoundedTail(current: string, chunk: string): string {
+  const next = current + chunk
+  return next.length > MAX_STDERR_CAPTURE_CHARS ? next.slice(-MAX_STDERR_CAPTURE_CHARS) : next
 }
 
 export function classifyLocalClaudeFailure(params: {
@@ -280,14 +357,17 @@ export function classifyLocalClaudeFailure(params: {
       failureReason: '本机 Claude CLI 未登录，已自动切换本地结构化抽取'
     }
   }
-  const firstLine = combined
+  const allLines = combined
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0 && !line.startsWith('[claude-code:unrecognized_model]'))
-  if (firstLine) {
+    .filter((line) => line.length > 0)
+  const cleanLines = allLines.filter((line) => !NON_FATAL_CLI_NOISE_RE.test(line))
+  const fatalMatch = [...cleanLines].reverse().find((line) => LIKELY_FATAL_ERROR_LINE_RE.test(line))
+  const picked = fatalMatch ?? cleanLines[0] ?? allLines[allLines.length - 1]
+  if (picked) {
     return {
       failureKind: 'runtime_error',
-      failureReason: `本机静默 AI 调用失败：${firstLine.slice(0, 120)}`
+      failureReason: `本机静默 AI 调用失败：${picked.slice(0, 140)}`
     }
   }
   return {
@@ -406,7 +486,7 @@ function spawnClaudeOnce(
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
-      if (stderr.length < 4096) stderr += chunk
+      stderr = appendBoundedTail(stderr, chunk)
     })
     child.on('error', (err) =>
       finish({
@@ -494,7 +574,7 @@ async function spawnCodexOnce(
       })
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', (chunk: string) => {
-        if (stderr.length < 4096) stderr += chunk
+        stderr = appendBoundedTail(stderr, chunk)
       })
       child.on('error', (err) =>
         finish({
@@ -577,15 +657,31 @@ async function tryRunLocalCodexDetailed(
     ? [...BASE_CODEX_ARGS, ...FAST_CODEX_EXTRA_ARGS]
     : [...BASE_CODEX_ARGS]
 
+  const startedAt = Date.now()
   const first = await spawnCodexOnce(binary, primaryArgs, prompt, timeoutMs)
   if (first.text !== null) return first
 
   let finalResult = first
   if (supportsFastCodexFlags && first.unsupportedFlag) {
     supportsFastCodexFlags = false
-    const fallback = await spawnCodexOnce(binary, BASE_CODEX_ARGS, prompt, timeoutMs)
+    const remainingMs = Math.max(10_000, timeoutMs - (Date.now() - startedAt))
+    const fallback = await spawnCodexOnce(binary, BASE_CODEX_ARGS, prompt, remainingMs)
     if (fallback.text !== null) return fallback
     finalResult = fallback
+  } else if (
+    first.failureKind === 'runtime_error' &&
+    TRANSIENT_CODEX_NETWORK_RE.test(first.failureReason || '')
+  ) {
+    const remainingMs = timeoutMs - (Date.now() - startedAt)
+    if (remainingMs >= 15_000) {
+      cachedDarwinProxy = null
+      const retryArgs = supportsFastCodexFlags
+        ? [...BASE_CODEX_ARGS, ...FAST_CODEX_EXTRA_ARGS]
+        : [...BASE_CODEX_ARGS]
+      const retry = await spawnCodexOnce(binary, retryArgs, prompt, remainingMs)
+      if (retry.text !== null) return retry
+      finalResult = retry
+    }
   }
 
   if (finalResult.failureKind === 'unauthenticated') {

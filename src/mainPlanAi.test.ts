@@ -1,5 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
-import { createAiAssist, parseDarwinScutilProxy } from './ai.ts'
+import { buildLocalAiEnv, classifyLocalClaudeFailure, createAiAssist, mergeNoProxyValue, parseDarwinScutilProxy } from './ai.ts'
 import { parsePlanSuggestions } from './core/mainPlan.ts'
 
 describe('主线方案只复用后台单次 AI 通道', () => {
@@ -73,7 +73,7 @@ describe('主线方案只复用后台单次 AI 通道', () => {
     assert.equal(count, 1)
   })
 
-  test('parseDarwinScutilProxy 能解析 macOS 系统代理供插件 worker 子进程复用', () => {
+  test('parseDarwinScutilProxy 能解析 macOS 系统代理、SOCKS 与 ExceptionsList 供插件 worker 子进程复用', () => {
     const env = parseDarwinScutilProxy(`
 <dictionary> {
   HTTPEnable : 1
@@ -89,5 +89,81 @@ describe('主线方案只复用后台单次 AI 通道', () => {
     assert.equal(env.ALL_PROXY, 'http://127.0.0.1:6785')
     assert.equal(env.NODE_USE_ENV_PROXY, '1')
     assert.ok(env.NO_PROXY.includes('localhost'))
+    assert.ok(env.NO_PROXY.includes('127.0.0.1'))
+    assert.ok(env.NO_PROXY.includes('::1'))
+
+    const withSocks = parseDarwinScutilProxy(`
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : localhost
+    1 : 127.*
+    2 : *.local
+  }
+  HTTPEnable : 1
+  HTTPPort : 6785
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 6785
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 6785
+  SOCKSProxy : 127.0.0.1
+}
+`)
+    assert.equal(withSocks.HTTP_PROXY, 'http://127.0.0.1:6785')
+    assert.equal(withSocks.HTTPS_PROXY, 'http://127.0.0.1:6785')
+    assert.equal(withSocks.ALL_PROXY, 'socks5h://127.0.0.1:6785')
+    assert.ok(withSocks.NO_PROXY.includes('127.0.0.1'))
+    assert.ok(withSocks.NO_PROXY.includes('*.local'))
+  })
+
+  test('buildLocalAiEnv 始终为代理环境放行回环 NO_PROXY 并剥离插件宿主 IPC/嵌套环境变量', () => {
+    const envWithEmptyNoProxy = buildLocalAiEnv({
+      PATH: '/usr/bin:/bin',
+      HTTP_PROXY: 'http://127.0.0.1:6785',
+      HTTPS_PROXY: 'http://127.0.0.1:6785',
+      NO_PROXY: '',
+      no_proxy: '',
+      CLAUDECODE: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'orca',
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_CHANNEL_FD: '3',
+      NODE_CHANNEL_SERIALIZATION_MODE: 'advanced'
+    })
+    assert.equal(envWithEmptyNoProxy.CLAUDECODE, undefined)
+    assert.equal(envWithEmptyNoProxy.CLAUDE_CODE_ENTRYPOINT, undefined)
+    assert.equal(envWithEmptyNoProxy.ELECTRON_RUN_AS_NODE, undefined)
+    assert.equal(envWithEmptyNoProxy.NODE_CHANNEL_FD, undefined)
+    assert.equal(envWithEmptyNoProxy.NODE_CHANNEL_SERIALIZATION_MODE, undefined)
+    assert.ok(envWithEmptyNoProxy.NO_PROXY?.includes('localhost'))
+    assert.ok(envWithEmptyNoProxy.NO_PROXY?.includes('127.0.0.1'))
+    assert.ok(envWithEmptyNoProxy.NO_PROXY?.includes('::1'))
+    assert.equal(envWithEmptyNoProxy.no_proxy, envWithEmptyNoProxy.NO_PROXY)
+    assert.equal(envWithEmptyNoProxy.NODE_USE_ENV_PROXY, '1')
+
+    assert.equal(
+      mergeNoProxyValue('corp.internal,localhost', ['10.*']),
+      'corp.internal,localhost,127.0.0.1,::1,10.*'
+    )
+  })
+
+  test('classifyLocalClaudeFailure 过滤 Codex 启动期非致命 stderr 噪音并定位真正终态错误', () => {
+    const classified = classifyLocalClaudeFailure({
+      code: 1,
+      stdout: '',
+      stderr: [
+        '2026-12-30T08:58:40.001Z ERROR codex_core::session::session: failed to load skill /tmp/a/SKILL.md: missing YAML frontmatter',
+        'WARNING: This thread is configured to ask a human for approval.',
+        'OpenAI Codex v0.180.0',
+        '--------',
+        'model: gpt-6-luna',
+        '2026-12-30T08:58:44.311Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out',
+        'ERROR: stream disconnected before completion: upstream gateway returned 502'
+      ].join('\n')
+    })
+    assert.equal(classified.failureKind, 'runtime_error')
+    assert.ok(classified.failureReason.includes('upstream gateway returned 502'))
+    assert.ok(!classified.failureReason.includes('failed to load skill'))
+    assert.ok(!classified.failureReason.includes('failed to refresh available models'))
   })
 })

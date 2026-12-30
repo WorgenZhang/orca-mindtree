@@ -1937,7 +1937,6 @@ const dom = IS_BROWSER
   btnInspJump: byId('btn-insp-jump'),
   btnInspRebind: byId('btn-insp-rebind'),
   btnInspDispatch: byId('btn-insp-dispatch'),
-  btnInspMergeTrunk: byId('btn-insp-merge-trunk'),
   inspQueueBanner: byId('insp-queue-banner'),
   inspQueueHead: byId('insp-queue-head'),
   inspQueueReason: byId('insp-queue-reason'),
@@ -3414,13 +3413,13 @@ function renderMindMap(tree) {
   const treeProg = getTreeProgress(tree)
   if (treeProg.decided > 0) {
     const historySuffix =
-      tree.merges.length > 0 ? ` · 已合回 ${tree.merges.length} 次` : ''
-    dom.mergeRibbon.textContent = `📦 合回主干（${treeProg.decided} 项已定案${historySuffix}）`
+      tree.merges.length > 0 ? ` · 已发回 ${tree.merges.length} 次` : ''
+    dom.mergeRibbon.textContent = `🚀 发回主线执行（${treeProg.decided} 项已定案${historySuffix}）`
     dom.mergeRibbon.classList.add('is-actionable')
     dom.mergeRibbon.hidden = false
   } else if (tree.merges.length > 0) {
     const latest = tree.merges[tree.merges.length - 1]
-    dom.mergeRibbon.textContent = `📦 已合回主干 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latest.mergedAt)}`
+    dom.mergeRibbon.textContent = `🚀 已发回主线 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latest.mergedAt)}`
     dom.mergeRibbon.classList.remove('is-actionable')
     dom.mergeRibbon.hidden = false
   } else {
@@ -3635,10 +3634,10 @@ function renderOutline(tree) {
     const latestMerge = tree.merges[tree.merges.length - 1]
     dom.outlineMergeMeta.textContent =
       treeProg.decided > 0
-        ? `当前有 ${treeProg.decided} 项已锁定定案可合回主干${tree.merges.length > 0 ? `（此前已合回 ${tree.merges.length} 次）` : ''}`
-        : `已合回主干 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latestMerge?.mergedAt)}`
+        ? `当前有 ${treeProg.decided} 项已锁定定案可发回主线执行${tree.merges.length > 0 ? `（此前已发回 ${tree.merges.length} 次）` : ''}`
+        : `已发回主线 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latestMerge?.mergedAt)}`
     dom.btnOutlineMergeTrunk.textContent =
-      treeProg.decided > 0 ? `📦 合回主干 (${treeProg.decided})` : '📦 合回主干'
+      treeProg.decided > 0 ? `🚀 发回主线执行 (${treeProg.decided})` : '🚀 发回主线执行'
   } else {
     dom.outlineMergeBar.hidden = true
   }
@@ -4147,9 +4146,14 @@ function renderInspector(tree) {
   const workbench = byId('insp-main-plan')
   workbench.hidden = !isRoot
   if (isRoot) {
-    byId('insp-main-plan-status').textContent = `方案 ${(tree.mainPlan?.body || '').length.toLocaleString()} 字符 · 已发回 ${tree.merges.filter((record) => record.kind === 'main-execution').length} 次`
-    byId('btn-main-plan-edit').onclick = () => openMainPlanEditor(tree, mainPlanModalHost())
-    byId('btn-main-plan-execute').onclick = () => openMainExecutionModal(tree, mainPlanModalHost())
+    const planLen = (tree.mainPlan?.body || '').trim().length
+    const totalSent = tree.merges.length
+    byId('insp-main-plan-status').textContent =
+      planLen > 0
+        ? `方案 ${planLen.toLocaleString()} 字 · 已发回主线 ${totalSent} 次`
+        : `未写方案也可直接选定案发回 · 已发回主线 ${totalSent} 次`
+    byId('btn-main-plan-edit').onclick = () => void openUnifiedMainPlanEditor(tree)
+    byId('btn-main-plan-execute').onclick = () => void openUnifiedMainExecutionModal(tree)
   }
   const canonicalRole = normalizeRole(node.role, isRoot)
   const roleMeta = ROLE_META[canonicalRole]
@@ -4238,14 +4242,6 @@ function renderInspector(tree) {
   } else {
     dom.btnInspDispatch.textContent = '🚀 派发任务'
     dom.btnInspDispatch.title = '派发当前节点给 Bot（新开子聊窗）或已有项目会话'
-  }
-
-  const rootProgress = getTreeProgress(tree)
-  dom.btnInspMergeTrunk.hidden = !isRoot
-  if (isRoot) {
-    dom.btnInspMergeTrunk.textContent =
-      rootProgress.decided > 0 ? `📦 合回主干 (${rootProgress.decided})` : '📦 合回主干'
-    dom.btnInspMergeTrunk.title = '预览已锁定定案并合回主干会话'
   }
 
   const inspQueueInfo = !isRoot
@@ -5803,329 +5799,18 @@ async function openRebindProjectSessionModal(tree, node) {
   void loadList()
 }
 
-async function openMergeToTrunkModal(tree) {
+async function openUnifiedMainPlanEditor(tree) {
   await flushPendingNodePatch()
   const latestTree = getActiveTree() || tree
   if (!latestTree) return
+  openMainPlanEditor(latestTree, mainPlanModalHost())
+}
 
-  const rootNode = latestTree.nodes[latestTree.rootId]
-  const rootKind = getTreeRootSessionKindLocal(latestTree)
-  const rootLabel =
-    rootKind === 'project'
-      ? getNodeTargetLabelLocal(rootNode || { id: latestTree.rootId }, latestTree, {
-          withIcon: true,
-          withAgent: true
-        })
-      : `🤖 ${latestTree.rootBotName || '未指定 Bot'}`
-  const rootChatMissing =
-    rootKind === 'project'
-      ? !isValidDispatchChatId(latestTree.rootChatId || rootNode?.chatId || '')
-      : !latestTree.rootBotName?.trim()
-  const rootDisconnected = rootKind === 'project' && Boolean(rootNode?.sessionDisconnected)
-  const blockedReason = rootChatMissing
-    ? rootKind === 'project'
-      ? '主线项目会话尚未绑定有效会话 ID，请先在主线节点重绑项目会话后再合回主干。'
-      : '该脉络尚未指定主线 Bot，无法合回主干。'
-    : rootDisconnected
-      ? '主线项目会话当前已失联或关闭，请先在主线节点点击「重绑会话」后再合回主干。'
-      : ''
-
-  const wrap = document.createElement('div')
-  wrap.className = 'mv-merge-modal-wrap'
-
-  const targetBanner = document.createElement('div')
-  targetBanner.className = `mv-merge-target-banner${blockedReason ? ' is-blocked' : ''}`
-  const rootSubDesc =
-    rootKind === 'project'
-      ? latestTree.rootChatTitle
-        ? ` · 会话「${latestTree.rootChatTitle}」`
-        : ''
-      : latestTree.rootChatId
-        ? ` · 主聊窗「${latestTree.rootChatTitle || latestTree.title}」`
-        : ' · 发送时将自动开启新主聊窗'
-  const historyPill =
-    latestTree.merges.length > 0
-      ? `<span class="mv-pill mv-pill-muted">此前已合回 ${latestTree.merges.length} 次</span>`
-      : ''
-  targetBanner.innerHTML =
-    `<div class="mv-merge-target-row">` +
-    `<span><strong>🎯 合回目标：</strong>${escapeHtml(rootLabel)}${escapeHtml(rootSubDesc)}</span>` +
-    historyPill +
-    `</div>` +
-    (blockedReason ? `<div class="mv-merge-target-warn">❌ ${escapeHtml(blockedReason)}</div>` : '')
-
-  const grid = document.createElement('div')
-  grid.className = 'mv-dispatch-grid mv-merge-grid'
-
-  // Left: decided items checklist
-  const leftCol = document.createElement('div')
-  leftCol.className = 'mv-dispatch-col-left'
-
-  const listHead = document.createElement('div')
-  listHead.className = 'mv-dispatch-ref-head'
-  const listLabel = document.createElement('label')
-  listLabel.className = 'mv-label'
-  listLabel.textContent = '✅ 选择要合回的已锁定定案'
-  const listActions = document.createElement('div')
-  listActions.className = 'mv-dispatch-ref-actions'
-  const btnSelectAll = document.createElement('button')
-  btnSelectAll.type = 'button'
-  btnSelectAll.className = 'mv-link-btn mv-dispatch-ref-btn'
-  btnSelectAll.textContent = '全选'
-  const btnSelectDefault = document.createElement('button')
-  btnSelectDefault.type = 'button'
-  btnSelectDefault.className = 'mv-link-btn mv-dispatch-ref-btn'
-  btnSelectDefault.textContent = '默认推荐'
-  const btnSelectNone = document.createElement('button')
-  btnSelectNone.type = 'button'
-  btnSelectNone.className = 'mv-link-btn mv-dispatch-ref-btn'
-  btnSelectNone.textContent = '清空'
-  listActions.append(btnSelectAll, btnSelectDefault, btnSelectNone)
-  listHead.append(listLabel, listActions)
-
-  const itemsBox = document.createElement('div')
-  itemsBox.className = 'mv-merge-items-list'
-  itemsBox.innerHTML = `<div class="mv-muted" style="padding:12px;">正在整理已锁定定案…</div>`
-
-  leftCol.append(listHead, itemsBox)
-
-  // Right: editable summary preview
-  const rightCol = document.createElement('div')
-  rightCol.className = 'mv-dispatch-col-right'
-
-  const previewField = document.createElement('div')
-  previewField.className = 'mv-field mv-dispatch-preview-field'
-  const previewHead = document.createElement('div')
-  previewHead.className = 'mv-dispatch-preview-head'
-  const previewLabel = document.createElement('label')
-  previewLabel.className = 'mv-label'
-  previewLabel.textContent = '📦 合回主干汇总预览（发送前可微调）'
-  const previewHeadRight = document.createElement('div')
-  previewHeadRight.style.display = 'flex'
-  previewHeadRight.style.alignItems = 'center'
-  previewHeadRight.style.gap = '8px'
-  const btnResetSummary = document.createElement('button')
-  btnResetSummary.type = 'button'
-  btnResetSummary.className = 'mv-link-btn mv-dispatch-ref-btn'
-  btnResetSummary.textContent = '↺ 按勾选重新生成'
-  btnResetSummary.hidden = true
-  const previewStats = document.createElement('span')
-  previewStats.className = 'mv-dispatch-preview-stats'
-  previewStats.textContent = '0 项 · 0 字'
-  previewHeadRight.append(btnResetSummary, previewStats)
-  previewHead.append(previewLabel, previewHeadRight)
-
-  const summaryTextarea = document.createElement('textarea')
-  summaryTextarea.className = 'mv-textarea mv-merge-summary-textarea'
-  summaryTextarea.rows = 14
-  summaryTextarea.placeholder = '正在生成合回主干汇总文案…'
-
-  const confirmHint = document.createElement('div')
-  confirmHint.className = 'mv-dispatch-empty-guard'
-  confirmHint.hidden = true
-
-  previewField.append(previewHead, summaryTextarea, confirmHint)
-  rightCol.appendChild(previewField)
-
-  grid.append(leftCol, rightCol)
-  wrap.append(targetBanner, grid)
-
-  let mergeItems = []
-  const selectedIds = new Set()
-  let userEditedSummary = false
-  let confirmArmed = false
-  let modalClosed = false
-  let previewSeq = 0
-
-  const btnCancel = document.createElement('button')
-  btnCancel.type = 'button'
-  btnCancel.className = 'mv-btn mv-btn-subtle'
-  btnCancel.textContent = '取消'
-  btnCancel.addEventListener('click', closeModal)
-
-  const btnConfirm = document.createElement('button')
-  btnConfirm.type = 'button'
-  btnConfirm.className = 'mv-btn mv-btn-primary'
-  btnConfirm.textContent = '📦 发送并合回主干'
-  btnConfirm.disabled = Boolean(blockedReason)
-
-  const resetConfirmArm = () => {
-    confirmArmed = false
-    confirmHint.hidden = true
-    confirmHint.textContent = ''
-    if (!btnConfirm.dataset.sending) {
-      btnConfirm.textContent = '📦 发送并合回主干'
-      btnConfirm.disabled = Boolean(blockedReason)
-    }
-  }
-
-  const updateSummaryStats = () => {
-    previewStats.textContent = `${selectedIds.size} 项 · ${summaryTextarea.value.trim().length} 字`
-  }
-
-  const fetchPreview = async (forceReplace = false) => {
-    const mySeq = ++previewSeq
-    try {
-      const res = await apiRequest('/api/merge/preview', {
-        body: {
-          treeId: latestTree.id,
-          nodeIds: Array.from(selectedIds)
-        }
-      })
-      if (modalClosed || mySeq !== previewSeq) return
-      if (forceReplace || !userEditedSummary) {
-        summaryTextarea.value = res.summaryText || ''
-        if (forceReplace) {
-          userEditedSummary = false
-          btnResetSummary.hidden = true
-        }
-      }
-      updateSummaryStats()
-    } catch (err) {
-      if (modalClosed || mySeq !== previewSeq) return
-      showToast(`生成合回预览失败：${err.message}`, true)
-    }
-  }
-
-  const renderItemsChecklist = () => {
-    itemsBox.innerHTML = ''
-    if (mergeItems.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'mv-dispatch-ref-empty'
-      empty.textContent =
-        '当前脉络还没有「🟢 已定案」的分叉。可先锁定分叉定论后再合回，或直接在右侧编辑汇总内容发给主线。'
-      itemsBox.appendChild(empty)
-      return
-    }
-    for (const item of mergeItems) {
-      const row = document.createElement('label')
-      row.className = `mv-merge-item-row${selectedIds.has(item.nodeId) ? ' is-selected' : ''}`
-      const chk = document.createElement('input')
-      chk.type = 'checkbox'
-      chk.checked = selectedIds.has(item.nodeId)
-      chk.addEventListener('change', () => {
-        if (chk.checked) selectedIds.add(item.nodeId)
-        else selectedIds.delete(item.nodeId)
-        row.classList.toggle('is-selected', chk.checked)
-        resetConfirmArm()
-        void fetchPreview(false)
-      })
-      const roleMeta = getRoleMeta(item.role, false)
-      const body = document.createElement('div')
-      body.className = 'mv-merge-item-body'
-      const topicPrefix = item.parentTitle ? `【${item.parentTitle}】` : ''
-      body.innerHTML =
-        `<div class="mv-merge-item-head">` +
-        `<span class="mv-role-pill ${roleMeta.badgeClass}">${roleMeta.icon} ${roleMeta.shortLabel}</span>` +
-        `<span class="mv-merge-item-title">${escapeHtml(`${topicPrefix}${item.title}`)}</span>` +
-        `</div>` +
-        `<div class="mv-merge-item-conc">${escapeHtml(item.conclusion)}</div>`
-      row.append(chk, body)
-      itemsBox.appendChild(row)
-    }
-  }
-
-  btnSelectAll.addEventListener('click', () => {
-    for (const item of mergeItems) selectedIds.add(item.nodeId)
-    resetConfirmArm()
-    renderItemsChecklist()
-    void fetchPreview(false)
-  })
-  btnSelectDefault.addEventListener('click', () => {
-    selectedIds.clear()
-    for (const item of mergeItems) {
-      if (item.defaultChecked) selectedIds.add(item.nodeId)
-    }
-    resetConfirmArm()
-    renderItemsChecklist()
-    void fetchPreview(false)
-  })
-  btnSelectNone.addEventListener('click', () => {
-    selectedIds.clear()
-    resetConfirmArm()
-    renderItemsChecklist()
-    void fetchPreview(false)
-  })
-  btnResetSummary.addEventListener('click', () => {
-    resetConfirmArm()
-    void fetchPreview(true)
-  })
-  summaryTextarea.addEventListener('input', () => {
-    userEditedSummary = true
-    btnResetSummary.hidden = false
-    resetConfirmArm()
-    updateSummaryStats()
-  })
-
-  btnConfirm.addEventListener('click', async () => {
-    if (blockedReason) {
-      showToast(blockedReason, true)
-      return
-    }
-    const cleanText = summaryTextarea.value.trim()
-    if (!cleanText) {
-      showToast('汇总文案不能为空，请先填写要合回主干的内容', true)
-      return
-    }
-    if (!confirmArmed) {
-      confirmArmed = true
-      const itemDesc =
-        selectedIds.size > 0
-          ? `即将把 ${selectedIds.size} 项已锁定定案汇总发送到「${rootLabel}」`
-          : `当前未勾选具体定案条目，将直接把右侧自定义汇总发送到「${rootLabel}」`
-      confirmHint.textContent = `⚠️ 二次确认：${itemDesc}，请再次点击右下角按钮确认发送。`
-      confirmHint.hidden = false
-      btnConfirm.textContent = '✓ 确认发送到主线'
-      return
-    }
-
-    btnConfirm.dataset.sending = '1'
-    btnConfirm.disabled = true
-    btnConfirm.textContent = '⏳ 正在合回主干…'
-    try {
-      const res = await apiRequest('/api/merge', {
-        body: {
-          treeId: latestTree.id,
-          nodeIds: Array.from(selectedIds),
-          summaryText: cleanText
-        }
-      })
-      applyServerState(res.state)
-      closeModal()
-      const mergeCount = res.tree?.merges?.length || latestTree.merges.length + 1
-      const targetName = res.targetLabel || res.botName || rootLabel
-      showToast(`📦 已成功合回主干「${targetName}」（第 ${mergeCount} 次合回）`, false, 3600)
-    } catch (err) {
-      showToast(`合回主干失败：${err.message}`, true)
-      delete btnConfirm.dataset.sending
-      resetConfirmArm()
-    }
-  })
-
-  openModal('📦 预览并合回主干', wrap, [btnCancel, btnConfirm])
-  dom.modalDialog.classList.add('is-dispatch-wide')
-  activeModalCleanup = () => {
-    modalClosed = true
-    previewSeq += 1
-  }
-
-  try {
-    const initial = await apiRequest('/api/merge/preview', {
-      body: { treeId: latestTree.id }
-    })
-    if (modalClosed) return
-    mergeItems = Array.isArray(initial.items) ? initial.items : []
-    for (const id of Array.isArray(initial.selectedNodeIds) ? initial.selectedNodeIds : []) {
-      selectedIds.add(id)
-    }
-    summaryTextarea.value = initial.summaryText || ''
-    renderItemsChecklist()
-    updateSummaryStats()
-  } catch (err) {
-    if (!modalClosed) {
-      itemsBox.innerHTML = `<div class="mv-muted" style="padding:12px;color:var(--mv-danger);">加载合回预览失败：${escapeHtml(err.message)}</div>`
-    }
-  }
+async function openUnifiedMainExecutionModal(tree) {
+  await flushPendingNodePatch()
+  const latestTree = getActiveTree() || tree
+  if (!latestTree) return
+  openMainExecutionModal(latestTree, mainPlanModalHost())
 }
 
 const DEFAULT_OPTION_FOLLOWUP_TEMPLATE =
@@ -8572,11 +8257,11 @@ function wireEvents() {
   // Right Inspector Live Edits & Actions
   dom.mergeRibbon.addEventListener('click', () => {
     const tree = getActiveTree()
-    if (tree) void openMergeToTrunkModal(tree)
+    if (tree) void openUnifiedMainExecutionModal(tree)
   })
   dom.btnOutlineMergeTrunk.addEventListener('click', () => {
     const tree = getActiveTree()
-    if (tree) void openMergeToTrunkModal(tree)
+    if (tree) void openUnifiedMainExecutionModal(tree)
   })
   dom.btnInspJump.addEventListener('click', () => {
     const tree = getActiveTree()
@@ -8592,10 +8277,6 @@ function wireEvents() {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (tree && node) void openDispatchModal(tree, node.id)
-  })
-  dom.btnInspMergeTrunk.addEventListener('click', () => {
-    const tree = getActiveTree()
-    if (tree) void openMergeToTrunkModal(tree)
   })
 
   dom.inspTitle.addEventListener('input', () => {

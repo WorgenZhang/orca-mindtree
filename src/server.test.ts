@@ -2485,12 +2485,13 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
         'project'
       )
 
-      // 7. MainView HTML exposes merge-to-trunk triggers & rebind entry without touching top toolbar
+      // 7. MainView HTML exposes unified mainline execution triggers & rebind entry without duplicate inspector button
       const html = await (await fetch(`${server.baseUrl}/mindtree?token=${server.token}`)).text()
-      assert.ok(html.includes('id="btn-insp-merge-trunk"'))
+      assert.ok(!html.includes('id="btn-insp-merge-trunk"'))
       assert.ok(html.includes('id="btn-outline-merge-trunk"'))
+      assert.ok(html.includes('id="btn-main-plan-execute"'))
       assert.ok(html.includes('id="btn-insp-rebind"'))
-      assert.ok(html.includes('📦 合回主干'))
+      assert.ok(html.includes('🚀 发回主线执行'))
     } finally {
       await server.close()
     }

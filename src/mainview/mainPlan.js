@@ -758,8 +758,11 @@ export function openMainExecutionModal(tree, host) {
   else if (tree.rootBotName) bot.append(new Option(tree.rootBotName, tree.rootBotName))
   bot.disabled = project || Boolean(tree.rootChatId)
 
+  const rootDisconnected = project && Boolean(tree.nodes[tree.rootId]?.sessionDisconnected)
   const targetHint = project
-    ? `续发已绑定项目会话 · ${projectRootLabel(tree)}`
+    ? rootDisconnected
+      ? `主线项目会话当前已失联 · ${projectRootLabel(tree)}（建议先在主线右侧点「重绑会话」）`
+      : `续发已绑定项目会话 · ${projectRootLabel(tree)}`
     : tree.rootChatId
       ? `续发已绑定主线聊窗 · ${tree.rootChatTitle || tree.rootChatId}`
       : '尚未绑定主线聊窗：确认发送时会自动新建并绑定'
@@ -777,6 +780,7 @@ export function openMainExecutionModal(tree, host) {
   const hasBody = Boolean(tree.mainPlan?.body?.trim())
   const plan = check(doc, '附带主线方案正文', hasBody)
   plan.input.disabled = !hasBody
+  plan.label.hidden = !hasBody
   const conclusions = check(doc, '附带分支定论', true)
   const pointers = check(doc, '附带参考聊窗链接（最多 8 个）', true)
   const auto = check(doc, '附带原自动汇总结论', false)

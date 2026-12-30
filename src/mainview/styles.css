@@ -2508,6 +2508,7 @@ html.dark .mv-queue-banner {
   justify-content: space-between;
   padding: 13px 16px;
   border-bottom: 1px solid var(--mv-border);
+  flex-shrink: 0;
 }
 
 .mv-modal-title {
@@ -2520,6 +2521,7 @@ html.dark .mv-queue-banner {
   padding: 16px;
   overflow-y: auto;
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -2532,6 +2534,7 @@ html.dark .mv-queue-banner {
   gap: 8px;
   padding: 12px 16px;
   border-top: 1px solid var(--mv-border);
+  flex-shrink: 0;
 }
 
 .mv-chat-list {
@@ -3397,9 +3400,9 @@ html.dark .mv-outline-row.is-drop-valid {
   height: min(720px, calc(100vh - 44px));
   max-height: min(780px, calc(100vh - 36px));
 }
-.mv-plan-grid { display: grid; grid-template-columns: minmax(0, 54fr) minmax(0, 46fr); flex: 1; min-height: 0; gap: 18px; }
+.mv-plan-grid { display: grid; grid-template-columns: minmax(0, 54fr) minmax(0, 46fr); grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; overflow: hidden; gap: 18px; }
 .mv-plan-grid.is-execution { grid-template-columns: minmax(0, 50fr) minmax(0, 50fr); }
-.mv-plan-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 10px; overflow-y: auto; padding-right: 3px; }
+.mv-plan-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 10px; overflow-y: auto; overscroll-behavior: contain; padding-right: 3px; }
 .mv-plan-column.mv-plan-editor-column,
 .mv-plan-column.mv-plan-wizard-column,
 .mv-plan-column.mv-plan-exec-preview-col { overflow: hidden; padding-right: 0; }
@@ -3409,8 +3412,11 @@ html.dark .mv-outline-row.is-drop-valid {
 .mv-plan-column p { margin: 0; font-size: 11.5px; line-height: 1.6; }
 .mv-plan-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mv-plan-toolbar > .mv-muted { margin-left: auto; font-size: 11px; }
-.mv-plan-body, .mv-plan-markdown { flex: 1; min-height: 0; width: 100%; line-height: 1.78; font-size: 13px; }
-.mv-plan-body { resize: none; font-family: var(--mv-font-mono); padding: 14px; }
+.mv-plan-column > .mv-plan-body,
+.mv-plan-column > .mv-plan-markdown,
+.mv-plan-body,
+.mv-plan-markdown { flex: 1 1 auto; min-height: 0; width: 100%; line-height: 1.78; font-size: 13px; overscroll-behavior: contain; }
+.mv-plan-body { resize: none; font-family: var(--mv-font-mono); padding: 14px; overflow-y: auto; }
 .mv-plan-markdown { background: var(--mv-surface-alt); border: 1px solid var(--mv-border); border-radius: 8px; padding: 16px; overflow: auto; overflow-wrap: anywhere; }
 .mv-plan-markdown h1, .mv-plan-markdown h2, .mv-plan-markdown h3 { line-height: 1.4; margin: 16px 0 8px; }
 .mv-plan-markdown h1 { font-size: 22px; }
@@ -3502,14 +3508,16 @@ html.dark .mv-outline-row.is-drop-valid {
 .mv-plan-step-pill:disabled { opacity: 0.45; cursor: default; }
 .mv-plan-step-arrow { color: var(--mv-muted); font-size: 11px; flex-shrink: 0; }
 
+.mv-plan-column > .mv-plan-step,
 .mv-plan-step {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
   overflow: hidden;
 }
+.mv-plan-step > * { flex-shrink: 0; }
 .mv-plan-step[hidden] { display: none; }
 .mv-plan-step-hint { color: var(--mv-muted); font-size: 11.5px; line-height: 1.5; }
 .mv-plan-filter-bar,
@@ -3522,15 +3530,18 @@ html.dark .mv-outline-row.is-drop-valid {
 .mv-plan-sel-count { font-size: 11px; color: var(--mv-muted); white-space: nowrap; }
 .mv-btn-xs { padding: 3px 8px; font-size: 11px; line-height: 1.3; }
 
+.mv-plan-step > .mv-plan-step-scroll,
 .mv-plan-step-scroll {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-right: 2px;
 }
+.mv-plan-step-scroll > * { flex-shrink: 0; }
 .mv-plan-sticky-foot {
   flex-shrink: 0;
   display: flex;
@@ -3582,10 +3593,12 @@ html.dark .mv-outline-row.is-drop-valid {
   border-radius: 8px;
   background: var(--mv-surface-alt);
   overflow: hidden;
+  flex-shrink: 0;
 }
 .mv-plan-grid.is-execution .mv-plan-tree {
   max-height: 176px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .mv-plan-tree-row {
   display: flex;
@@ -3653,7 +3666,7 @@ html.dark .mv-outline-row.is-drop-valid {
 .mv-plan-external summary { cursor: pointer; color: var(--mv-muted); user-select: none; }
 .mv-plan-external summary:hover { color: var(--mv-fg); }
 .mv-plan-external[open] > select { margin-top: 8px; }
-.mv-plan-external-list { max-height: 165px; overflow-y: auto; margin-top: 6px; border: 1px solid var(--mv-border); border-radius: 6px; background: var(--mv-surface); }
+.mv-plan-external-list { max-height: 165px; overflow-y: auto; overscroll-behavior: contain; margin-top: 6px; border: 1px solid var(--mv-border); border-radius: 6px; background: var(--mv-surface); }
 .mv-plan-ext-row { cursor: pointer; }
 .mv-plan-external-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .mv-plan-external-chips .mv-btn { white-space: normal; overflow-wrap: anywhere; text-align: left; }
@@ -3739,7 +3752,8 @@ html.dark .mv-outline-row.is-drop-valid {
 
 .mv-plan-message { color: var(--mv-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .mv-plan-conflict { border: 1px solid var(--mv-waiting); background: var(--mv-waiting-bg); padding: 10px; border-radius: 8px; display: flex; flex-wrap: wrap; gap: 7px; }
-.mv-plan-execution-preview { flex: 1; min-height: 0; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; margin: 0; }
+.mv-plan-column > .mv-plan-execution-preview,
+.mv-plan-execution-preview { flex: 1 1 auto; min-height: 0; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain; margin: 0; }
 .mv-modal.is-main-plan .mv-modal-foot { flex-wrap: wrap; }
 @media (max-width: 720px) {
   .mv-plan-grid, .mv-plan-grid.is-execution { display: flex; flex-direction: column; overflow-y: auto; }
@@ -3749,7 +3763,9 @@ html.dark .mv-outline-row.is-drop-valid {
   .mv-plan-column.mv-plan-exec-preview-col { min-height: auto; overflow: visible; }
   .mv-plan-column + .mv-plan-column { border-left: 0; border-top: 1px solid var(--mv-border); padding: 14px 0 0; }
   .mv-plan-body, .mv-plan-markdown { min-height: 260px; }
+  .mv-plan-column > .mv-plan-step,
   .mv-plan-step { overflow: visible; }
+  .mv-plan-step > .mv-plan-step-scroll,
   .mv-plan-step-scroll { overflow: visible; }
 }
 

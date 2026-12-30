@@ -237,6 +237,10 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.ok(h.input('目标主线项目会话').options[0].textContent.includes('项目分支'))
     assert.equal(h.requests.filter((request) => request.path === '/api/bots').length, 0)
 
+    // Without a written Markdown plan, the disabled plan-body checkbox stays hidden to keep the modal uncluttered
+    const planLabel = h.all().find((entry) => entry.tagName === 'label' && entry.children.some((child) => child.textContent === '附带主线方案正文'))!
+    assert.equal(planLabel.hidden, true)
+
     // Default: all conclusions unchecked, send disabled until user picks something
     assert.equal(h.find('已选 0 个').textContent, '已选 0 个')
     assert.equal(h.find('确认发回主线执行').disabled, true)
@@ -251,10 +255,33 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     await h.find('↗ 打开主线原窗').fire()
     assert.equal(h.requests.find((request) => request.path === '/api/chats/open')!.body.sessionKind, 'project')
 
+    // Unified mainline entry: no duplicate merge-trunk button in inspector drawer; canvas & outline entries open unified execution modal
     const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
-    assert.ok(html.includes('id="btn-insp-merge-trunk"'))
+    const appJs = readFileSync(new URL('./app.js', import.meta.url), 'utf8')
+    assert.ok(!html.includes('id="btn-insp-merge-trunk"'), '右侧抽屉不应保留重复的旧合回主干按钮')
     assert.ok(html.includes('id="insp-main-plan"'))
-    assert.ok(html.indexOf('id="btn-insp-merge-trunk"') < html.indexOf('id="insp-main-plan"'), '合回主干保留在会话卡，工作台独立并列')
+    assert.ok(html.includes('id="btn-main-plan-edit"'))
+    assert.ok(html.includes('id="btn-main-plan-execute"'))
+    assert.ok(html.includes('id="merge-ribbon"'))
+    assert.ok(html.includes('id="btn-outline-merge-trunk"'))
+    assert.ok(!appJs.includes('openMergeToTrunkModal'), '旧版合回主干弹窗应已彻底统一移除')
+    assert.ok(appJs.includes('openUnifiedMainExecutionModal'), '画布与大纲入口统一打开新版双栏精选执行弹窗')
+  })
+
+  test('弹窗滚动样式回归检查：Step 1/2 与执行弹窗所有中间 flex/grid 容器均受约束且内部列表可独立滚动', () => {
+    const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
+    assert.ok(css.includes('.mv-plan-grid {') && css.includes('grid-template-rows: minmax(0, 1fr);'), '主线弹窗 grid 行必须受 minmax(0, 1fr) 约束')
+    assert.ok(css.includes('.mv-plan-step-scroll > * { flex-shrink: 0; }'), '挑素材滚动区子元素严禁在 flex column 内被压缩裁剪')
+    const scrollBlock = css.slice(css.indexOf('.mv-plan-step > .mv-plan-step-scroll'), css.indexOf('.mv-plan-sticky-foot'))
+    assert.ok(scrollBlock.includes('flex: 1 1 auto;'))
+    assert.ok(scrollBlock.includes('min-height: 0;'))
+    assert.ok(scrollBlock.includes('overflow-y: auto;'))
+    assert.ok(scrollBlock.includes('overscroll-behavior: contain;'))
+    const execTreeBlock = css.slice(css.indexOf('.mv-plan-grid.is-execution .mv-plan-tree'), css.indexOf('.mv-plan-tree-row'))
+    assert.ok(execTreeBlock.includes('overflow-y: auto;'))
+    assert.ok(execTreeBlock.includes('overscroll-behavior: contain;'))
+    assert.ok(css.includes('.mv-plan-external-list { max-height: 165px; overflow-y: auto; overscroll-behavior: contain;'))
+    assert.ok(css.includes('.mv-plan-execution-preview { flex: 1 1 auto; min-height: 0; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain;'))
   })
 
   test('保存后无缝进入执行选材，默认带正文、不带自动汇总，确认发送禁用自动重试', async () => {
