@@ -42,7 +42,7 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
   if (bound)
     Object.assign(tree.nodes[branch], { botId: 'bot-x', botName: '执行助手', chatId: old.id, status: 'waiting', lastSaid: old.lines[1].text })
   const prompts: string[] = []
-  const hooks = { model: async (_prompt: string): Promise<string> => ANSWER, settings: async (): Promise<void> => {} }
+  const hooks = { model: async (_prompt: string): Promise<string> => ANSWER, settings: async (): Promise<void> => {}, slow: async (): Promise<void> => {}, write: async (_key: string, _what: 'set' | 'delete'): Promise<void> => {}, read: async (_key: string): Promise<void> => {}, idle: 60_000 }
   const host = mockHost({
     storage: { 'mindtree.state.v1': JSON.parse(JSON.stringify({ version: 1, trees: [tree], prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false } })) },
     settings: { enableLocalAiAssist: true },
@@ -58,13 +58,28 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
   let storage!: OrcaWorkerApi['storage']
   let backend!: MainViewBackend
   let server!: Awaited<ReturnType<typeof startMainViewServer>>
+  let queued = 0
   const mount = async () => {
     const worker = await mountWorker({
-      default(api: OrcaWorkerApi) {
-        storage = api.storage
+      default(given: OrcaWorkerApi) {
+        // Every write goes past `hooks.write`, so tests can count them or make one fail.
+        const real = given.storage
+        const watched: OrcaWorkerApi['storage'] = {
+          get: async (key) => { await hooks.read(key); return real.get(key) }, keys: () => real.keys(), onDidChange: (l) => real.onDidChange(l),
+          set: async (key, value) => { await hooks.write(key, 'set'); await real.set(key, value) },
+          delete: async (key) => { await hooks.write(key, 'delete'); await real.delete(key) }
+        }
+        const api = new Proxy({} as OrcaWorkerApi, { get: (_, k) => (k === 'storage' ? watched : Reflect.get(given, k)) })
+        storage = real
         handle = registerWorkerHandlers(api, {
-          cli: orca.cli, ai, backgroundSync: { enabled: false },
-          startServer: async (value) => { backend = value; return (server = await startMainViewServer(value)) }
+          cli: orca.cli, ai, backgroundSync: { enabled: false }, draftIdleMs: hooks.idle,
+          startServer: async (value) => {
+            const { edit } = value
+            // Requests that have reached the write lock, for tests that must know a change is on its way.
+            value.edit = (change) => { queued++; return edit!(change) }
+            backend = value
+            return (server = await startMainViewServer(value))
+          }
         })
       },
       async deactivate() { await handle.dispose() }
@@ -88,15 +103,21 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
     return r
   }
   const ctx = async (node = branch) => (await plan('context', {}, node)).context
+  // Requests on their way to the server.
+  const posting = new Set<string>()
   const post = async (path: string, extra: object = {}) => {
+    posting.add(path)
+    await hooks.slow()
     const res = await fetch(server.baseUrl + '/api/' + path, {
       method: 'POST', headers: { Authorization: 'Bearer ' + server.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ treeId: tree.id, nodeId: branch, ...extra })
     })
-    return { status: res.status, ...((await res.json()) as any) }
+    const answer = { status: res.status, ...((await res.json()) as any) }
+    posting.delete(path)
+    return answer
   }
   const w: any = {
-    orca, a, b, old, tree, root, parent, branch, sibling, prompts, hooks, plan, ctx, post,
+    posting, orca, a, b, old, tree, root, parent, branch, sibling, prompts, hooks, plan, ctx, post,
     set: async (sources: unknown[], includeParent = false, node = branch) =>
       plan('sources', { sources, includeParent, selectionRevision: (await ctx(node)).selection.revision }, node),
     run: async (node = branch, extra: object = {}) => {
@@ -112,7 +133,7 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
     // whatever is current at the click.
     distill: async () => { const r = await post('distill'); await w.look(); return r },
     sync: async () => { await handle.syncAllNow(); await handle.waitForIdleDistills(); await w.look() },
-    host, backend: () => backend, get storage() { return storage },
+    host, backend: () => backend, queued: () => queued, get storage() { return storage },
     seen: {} as Record<string, unknown>,
     look: async () => {
       const node = (await backend.loadState()).trees.find((t) => t.id === tree.id)?.nodes[branch]
@@ -122,6 +143,7 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
     },
     accept: (extra: object = {}) => post('nodes/pending-conclusion', { action: 'accept', ...w.seen, ...extra }),
     restart: async () => { await worker.deactivate(); worker = await mount() },
+    handle: () => handle,
     child: () => orca.chats.at(-1)!
   }
   try { await body(w) } finally { await worker.deactivate() }

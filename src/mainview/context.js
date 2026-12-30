@@ -833,6 +833,14 @@ export function createContextUi({ api, notify }) {
         if (switched) hooks.changed()
       },
       reload: () => view && void load(view),
+      /** Shows a check that was just made elsewhere, on the paragraphs as they are now. */
+      async audited(rows) {
+        const v = view
+        if (!v) return
+        await load(v)
+        v.audit = rows
+        if (view === v) draw()
+      },
       redraw: draw,
       /** Root editor: undefined when the default binding applies. */
       rootRun() {

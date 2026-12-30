@@ -38,6 +38,9 @@ function fixture() {
     },
     async delete(k: string) {
       store.delete(k)
+    },
+    async keys() {
+      return [...store.keys()]
     }
   } as OrcaWorkerApi['storage']
   const cli: OrcaCli = {

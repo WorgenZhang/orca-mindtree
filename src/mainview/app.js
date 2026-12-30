@@ -3388,6 +3388,25 @@ function drawUnsaved() {
   dom.btnInspDistill.disabled = open || distilling
 }
 let distilling = false
+let historyUi = null
+/** What this page holds for the shown text that the store does not have. */
+function heldText(tree, node) {
+  if (node.id === tree.rootId && visiblePlan && dirtyPlan(visiblePlan))
+    return { text: '正文有未保存的修改，恢复会把它丢掉。请先保存，或取消恢复。', save: async () => {
+      await planAction(visiblePlan, 'save')
+      if (visiblePlan.error) throw new Error(visiblePlan.message)
+    } }
+  if (editConflict?.key === nodeKey(tree.id, node.id)) return { text: '有文字因冲突没有保存。请先复制并载入最新内容。' }
+  if (pendingNodePatch?.treeId === tree.id && pendingNodePatch.nodeId === node.id) return { text: '刚输入的文字还没有保存，请稍候再试。' }
+  return null
+}
+/** Typed text becomes a version when the user leaves it. */
+async function settleDraft(treeId, nodeId) {
+  if ((await flushPendingNodePatch()) === false) return
+  const tree = state.trees.find((t) => t.id === treeId)
+  if (!tree?.nodes[nodeId]?.draft) return
+  await apiRequest('/api/plan', { noRetry: true, body: { action: 'settle', treeId, rootId: tree.rootId, nodeId } }).catch(() => {})
+}
 async function wireContext() {
   const { createContextUi, UNSAVED } = await import('./context.js')
   unsavedText = UNSAVED
@@ -3400,6 +3419,20 @@ async function wireContext() {
     refresh: () => void apiRequest('/api/state').then(applyServerState, () => {})
   })
   ctx.opened()
+  const { createHistoryUi } = await import('./history.js')
+  const here = () => { const tree = getActiveTree(); return [tree, getSelectedNode(tree)] }
+  historyUi = createHistoryUi({
+    api: apiRequest, notify: (text, bad) => showToast(text, bad),
+    hooks: {
+      unsaved: () => heldText(...here()),
+      flush: async () => { if ((await flushPendingNodePatch()) === false) throw new Error('刚输入的文字没有保存成功，请先处理。') },
+      restored: async (doc, paragraphs) => {
+        applyServerState(await apiRequest('/api/state'))
+        if (doc && visiblePlan) await planAction(visiblePlan, 'read')
+        if (paragraphs) await ctx.audited(paragraphs)
+      }
+    }
+  })
 }
 function showContext(tree, node) {
   if (tree) {
@@ -3410,6 +3443,8 @@ function showContext(tree, node) {
       anchor.before(ctx.element)
   }
   ctx.show(tree, node)
+  if (tree && historyUi.element.previousElementSibling !== ctx.element) ctx.element.after(historyUi.element)
+  historyUi.show(tree, node, visiblePlan?.doc?.revision)
 }
 
 // Each root has its own draft. SSE tree updates never replace this editor.
@@ -4392,6 +4427,7 @@ function selectNodeInPlace(tree, nodeId, opts = {}) {
   const alreadySelectedAndOpen = state.selectedNodeId === nodeId && state.drawerOpen
 
   if (!alreadySelectedAndOpen) {
+    if (state.selectedNodeId && state.selectedNodeId !== nodeId) void settleDraft(tree.id, state.selectedNodeId)
     const wasDrawerOpen = state.drawerOpen
     state.selectedNodeId = nodeId
     state.drawerOpen = true
@@ -6961,6 +6997,17 @@ function wireEvents() {
     queueNodePatch(tree.id, node.id, { prompt: dom.inspPrompt.value })
   })
 
+  dom.inspConclusion.addEventListener('blur', () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    if (tree && node) void settleDraft(tree.id, node.id)
+  })
+  // Whatever this misses is settled by the worker after a while.
+  window.addEventListener('pagehide', () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    if (node?.draft) void fetch('/api/plan', { method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'settle', treeId: tree.id, rootId: tree.rootId, nodeId: node.id }) }).catch(() => {})
+  })
   dom.inspConclusion.addEventListener('input', () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)

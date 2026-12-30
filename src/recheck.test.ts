@@ -47,9 +47,19 @@ function atStep(w: any, k: number, change?: () => unknown) {
     if (busy) return
     if (step++ === k && change) {
       busy = true
-      // Some steps run with the write lock held. A change that needs it lands right after.
-      const done = Promise.resolve(change()).finally(() => { busy = false })
-      await Promise.race([done, sleep(25)])
+      // Counted in turns of the event loop, not in milliseconds: on a loaded machine a request
+      // can take longer than any fixed wait, and would then land after what it should precede.
+      const turns = async (n: number, until: () => boolean) => { for (let i = 0; i < n && !until(); i++) await new Promise((r) => setImmediate(r)) }
+      const before = w.queued()
+      let done = false
+      let free = false
+      const work = Promise.resolve(change()).finally(() => { done = true; busy = false })
+      // Resolves within a few turns unless the step itself holds the write lock.
+      void w.backend().edit(async () => { free = true })
+      await turns(100, () => free)
+      if (free) await work
+      // The lock is held here. The change has to be next in line before the step goes on.
+      else await turns(1_000_000, () => done || w.queued() > before + 1 || !['trees/delete', 'nodes/update'].some((p) => w.posting?.has(p)))
     }
   }
   w.orca.before = tick

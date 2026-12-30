@@ -3362,6 +3362,16 @@ html.dark .mv-outline-row.is-drop-valid {
 .ctx-take > input { margin-top: 9px; }
 .ctx-take .mv-textarea { min-height: 0; }
 .ctx-quote { overflow-wrap: anywhere; }
+.his-list { list-style: none; margin: 0; padding: 0; max-height: 52vh; overflow: auto; }
+.his-pick { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: end; min-width: 0; }
+.his-pick > label { flex: 1 1 130px; display: grid; gap: 3px; min-width: 0; }
+.his-pick > .mv-btn { flex: none; }
+.his-rows { max-height: 46vh; overflow: auto; border-block: 1px solid var(--mv-border); }
+.his-row, .his-same { padding: 6px 2px; border-bottom: 1px solid var(--mv-border); min-width: 0; }
+.his-row > p, .his-same > p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.his-same > summary { cursor: pointer; }
+.his-rows del { background: color-mix(in srgb, var(--mv-danger) 18%, transparent); text-decoration: line-through; }
+.his-rows ins { background: color-mix(in srgb, #2ea043 24%, transparent); text-decoration: none; }
 @media (max-width: 759px) {
   .ctx-panel button { min-height: 32px; }
 }

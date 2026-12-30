@@ -3,7 +3,7 @@ import { sha, trackWrites } from './context.ts'
 import type { BeforeSend } from './cli.ts'
 import { ContextError } from './core/context.ts'
 import { admitTree, advance, firstSync, loadedAt, mergeClient, newKey, present, readSync, type ClientSave, type SyncState } from './core/sync.ts'
-import { createPlanService, type DispatchRequest, type LegacyTicket } from './plans.ts'
+import { createPlanService, type DispatchRequest, type LegacyTicket, type SaveOptions } from './plans.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAiAssist, type AiAssist, type AiDistillResult } from './ai.ts'
 import {
@@ -152,6 +152,8 @@ export interface WorkerDeps {
   cli?: OrcaCli
   ai?: AiAssist
   now?: () => number
+  // How long after the last keystroke typed text becomes a version by itself.
+  draftIdleMs?: number
   startServer?: (backend: MainViewBackend, options?: MainViewServerOptions) => Promise<MainViewServer>
   backgroundSync?: BackgroundSyncOptions
   autoDistill?: {
@@ -290,7 +292,7 @@ export function registerWorkerHandlers(
       const latest = await loadStoredState(orca, await readSettings(orca))
       const next = mergeClient(latest, await syncOf(latest), toCleanJson(save), (await orca.storage.get(STORAGE_KEY)) != null)
       // Nothing of the client's own in it: no write.
-      return next.changed ? saveFullState(next.trees, next.prefs) : loadFullState()
+      return next.changed ? saveFullState(next.trees, next.prefs, { origin: { kind: 'manual', via: '整树保存', draft: true } }) : loadFullState()
     })
 
   function serializeStatePatch<T>(fn: () => Promise<T>): Promise<T> {
@@ -674,7 +676,7 @@ export function registerWorkerHandlers(
           await plans.applyTurnLocked(ticket)
           const nextTrees = [...latestState.trees]
           nextTrees[latestIdx] = applied.tree
-          await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+          await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true, origin: { kind: 'auto', via: '自动提炼' } })
           const fallbackHint =
             distilled.source === 'heuristic' && distilled.aiFailed && distilled.error
               ? `（AI 不可用已降级本地兜底：${distilled.error}）`
@@ -1050,11 +1052,12 @@ export function registerWorkerHandlers(
   async function saveFullState(
     trees: MindTree[],
     prefs: UserPrefs,
-    options?: { skipCascadeDiff?: boolean }
+    options?: SaveOptions
   ): Promise<FullStatePayload> {
     const settings = await readSettings(orca)
     const shouldDiffCascade = autoDistillEnabled && !disposed && !options?.skipCascadeDiff
     const before = await loadStoredState(orca, settings)
+    const left = await plans.purgeLocked(before.trees)
 
     const normalizedPrefs: UserPrefs = {
       viewMode: prefs.viewMode === 'outline' ? 'outline' : 'mindmap',
@@ -1065,7 +1068,8 @@ export function registerWorkerHandlers(
       autoCloseDefaultMigrated: true,
       ...(typeof prefs.activeTreeId === 'string' ? { activeTreeId: prefs.activeTreeId } : {})
     }
-    const numbered = advance(before.trees, toCleanJson([...trees].map(normalizeTreeRoles)), await syncOf(before))
+    const versioned = await plans.versionNodesLocked(before.trees, toCleanJson([...trees].map(normalizeTreeRoles)), options)
+    const numbered = advance(before.trees, toCleanJson(versioned.trees), await syncOf(before))
     const sorted = toCleanJson({
       version: 1 as const,
       trees: numbered.trees.sort((a, b) => b.updatedAt - a.updatedAt),
@@ -1076,15 +1080,38 @@ export function registerWorkerHandlers(
       ...present({ trees: sorted.trees, prefs: sorted.prefs }, sorted.sync),
       settings
     })
-    if (disposed) return fullPayload
-    lastInternalWriteAt = Date.now()
-    await storage.set(STORAGE_KEY, sorted as unknown as Parameters<typeof orca.storage.set>[1])
-    if (!readSync(before.sync)) await orca.storage.delete(SYNC_KEY)
-    // Whatever removed them: text, sources and evidence of missing trees and nodes go too.
-    for (const old of before.trees) {
-      const now = sorted.trees.find((t) => t.id === old.id && t.rootId === old.rootId && t.createdAt === old.createdAt)
-      await plans.forgetLocked(old, now && Object.keys(old.nodes).filter((id) => !now.nodes[id]))
+    // Nothing is written after shutdown, so the versions made for it go again.
+    const undo = async () => { for (const p of versioned.prepared) await plans.discardVersions(p) }
+    if (disposed) {
+      await undo()
+      return fullPayload
     }
+    // Whatever removed them: text, sources and evidence of missing trees and nodes go too.
+    const gone = before.trees.flatMap((old) => {
+      const { id, rootId, createdAt } = old
+      const now = sorted.trees.find((t) => t.id === id && t.rootId === rootId && t.createdAt === createdAt)
+      const nodes = now && Object.keys(old.nodes).filter((n) => !now.nodes[n])
+      return nodes && !nodes.length ? [] : [{ id, rootId, createdAt, ...(nodes ? { nodes } : {}) }]
+    })
+    lastInternalWriteAt = Date.now()
+    try {
+      plans.checkReuse(left, before.trees, sorted.trees)
+      await plans.noteGoneLocked(gone)
+      await storage.set(STORAGE_KEY, sorted as unknown as Parameters<typeof orca.storage.set>[1])
+    } catch (error) {
+      await undo()
+      // Usually nothing was removed and the note goes again. What is stored now decides, not the
+      // error: a write may have landed all the same.
+      if (gone.length) await loadStoredState(orca, settings).then((s) => plans.purgeLocked(s.trees)).catch(() => scheduleTidy())
+      throw error
+    }
+    await plans.publishVersionsLocked(versioned.prepared)
+    scheduleDraftSettle(sorted.trees)
+    if (!readSync(before.sync)) await orca.storage.delete(SYNC_KEY)
+    if (gone.length) await plans.purgeLocked(sorted.trees).catch((error) => {
+      scheduleTidy()
+      orca.log('已删除的内容稍后清理：' + (error instanceof Error ? error.message : String(error)))
+    })
 
     const eventPayload: { activeTreeId?: string; updatedAt: number } = { updatedAt: nowFn() }
     if (sorted.prefs.activeTreeId) {
@@ -1107,6 +1134,58 @@ export function registerWorkerHandlers(
 
     return fullPayload
   }
+
+  /**
+   * Typed text becomes a version once nobody has typed for a while. The draft mark is stored
+   * with the text, so this also works for text typed before a restart.
+   */
+  const draftIdleMs = Math.max(10, deps.draftIdleMs ?? 60_000)
+  let draftTimer: ReturnType<typeof setTimeout> | null = null
+  const draftsIn = (trees: readonly MindTree[]) =>
+    trees.flatMap((t) => Object.values(t.nodes).flatMap((n) => (n.draft ? [{ key: t.id + '/' + n.id, at: n.draft.at }] : [])))
+  function scheduleDraftSettle(trees: readonly MindTree[]): void {
+    if (draftTimer) clearTimeout(draftTimer)
+    draftTimer = null
+    const drafts = draftsIn(trees)
+    if (disposed || !drafts.length) return
+    const wait = Math.min(...drafts.map((d) => d.at)) + draftIdleMs - nowFn()
+    draftTimer = setTimeout(() => void settleIdleDrafts().catch((error) => orca.log('手改定稿失败，稍后再试：' + (error instanceof Error ? error.message : String(error)))), Math.min(draftIdleMs, Math.max(5, wait)))
+    draftTimer.unref?.()
+  }
+  /** Deletes what was removed but is still stored. At start, and again a while after a failure. */
+  let tidyTimer: ReturnType<typeof setTimeout> | null = null
+  function scheduleTidy(): void {
+    if (disposed || tidyTimer) return
+    tidyTimer = setTimeout(() => { tidyTimer = null; void tidy() }, draftIdleMs)
+    tidyTimer.unref?.()
+  }
+  const tidy = () =>
+    serializeStatePatch(async () => {
+      // Without a readable state nothing can be told to be left over.
+      if (disposed || (await orca.storage.get(STORAGE_KEY)) == null) return
+      const { trees } = await loadStoredState(orca, await readSettings(orca))
+      scheduleDraftSettle(trees)
+      await plans.purgeLocked(trees)
+      await plans.sweepLocked(trees)
+    }).catch((error) => {
+      scheduleTidy()
+      orca.log('残留清理失败，稍后再试：' + (error instanceof Error ? error.message : String(error)))
+    })
+  const settleIdleDrafts = () =>
+    serializeStatePatch(async () => {
+      if (disposed) return
+      const state = await loadStoredState(orca, await readSettings(orca))
+      const due = draftsIn(state.trees).filter((d) => d.at + draftIdleMs <= nowFn()).map((d) => d.key)
+      if (!due.length) return scheduleDraftSettle(state.trees)
+      try {
+        await saveFullState(state.trees, state.prefs, { settle: due, skipCascadeDiff: true })
+      } catch (error) {
+        // The text is safe. Not at once again, the store may be full or gone.
+        draftTimer = setTimeout(() => void settleIdleDrafts().catch(() => undefined), draftIdleMs)
+        draftTimer.unref?.()
+        throw error
+      }
+    })
 
   interface HealCandidate {
     state: StoredMindTreeState
@@ -2521,7 +2600,7 @@ export function registerWorkerHandlers(
         lastSaid: lastSaid || undefined,
         now: nowFn()
       })
-      await saveFullState(latestState.trees.map((t) => (t === latestTree ? next : t)), latestState.prefs)
+      await saveFullState(latestState.trees.map((t) => (t === latestTree ? next : t)), latestState.prefs, { origin: { kind: 'auto', via: '提炼定论' } })
     })
 
     return toCleanJson({
@@ -2672,6 +2751,8 @@ export function registerWorkerHandlers(
     if (disposed) throw new Error('插件正在重启。')
     return (await loadStoredState(orca, await readSettings(orca))).trees.find(t => t.id === id)
   }, serializeStatePatch, nowFn, {
+    log: (text) => orca.log(text),
+    leftover: () => scheduleTidy(),
     async dispatch({ treeId, nodeId, bot, instruction, ...sourced }) {
       const { results } = await dispatchNodes(treeId, [nodeId], bot, undefined, {
         followUpInstruction: instruction,
@@ -2692,10 +2773,10 @@ export function registerWorkerHandlers(
         // As before: the local rules stand in when AI is off or the user asked for it.
         allowHeuristicFallback: !auto || !enableAi
       }),
-    async saveTree(tree) {
+    async saveTree(tree, options) {
       const state = await loadStoredState(orca, await readSettings(orca))
       if (!state.trees.some((t) => t.id === tree.id)) throw new Error('主线已移除，未写入。')
-      await saveFullState(state.trees.map((t) => (t.id === tree.id ? tree : t)), state.prefs)
+      await saveFullState(state.trees.map((t) => (t.id === tree.id ? tree : t)), state.prefs, options)
     }
   })
 
@@ -2704,7 +2785,7 @@ export function registerWorkerHandlers(
       const result = await plans.handle(input)
       // A new choice may allow what an earlier attempt could not do.
       if (input.action === 'sources' || input.action === 'pick') failedDistillVersions.delete(distillKey(String(input.treeId), String(input.nodeId ?? input.rootId)))
-      if (mainViewServer && (input.action === 'save' || input.action === 'adopt'))
+      if (mainViewServer && (input.action === 'save' || input.action === 'adopt' || input.action === 'restore'))
         mainViewServer.broadcastState(await loadFullState())
       return result
     },
@@ -2713,7 +2794,7 @@ export function registerWorkerHandlers(
     loadState: loadFullState,
     edit: change => serializeStatePatch(() => change({
       loadState: loadFullState,
-      saveState: (trees, prefs) => saveFullState(trees, prefs),
+      saveState: (trees, prefs, origin) => saveFullState(trees, prefs, { origin }),
       attachSources: plans.attachSources
     })),
     // A whole-state save may come from an old copy, so it is merged, never written as is.
@@ -3206,7 +3287,7 @@ export function registerWorkerHandlers(
           throw new ContextError('名称已在别处改为「' + target!.title + '」，未重命名。请刷新后重试。', 'CONFLICT')
         const fresh = toCleanJson(create).flatMap((t) => admitTree(t, state.trees, sync, loaded, true) ?? [])
         for (const tree of fresh) if (picked.length) await plans.attachSources(tree, [tree.rootId], picked)
-        return saveFullState([...fresh, ...trees], { ...state.prefs, ...prefs })
+        return saveFullState([...fresh, ...trees], { ...state.prefs, ...prefs }, { origin: { kind: 'import', via: '侧栏新建' } })
       })
       return toCleanJson({ ok: true as const, base: saved.base })
     }),
@@ -3277,6 +3358,7 @@ export function registerWorkerHandlers(
     async ensureServerRunning() {
       // The key is made here, not by whichever read happens to come first.
       await syncOf(await loadStoredState(orca, await readSettings(orca)))
+      await tidy()
       await ensureMainViewServer()
     },
     syncAllNow: () => refreshChatting(),
@@ -3284,6 +3366,8 @@ export function registerWorkerHandlers(
     async dispose(): Promise<void> {
       disposed = true
       plans.dispose()
+      if (draftTimer) clearTimeout(draftTimer)
+      if (tidyTimer) clearTimeout(tidyTimer)
       clearAllPendingCascades()
       parentOptionsCache.clear()
       distillQueue.length = 0

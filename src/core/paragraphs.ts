@@ -144,10 +144,11 @@ function compare(a: Grams, b: Grams) {
 const LONG = 5
 
 const evidenceOf = ({ id: _, ...mark }: ParagraphMark) => JSON.stringify(mark)
-const alike = (a: Grams, b: Grams) => {
+const closeness = (a: Grams, b: Grams) => {
   const c = compare(a, b)
   return { ...c, near: c.dice >= 0.5 || (Math.min(a.size, b.size) >= LONG && Math.max(c.inA, c.inB) >= 0.75) }
 }
+export const alike = (a: string, b: string) => closeness(grams(a), grams(b))
 /** The mark of a paragraph whose text was changed, given the one or several it came from. */
 function changedMark(from: readonly ParagraphMark[], text: string): ParagraphMark {
   const print = textPrint(text)
@@ -192,7 +193,7 @@ export function follow(old: readonly Marked[], next: readonly string[]): Paragra
   }
   // Reworded means closer to what stood there than to any other old paragraph.
   const reworded = (i: number) => {
-    const own = alike(after[i], before[i])
+    const own = closeness(after[i], before[i])
     return own.near && was.every((t, j) => j === i || t === was[i] || compare(after[i], before[j]).dice < own.dice)
   }
   const inPlace = was.length === now.length && now.every((text, i) =>
@@ -224,7 +225,7 @@ export function follow(old: readonly Marked[], next: readonly string[]): Paragra
   }
   now.forEach((text, n) => {
     if (result[n]) return
-    const near = free.map((f) => ({ ...f, ...alike(after[n], f.grams) })).filter((f) => f.near)
+    const near = free.map((f) => ({ ...f, ...closeness(after[n], f.grams) })).filter((f) => f.near)
     // Back to the adopted wording, if a single paragraph ever had it.
     const back = free.filter((f) => f.mark?.print === textPrint(text) && f.mark.cites)
     if (back.length === 1) return void (result[n] = changedMark([back[0].mark!], text))

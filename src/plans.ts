@@ -7,6 +7,8 @@ import type { DispatchContext } from './core/prompts.ts'
 import { checkCandidate, ContextError, legendFor, type CandidateToken, type ContextSelection, type ContextSource } from './core/context.ts'
 import { doubtText, follow, isHeading, lower, markFor, newId, normal, parseParagraphs, settleStatus, shown, textPrint, withMarks, type Cite, type DraftParagraph, type Marked, type ParagraphMark, type Reading } from './core/paragraphs.ts'
 import { checkText, looseIn } from './core/refs.ts'
+import { compareContents, contentKey, differenceOf, type Content, type Origin, type Row, type VersionMeta } from './core/versions.ts'
+import { chainOf, createVersionStore, DOC, type Current, type Prepared, type State } from './versions.ts'
 import { createContextStore, printOf, publicSources, windowsOf, trackWrites, type TrackedStorage, markOf, publicEvidence, sha, tagNumber, treeDigest, type Evidence, type Run, type ContextStore, type EvidenceWindow, type Frozen } from './context.ts'
 import type { MaterialLine } from './core/context.ts'
 import {
@@ -57,7 +59,7 @@ function progress(r: Round) {
 const PROMPT_VERSION = PLAN_MARKER + '/sources-4'
 type Kind = Evidence['kind']
 // `marks` belong to exactly the paragraphs of the text `marked` is the hash of.
-type StoredDoc = PlanDoc & { evidence?: Run[]; marks?: ParagraphMark[]; marked?: string }
+type StoredDoc = PlanDoc & { evidence?: Run[]; marks?: ParagraphMark[]; marked?: string; version?: string }
 export type DispatchRequest = {
   treeId: string
   nodeId: string
@@ -72,7 +74,20 @@ export type DispatchRequest = {
   commit: (sent: { chatId: string; messageId?: string }) => Promise<boolean>
 }
 /** What an unsourced dispatch or distillation started from. */
-export type LegacyTicket = { treeId: string; nodeId: string; revision: number; startedAt: number; body: string; turn: number }
+export type LegacyTicket = { treeId: string; nodeId: string; revision: number; startedAt: number; body: string; turn: number; restored?: string }
+export type SaveOptions = {
+  // Where changed texts come from. Without it they count as written by someone unknown.
+  origin?: Origin
+  // Nodes whose typed text becomes a version now.
+  settle?: string[]
+  // A restore changes a text and nothing else. In particular it starts no distillation.
+  skipCascadeDiff?: boolean
+}
+/** A removed tree, or removed nodes of one, whose contents are still to be deleted. */
+export type Gone = Pick<MindTree, 'id' | 'rootId' | 'createdAt'> & { nodes?: string[] }
+const GONE_KEY = 'mindtree.gone.v1'
+const sameIdentity = (a: Pick<MindTree, 'id' | 'rootId' | 'createdAt'>, b: Pick<MindTree, 'id' | 'rootId' | 'createdAt'>) =>
+  a.id === b.id && a.rootId === b.rootId && a.createdAt === b.createdAt
 export type PlanHost = {
   // The one existing branch dispatch path.
   dispatch?(request: DispatchRequest): Promise<{ ok: boolean; chatId?: string; error?: string; cancelled?: string }>
@@ -81,7 +96,10 @@ export type PlanHost = {
   // in the same tick, so nothing can change between the last check and the call.
   distill?(request: { title: string; prompt: string; reply: string[]; auto: boolean; enableAi: boolean }): Promise<{ conclusion: string; source: 'ai' | 'heuristic'; structured?: boolean; error?: string }>
   // Persist one tree. Called with the serialize lock held.
-  saveTree?(tree: MindTree): Promise<void>
+  saveTree?(tree: MindTree, options?: SaveOptions): Promise<void>
+  // Something removed could not be deleted yet. Asks for another attempt later.
+  leftover?(): void
+  log?(text: string): void
 }
 type Answer = {
   doc?: PlanDoc
@@ -107,6 +125,11 @@ type Answer = {
   paragraphs?: { key: string; state: 'ok' | 'invalid' | 'unreadable' | 'none' | 'unlinked'; loose?: string[]; cites: { run: string; ref: string; state: string; error?: string }[] }[]
   inspection?: Awaited<ReturnType<ContextStore['inspect']>>
   audit?: Awaited<ReturnType<ContextStore['audit']>>
+  versions?: PublicHistory
+  compare?: PublicComparison
+  restored?: { changed: boolean; id: string; paragraphs?: Answer['paragraphs']; unchecked?: string }
+  cleared?: number
+  settled?: boolean
   context?: {
     selection: PublicSelection
     parent: { title: string; chars: number } | null
@@ -147,6 +170,29 @@ const publicParagraphs = (list: readonly Marked[], runs: readonly Run[]): Public
     key: mark.id ?? textPrint(text), text: text.length > 60 ? text.slice(0, 60) + '…' : text, ...mark,
     cites: (cites ?? []).map((c) => publicCite(windowsOf(runs.find((r) => r.id === c.run) ?? ({ windows: [] } as unknown as Run)), c))
   }))
+type PublicVersion = Omit<VersionMeta, 'key' | 'needs' | 'parent'> & { parent: { id: string } | 'none' | 'cleared' }
+type PublicHistory = {
+  // Stands for all a restore depends on. The page sends back the one it shows.
+  now: string
+  state: State
+  current: { chars: number; draftSince?: number }
+  head: string | null
+  items: PublicVersion[]
+  cleared?: { count: number; at: number }
+  bytes: number
+  large: boolean
+  effects: { draft: boolean; running: boolean; candidate: boolean }
+  // The main line also has a core record with a history of its own.
+  core?: boolean
+}
+type PublicSide = { text: string; cites: PublicCite[]; loose?: string[]; old?: boolean } & Omit<ParagraphMark, 'cites' | 'print' | 'id'>
+type PublicRow = Omit<Row, 'before' | 'after' | 'sources'> & {
+  before?: PublicSide; after?: PublicSide
+  sources?: (Omit<NonNullable<Row['sources']>[number], 'cites'> & { cites?: PublicCite[] })[]
+}
+type PublicComparison = { rows: PublicRow[]; same: number; delta: ReturnType<typeof differenceOf>; batches: { added: number; removed: number } }
+// Only a hint. Nothing is removed or refused because of it.
+export const LARGE_HISTORY = { bytes: 5_000_000, count: 200 }
 type Snapshot = {
   kind: Kind
   cutoff: number
@@ -189,7 +235,7 @@ type Input = Record<string, unknown>
 const stale = '正文版本、主线或材料已变化，请重新加载并核对。'
 const keyFor = (tree: MindTree) => 'mindtree.plan.' + treeDigest(tree)
 const rangesOf = (run: Run) => run.windows.flatMap((w) => w.ranges.map((r) => ({ ...w, ...r }) as unknown as ContextSource))
-const clientDoc = ({ evidence: _, marks: _m, marked: _p, ...doc }: StoredDoc): PlanDoc => doc
+const clientDoc = ({ evidence: _, marks: _m, marked: _p, version: _v, ...doc }: StoredDoc): PlanDoc => doc
 const taskOf = (node: MindNode) => ({ title: node.title, prompt: node.prompt ?? '', role: node.role })
 const isDispatch = (kind: Kind) => kind === 'dispatch' || kind === 'followup'
 function parentText(tree: MindTree, node: MindNode, doc: PlanDoc) {
@@ -241,6 +287,7 @@ export function createPlanService(
     const now = await getTree(tree.id)
     return now?.rootId === tree.rootId && now.createdAt === tree.createdAt
   })
+  const versions = createVersionStore(storage, now, host.log, () => host.leftover?.())
   const jobs = new Map<string, Job>()
   // Known the moment a cancellation arrives, before any of it is stored.
   const revoked = new Set<string>()
@@ -284,7 +331,7 @@ export function createPlanService(
       throw new Error('正文存储异常，请先备份。')
     if (
       node.id === tree.rootId &&
-      !['read', 'cancel', 'context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick'].includes(String(input.action)) &&
+      !['read', 'cancel', 'context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick', 'versions', 'compare', 'restore', 'clear', 'settle'].includes(String(input.action)) &&
       doc.revision !== input.revision
     )
       throw new Error(stale)
@@ -356,7 +403,7 @@ export function createPlanService(
     if (parentBody === '') throw new Error('父节点没有已保存正文，请取消引用或先保存。')
     const used = branch
       ? (await context.load(tree)).tags?.[node.id] ?? 0
-      : Math.max(0, ...(doc.evidence ?? []).flatMap((r) => r.windows.map((w) => tagNumber(w.tag))))
+      : await usedTags(tree, doc)
     const frozen = await context.freeze(selection.sources, now(), used)
     if (!frozen.lines.length) throw new ContextError('所选范围内没有有效消息，未发送。', 'EMPTY')
     const batches = splitHistory({ messages: frozen.lines, gaps: frozen.gaps, excluded: 0 })
@@ -573,7 +620,9 @@ export function createPlanService(
 
   /** The saved text of a node, paragraph by paragraph, with what is known about each. */
   function markedText(tree: MindTree, node: MindNode, doc: StoredDoc, store: Awaited<ReturnType<ContextStore['load']>>): { list: Marked[]; runs: Run[] } {
-    if (node.id === tree.rootId) return { list: withMarks(doc.markdown, doc.marks, doc.marked), runs: doc.evidence ?? [] }
+    return node.id === tree.rootId ? { list: withMarks(doc.markdown, doc.marks, doc.marked), runs: doc.evidence ?? [] } : nodeText(node, store)
+  }
+  function nodeText(node: MindNode, store: Awaited<ReturnType<ContextStore['load']>>): { list: Marked[]; runs: Run[] } {
     const runs = (node.evidenceIds ?? []).flatMap((id) => store.runs[id] ?? [])
     const latest = runs.at(-1)
     const texts = splitParagraphs(node.conclusion).map((p) => p.text)
@@ -644,8 +693,8 @@ export function createPlanService(
     const { tree, node, key, jobKey, doc, selection } = loaded
     const branch = node.id !== tree.rootId
     const action = input.action
-    if (action !== 'read' && action !== 'save' && action !== 'cancel' && action !== 'context') requireLocal()
-    if (branch && !['context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick', 'prepare', 'send', 'result', 'retry', 'cancel'].includes(String(action)))
+    if (action !== 'read' && action !== 'save' && action !== 'cancel' && action !== 'context' && !['versions', 'compare', 'restore', 'clear', 'settle'].includes(String(action))) requireLocal()
+    if (branch && !['context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick', 'versions', 'compare', 'restore', 'clear', 'settle', 'prepare', 'send', 'result', 'retry', 'cancel'].includes(String(action)))
       throw new Error('该操作仅用于主线。')
     if (action === 'read') return { doc: clientDoc(doc) }
     if (action === 'context') return { context: await describe(loaded) }
@@ -671,11 +720,16 @@ export function createPlanService(
       if (branch) await dropCandidate(tree.id, node.id)
       return { selection: publicSelection(saved) }
     }
+    if (action === 'versions') return { versions: await listVersions(loaded, input) }
+    if (action === 'compare') return { compare: await compareVersions(loaded, input) }
+    if (action === 'restore') return restoreVersion(input)
+    if (action === 'clear') return clearVersions(input)
+    if (action === 'settle') return settleDraft(input)
     if (action === 'inspect') return { inspection: await context.inspect(selection.sources, now()) }
     if (action === 'audit') {
       const store = await context.load(tree)
       if (input.paragraphs === true) {
-        const { list: saved, runs } = markedText(tree, node, doc, store)
+        const { list: saved, runs } = input.chain === 'core' ? nodeText(node, store) : markedText(tree, node, doc, store)
         const list = saved.map((one) => ({ text: one.text, mark: shown(one) }))
         const all = list.flatMap(({ mark }) => mark.cites ?? [])
         const missing = { windows: [] } as unknown as Run
@@ -735,7 +789,7 @@ export function createPlanService(
         const store = live && (await context.load(live))
         const run = runId ? store?.runs[runId] : undefined
         if (!live || !store || run?.request !== input.request) return
-        if (Object.values(store.runs).some((r) => r.run === runId)) return
+        if (taken(live.nodes[node.id], store, run!.id)) return
         run!.cancelled = true
         await context.writeLocked(live, store)
         const cleared = clearCandidate(live, node.id, runId, now())
@@ -1109,11 +1163,305 @@ export function createPlanService(
         ...(evidence.length ? { evidence } : {}),
         ...(texts.length ? { marks, marked: textPrint(markdown) } : {})
       }
-      await storage.set(key, JSON.parse(JSON.stringify(next)))
+      const batch = adoption && evidence.at(-1)
+      const reworded = adoption && (adoption.selected as { index: number; text: string }[]).some((row) =>
+        adoption.taken.get(row.index)?.some((m) => m.mark.kind === 'edited' || m.mark.kind === 'manual' || m.mark.kind === 'unsure') ??
+          row.text.trim() !== adoption.changes[row.index].text.trim())
+      await writeDoc(tree, key, current.doc, next, batch
+        ? { kind: reworded ? 'adopted-edited' : 'adopted', via: '采纳候选', bot: { id: batch.bot.id, name: batch.bot.name }, batch: batch.id }
+        : { kind: 'manual', via: '保存正文' })
       jobs.delete(jobKey)
       return { doc: clientDoc(next) }
     })
   }
+
+  // ---- Versions ----
+  type Store = Awaited<ReturnType<ContextStore['load']>>
+  /** Every adopted batch that is still known, by id. */
+  const poolOf = (doc: StoredDoc, store: Store) => new Map([...Object.values(store.runs), ...(doc.evidence ?? [])].map((r) => [r.id, r]))
+  const whereIn = (pool: ReadonlyMap<string, Run>) => (cite: Cite) => {
+    const run = pool.get(cite.run)
+    const w = run && windowsOf(run).find((x) => x.tag === cite.ref.split('-')[0])
+    return w && { chatId: w.chatId, name: w.botName + ' / ' + (w.chatTitle || '聊窗') + ' · ' + w.chatId.slice(-8) }
+  }
+  // A summary has no history, so a batch that only made one is not part of the text's either.
+  const batchesOf = (doc: StoredDoc) => (doc.evidence ?? []).filter((r) => r.kind !== 'summary').map((r) => r.id)
+  const docContent = (doc: StoredDoc): Content => ({
+    text: doc.markdown, marks: withMarks(doc.markdown, doc.marks, doc.marked).map((m) => m.mark), batches: batchesOf(doc), ...(doc.source ? { source: doc.source } : {})
+  })
+  const docNow = (doc: StoredDoc): Current => ({ content: docContent(doc), pointer: doc.version, derived: false })
+  const nodeNow = (node: MindNode, store: Store): Current => ({
+    content: { text: node.conclusion, marks: nodeText(node, store).list.map((m) => m.mark), batches: [...(node.evidenceIds ?? [])] },
+    pointer: node.versionId, draft: node.draft, derived: true
+  })
+  /** Highest source number the main line ever used, also by batches its current text no longer has. */
+  async function usedTags(tree: MindTree, doc: StoredDoc) {
+    const store = await context.load(tree)
+    const runs = [...(doc.evidence ?? []), ...Object.values(store.runs).filter((r) => r.nodeId === tree.rootId)]
+    return Math.max(0, store.tags?.[tree.rootId] ?? 0, ...runs.flatMap((r) => r.windows.map((w) => tagNumber(w.tag))))
+  }
+  /** Text and pointer in one write, after the version and before the index. Called with the lock held. */
+  async function writeDoc(tree: MindTree, key: string, before: StoredDoc, next: StoredDoc, origin: Origin) {
+    const pool = poolOf(next, await context.load(tree))
+    for (const r of before.evidence ?? []) pool.set(r.id, r)
+    const prepared = await versions.prepareLocked(tree, DOC, docNow(before), docContent(next), origin, whereIn(pool))
+    if (prepared.pointer) next.version = prepared.pointer
+    try {
+      await storage.set(key, JSON.parse(JSON.stringify(next)))
+    } catch (error) {
+      await versions.discard(prepared)
+      throw error
+    }
+    await versions.publishLocked([prepared])
+  }
+
+  /**
+   * Give every node whose text or evidence is about to change its version. Every way of saving
+   * trees goes through here, so none can be forgotten: a caller that does not say where a text
+   * comes from gets it recorded as external. Typed text only marks a draft. It becomes a version
+   * when something else happens to the node or when it is settled.
+   */
+  async function versionNodesLocked(before: readonly MindTree[], after: readonly MindTree[], { origin, settle = [] }: SaveOptions = {}) {
+    const prepared: Prepared[] = []
+    const trees: MindTree[] = []
+    try {
+      for (const tree of after) {
+        const old = before.find((t) => t.id === tree.id && t.rootId === tree.rootId && t.createdAt === tree.createdAt)
+        const nodes: Record<string, MindNode> = {}
+        let store: Store | undefined
+        for (const [id, given] of Object.entries(tree.nodes)) {
+          const was = old?.nodes[id]
+          const { versionId: _v, draft: _d, restored: _r, ...bare } = given
+          // What a caller says about versions counts for nothing, except that a restore names itself.
+          const node: MindNode = {
+            ...bare, ...(was?.versionId ? { versionId: was.versionId } : {}), ...(was?.draft ? { draft: was.draft } : {}),
+            ...(origin?.kind === 'restored' && given.restored ? { restored: given.restored } : was?.restored ? { restored: was.restored } : {})
+          }
+          nodes[id] = node
+          const touched = (was?.conclusion ?? '') !== node.conclusion || JSON.stringify(was?.evidenceIds ?? []) !== JSON.stringify(node.evidenceIds ?? [])
+          // Locked, dispatched or bound to another run: the user has moved on from typing.
+          const moved = Boolean(was) && (was!.status !== node.status || was!.dispatchCount !== node.dispatchCount || was!.contextRunId !== node.contextRunId)
+          const left = Boolean(was?.draft) && (moved || settle.includes(tree.id + '/' + id))
+          if (!touched && !left) continue
+          store ??= await context.load(tree)
+          const chain = chainOf(node)
+          const where = whereIn(new Map(Object.entries(store.runs)))
+          const past: Current = was ? nodeNow(was, store) : { content: { text: '', marks: [], batches: [] }, derived: true }
+          if (touched && origin?.draft && was && !moved) {
+            const known = await versions.history(tree, chain, past)
+            if (known.state !== 'draft') {
+              const first = await versions.prepareLocked(tree, chain, past, undefined, origin, where)
+              prepared.push(first)
+              if (first.pointer) node.versionId = first.pointer
+              delete node.draft
+            }
+            const next = nodeNow(node, store)
+            const state = await versions.history(tree, chain, next)
+            if (state.state === 'recorded' || state.state === 'empty') delete node.draft
+            else node.draft = { since: node.draft?.since ?? now(), at: now(), print: textPrint(node.conclusion), ...(origin.via ? { via: origin.via } : {}) }
+            continue
+          }
+          const made = await versions.prepareLocked(
+            tree, chain, past, touched ? nodeNow(node, store).content : undefined,
+            !was ? { kind: 'import', via: origin?.via } : origin ?? { kind: 'external' }, where
+          )
+          prepared.push(made)
+          if (made.pointer) node.versionId = made.pointer
+          delete node.draft
+        }
+        trees.push({ ...tree, nodes })
+      }
+    } catch (error) {
+      for (const p of prepared) await versions.discard(p)
+      throw error
+    }
+    return { trees, prepared }
+  }
+
+  /** The text a request is about: the document of the main line, or the record of a node. */
+  function target({ tree, node, doc }: Awaited<ReturnType<typeof load>>, input: Input, store: Store) {
+    const isDoc = node.id === tree.rootId && input.chain !== 'core'
+    return { isDoc, chain: isDoc ? DOC : chainOf(node), current: isDoc ? docNow(doc) : nodeNow(node, store) }
+  }
+  const outstanding = (node: MindNode, store: Store) => {
+    const run = node.contextRunId ? store.runs[node.contextRunId] : undefined
+    return run && !run.cancelled && !taken(node, store, run.id) ? run : undefined
+  }
+  function effectsOf({ node, jobKey }: Awaited<ReturnType<typeof load>>, isDoc: boolean, store: Store) {
+    const job = jobs.get(jobKey)
+    const meta = node.distillMeta
+    return {
+      draft: !isDoc && Boolean(node.draft),
+      running: Boolean(job && !job.candidate && job.sent) || (!isDoc && (Boolean(outstanding(node, store)) || meta?.status === 'distilling')),
+      candidate: Boolean(job?.candidate) || (!isDoc && Boolean(meta?.pendingAutoConclusion))
+    }
+  }
+  /** Changes whenever the text, its evidence, the node or anything a restore would void does. */
+  const tokenOf = (loaded: Awaited<ReturnType<typeof load>>, isDoc: boolean, current: Current, state: State) =>
+    sha([
+      isDoc ? loaded.doc.revision : null, current.pointer ?? null, contentKey(current.content, current.derived), state, loaded.node.draft?.at ?? null, loaded.node.status,
+      loaded.node.title, loaded.node.contextRunId ?? null, loaded.node.distillMeta?.pendingId ?? loaded.node.distillMeta?.pendingAutoConclusion ?? null, jobs.get(loaded.jobKey)?.request ?? null
+    ])
+  async function historyOf(loaded: Awaited<ReturnType<typeof load>>, input: Input) {
+    const store = await context.load(loaded.tree)
+    const at = target(loaded, input, store)
+    const history = await versions.history(loaded.tree, at.chain, at.current)
+    return { ...at, store, history, token: tokenOf(loaded, at.isDoc, at.current, history.state) }
+  }
+
+  /** Metadata only: no chat, no content entry, nothing written. */
+  async function listVersions(loaded: Awaited<ReturnType<typeof load>>, input: Input): Promise<PublicHistory> {
+    const { isDoc, current, history, store, token } = await historyOf(loaded, input)
+    const known = new Set(history.items.map((m) => m.id))
+    const bytes = history.items.reduce((n, m) => n + m.bytes, 0)
+    const { tree, node } = loaded
+    return {
+      now: token, state: history.state, head: history.head, bytes,
+      current: { chars: current.content.text.length, ...(history.state === 'draft' ? { draftSince: node.draft!.since } : {}) },
+      items: [...history.items].reverse().map(({ key: _, needs: _n, parent, ...m }) => ({ ...m, parent: parent === null ? 'none' : known.has(parent) ? { id: parent } : 'cleared' })),
+      ...(history.cleared ? { cleared: history.cleared } : {}),
+      large: bytes > LARGE_HISTORY.bytes || history.items.length > LARGE_HISTORY.count,
+      effects: effectsOf(loaded, isDoc, store),
+      ...(isDoc && (node.conclusion.trim() || node.versionId) ? { core: true } : {})
+    }
+  }
+  /** One side of a comparison. Only versions of this very text are readable through it. */
+  async function contentAt(tree: MindTree, chain: string, items: readonly VersionMeta[], current: Current, id: unknown): Promise<Content> {
+    if (id === 'current') return current.content
+    if (typeof id !== 'string' || !items.some((m) => m.id === id)) throw new ContextError('这个版本已清理或不属于该节点，请刷新。', 'GONE')
+    return (await versions.read(tree, id)).content
+  }
+  async function compareVersions(loaded: Awaited<ReturnType<typeof load>>, input: Input): Promise<PublicComparison> {
+    const { chain, current, history, store } = await historyOf(loaded, input)
+    const [a, b] = [await contentAt(loaded.tree, chain, history.items, current, input.from), await contentAt(loaded.tree, chain, history.items, current, input.to)]
+    const pool = poolOf(loaded.doc, store)
+    const none = { windows: [] } as unknown as Run
+    const cites = (list: readonly Cite[] = []) => list.map((c) => publicCite(windowsOf(pool.get(c.run) ?? none), c))
+    const side = (m?: Marked): PublicSide | undefined => {
+      if (!m) return undefined
+      const { cites: own, print: _, id: _i, ...mark } = shown(m)
+      return { text: m.text, ...mark, cites: cites(own) }
+    }
+    const rows = compareContents(a, b, whereIn(pool))
+    return {
+      rows: rows.map(({ before, after, sources, ...row }) => ({
+        ...row, before: side(before), after: side(after), ...(sources ? { sources: sources.map(({ cites: own, ...s }) => ({ ...s, ...(own ? { cites: cites(own) } : {}) })) } : {})
+      })),
+      same: rows.filter((r) => r.state === 'same').length, delta: differenceOf(a, b, rows, current.derived),
+      batches: { added: b.batches.filter((x) => !a.batches.includes(x)).length, removed: a.batches.filter((x) => !b.batches.includes(x)).length }
+    }
+  }
+  const PASSED = '正文、依据或节点在你查看之后已变化，未执行。请重新载入历史后再试。'
+
+  /**
+   * Put an earlier version back as a new one. Touches the text and its evidence only. What was
+   * started before is void: the run leaves the node in the same write, and requests in progress
+   * lose their job. The chats are read afterwards, and only to say which evidence still holds.
+   */
+  async function restoreVersion(input: Input): Promise<Answer> {
+    const done = await serialize(async (): Promise<{ changed: boolean; id: string; doc?: PlanDoc }> => {
+      const loaded = await load(input)
+      const { tree, node, doc, key, jobKey } = loaded
+      const { isDoc, chain, current, history, store, token } = await historyOf(loaded, input)
+      if (typeof input.now !== 'string' || input.now !== token) throw new ContextError(PASSED, 'STALE')
+      const id = String(input.version)
+      const content = await contentAt(tree, chain, history.items, current, id)
+      const pool = poolOf(doc, store)
+      const batches = content.batches.filter((b) => pool.has(b))
+      if (contentKey(content, current.derived) === history.key) return { changed: false, id }
+      const origin: Origin = { kind: 'restored', from: id, via: '恢复历史版本' }
+      if (isDoc) {
+        const evidence = [...batches.map((b) => pool.get(b)!), ...(doc.evidence ?? []).filter((r) => r.kind === 'summary')].sort((x, y) => (x.adoptedAt ?? 0) - (y.adoptedAt ?? 0))
+        const dropped = (doc.evidence ?? []).filter((r) => !evidence.some((e) => e.id === r.id))
+        // Later versions still need these. They wait next to the records of the branches.
+        if (dropped.length) {
+          for (const r of dropped) store.runs[r.id] = r
+          await context.writeLocked(tree, store)
+        }
+        const next: StoredDoc = {
+          revision: doc.revision + 1, markdown: content.text, ...(doc.summary !== undefined ? { summary: doc.summary } : {}),
+          ...(content.source ? { source: content.source } : {}), ...(evidence.length ? { evidence } : {}),
+          ...(content.marks.length ? { marks: content.marks, marked: textPrint(content.text) } : {})
+        }
+        await writeDoc(tree, key, doc, next, origin)
+        jobs.delete(jobKey)
+        return { changed: true, id: next.version!, doc: clientDoc(next) }
+      }
+      const cleared = clearCandidate(tree, node.id, undefined, now()).nodes[node.id]
+      const { contextRunId, lastSaid, lastAsked, evidenceIds: _, distillMeta, ...rest } = cleared
+      // The dispatch stays only while the text still rests on what it brought.
+      const kept = Boolean(contextRunId && taken({ ...node, evidenceIds: batches }, store, contextRunId))
+      const { lastAutoText: _a, ...meta } = distillMeta ?? {}
+      const next: MindNode = {
+        ...rest, conclusion: content.text, updatedAt: now(), rev: (node.rev ?? 0) + 1, restored: crypto.randomUUID(),
+        ...(batches.length ? { evidenceIds: batches } : {}),
+        // Otherwise as with a cancelled round: its reply is not shown and not used.
+        ...(contextRunId && !kept ? {} : { ...(contextRunId ? { contextRunId } : {}), ...(lastSaid !== undefined ? { lastSaid } : {}), ...(lastAsked !== undefined ? { lastAsked } : {}) }),
+        // Chosen by the user, so an automatic result may no longer replace it.
+        ...(distillMeta ? { distillMeta: { ...meta, status: 'idle' as const } } : {})
+      }
+      await host.saveTree!({ ...tree, updatedAt: now(), nodes: { ...tree.nodes, [node.id]: next } }, { origin, skipCascadeDiff: true })
+      jobs.delete(jobKey)
+      return { changed: true, id: (await getTree(tree.id))?.nodes[node.id]?.versionId ?? id }
+    })
+    const answer: Answer = { restored: { changed: done.changed, id: done.id }, ...(done.doc ? { doc: done.doc } : {}) }
+    if (!done.changed) return answer
+    try {
+      const { paragraphs } = await handle({ ...input, action: 'audit', paragraphs: true, id: undefined })
+      answer.restored!.paragraphs = paragraphs
+    } catch (error) {
+      answer.restored!.unchecked = error instanceof Error ? error.message : String(error)
+    }
+    return answer
+  }
+
+  async function clearVersions(input: Input): Promise<Answer> {
+    return serialize(async () => {
+      const loaded = await load(input)
+      const { tree, node, doc } = loaded
+      const { chain, current, history, store, token } = await historyOf(loaded, input)
+      if (typeof input.now !== 'string' || input.now !== token) throw new ContextError(PASSED, 'STALE')
+      const at = history.items.findIndex((m) => m.id === input.version)
+      if (input.mode !== 'all' && (input.mode !== 'before' || at < 0)) throw new ContextError('请选择要清理的范围。', 'HISTORY')
+      const ids = (input.mode === 'all' ? history.items : history.items.slice(0, at)).map((m) => m.id).filter((id) => id !== history.head)
+      if (!ids.length) throw new ContextError('没有可清理的旧版本。', 'HISTORY')
+      if (input.count !== ids.length) throw new ContextError('要清理的数量与你看到的不一致，未清理。请重新载入历史。', 'STALE')
+      const cleared = await versions.clearLocked(tree, chain, current.pointer, ids)
+      await dropUnused(tree, node, doc, store)
+      return { cleared }
+    })
+  }
+  /** Batches that neither a text nor a version needs any more. A failure leaves them for next time. */
+  async function dropUnused(tree: MindTree, node: MindNode, doc: StoredDoc, store: Store) {
+    try {
+      const chains = node.id === tree.rootId ? [{ chain: DOC, now: docNow(doc) }, { chain: chainOf(node), now: nodeNow(node, store) }] : [{ chain: chainOf(node), now: nodeNow(node, store) }]
+      const needed = new Set<string>()
+      for (const c of chains) {
+        for (const m of (await versions.history(tree, c.chain, c.now)).items) for (const id of m.needs) needed.add(id)
+        for (const id of [...c.now.content.batches, ...c.now.content.marks.flatMap((m) => (m.cites ?? []).map((x) => x.run))]) needed.add(id)
+      }
+      const gone = Object.values(store.runs).filter((r) => r.nodeId === node.id && r.adoptedAt && !needed.has(r.id))
+      if (!gone.length) return
+      if (node.id === tree.rootId) (store.tags ??= {})[node.id] = await usedTags(tree, doc)
+      for (const r of gone) delete store.runs[r.id]
+      await context.writeLocked(tree, store)
+    } catch (error) {
+      host.log?.('未引用的依据未清理，下次清理时再试：' + (error instanceof Error ? error.message : String(error)))
+    }
+  }
+  const settleDraft = (input: Input): Promise<Answer> =>
+    serialize(async () => {
+      const { tree, node } = await load(input)
+      if (!node.draft) return { settled: false }
+      await host.saveTree!(tree, { settle: [tree.id + '/' + node.id], skipCascadeDiff: true })
+      return { settled: true }
+    })
+  /** Called once at start, with the lock held. */
+  const sweepLocked = (trees: readonly MindTree[]) =>
+    versions.sweepLocked(trees, async (tree) => {
+      const doc = (await storage.get(keyFor(tree))) as StoredDoc | null
+      return [{ chain: DOC, pointer: doc?.version }, ...Object.values(tree.nodes).map((n) => ({ chain: chainOf(n), pointer: n.versionId }))]
+    })
 
   /** Messages behind the numbers of a candidate, for the screen it is judged on. */
   function candidateCites(job: Job): { cites?: PublicCite[] } {
@@ -1209,6 +1557,9 @@ export function createPlanService(
     return texts.map((text, i) => (isHeading(text) ? { kind: 'heading', id: all[i].id ?? newId() } : { ...all[i], id: all[i].id ?? newId() }))
   }
 
+  /** Adopted means that the text says so. A record whose text was never written does not count. */
+  const taken = (node: MindNode, store: Store, runId: string) => (node.evidenceIds ?? []).some((id) => store.runs[id]?.run === runId)
+
   /**
    * The one check behind every step after a dispatch: distillation before and after the
    * model call, staging and adoption. It follows the run id a request started with and
@@ -1222,7 +1573,7 @@ export function createPlanService(
     const store = await context.load(tree)
     const run = store.runs[runId]
     if (node.contextRunId !== runId || !run) throw new ContextError('该节点已有新的派发，旧结果已作废。', 'STALE')
-    if (Object.values(store.runs).some((r) => r.run === runId))
+    if (taken(node, store, runId))
       throw new ContextError('本轮结果已采纳。如需更新请重新派发。', 'ADOPTED')
     const why = outdated(node, store, run)
     if (why) throw new ContextError(why, 'STALE')
@@ -1251,7 +1602,8 @@ export function createPlanService(
     const tree = await getTree(treeId)
     const ticket = {
       treeId, nodeId, startedAt: now(), body: tree?.nodes[nodeId]?.conclusion ?? '', turn: 0,
-      revision: tree ? (await context.selection(tree, nodeId)).revision : 0
+      revision: tree ? (await context.selection(tree, nodeId)).revision : 0,
+      restored: tree?.nodes[nodeId]?.restored
     }
     await checkLegacy(ticket, dispatching)
     if (!dispatching) ticket.turn = await context.takeTurn(tree!, nodeId)
@@ -1267,6 +1619,8 @@ export function createPlanService(
       throw new ContextError('该节点已选择参考来源，请在节点详情的「参考上下文」中核对后派发。', 'SOURCED')
     if (selection.revision !== ticket.revision) throw new ContextError('来源选择已变化，本次结果未写入。', 'STALE')
     if (dispatching) return { node, store }
+    // The text may read as it did before, but the user has chosen it since.
+    if (node.restored !== ticket.restored) throw new ContextError('正文已恢复为历史版本，本次结果未写入。', 'STALE')
     if (node.contextRunId)
       throw new ContextError('来源已移除，上一轮派发的结果不再使用。请重新派发或手写定论。', 'STALE')
     if (context.isSealed(node, store))
@@ -1464,6 +1818,8 @@ export function createPlanService(
         windows: [...run.windows, recorded],
         ...(node.evidenceIds?.length ? { prev: node.evidenceIds.at(-1) } : {})
       }
+      // Left by an attempt whose text could not be written.
+      for (const r of Object.values(store.runs)) if (r.run === run.id) delete store.runs[r.id]
       store.runs[adopted.id] = adopted
       // An unreferenced record is harmless. The tree write below commits both.
       await context.writeLocked(tree, store)
@@ -1476,9 +1832,53 @@ export function createPlanService(
         }
       }
       if (!host.saveTree) throw new Error('保存接口不可用。')
-      await host.saveTree(next)
+      await host.saveTree(next, { origin: { kind: 'adopted', via: '采纳派发结果', bot: { id: run.bot.id, name: run.bot.name }, run: run.id, batch: adopted.id } })
       return next
     })
+  }
+
+  /**
+   * What a save is about to remove is noted before the save, so nothing can be removed without a
+   * lasting note of what is still to be deleted. A note counts only for what is really gone.
+   */
+  const loadGone = async () => ((await storage.get(GONE_KEY)) as Gone[] | null) ?? []
+  const saveGone = (items: Gone[]) => (items.length ? storage.set(GONE_KEY, JSON.parse(JSON.stringify(items))) : storage.delete(GONE_KEY))
+  async function noteGoneLocked(items: Gone[]) {
+    if (items.length) await saveGone([...(await loadGone()), ...items])
+  }
+  /** Delete what the notes name and the stored trees no longer have. Returns what is left to do. */
+  async function purgeLocked(trees: readonly MindTree[]): Promise<Gone[]> {
+    const items = await loadGone()
+    if (!items.length) return []
+    const left: Gone[] = []
+    for (const item of items) {
+      const live = trees.find((t) => sameIdentity(t, item))
+      const nodes = live && (item.nodes ?? []).filter((id) => !live.nodes[id])
+      if (nodes && !nodes.length) continue
+      try {
+        await forgetLocked(item as unknown as MindTree, nodes)
+      } catch (error) {
+        left.push({ ...item, ...(nodes ? { nodes } : {}) })
+        host.log?.('已删除的内容还有残留，稍后自动再删：' + (error instanceof Error ? error.message : String(error)))
+      }
+    }
+    try {
+      await saveGone(left)
+    } catch (error) {
+      host.leftover?.()
+      host.log?.('待清理标记未更新，稍后再试：' + (error instanceof Error ? error.message : String(error)))
+    }
+    if (left.length) host.leftover?.()
+    return left
+  }
+  /** Something new under an id whose old contents are still there would take them over. */
+  function checkReuse(left: readonly Gone[], before: readonly MindTree[], after: readonly MindTree[]) {
+    for (const item of left) {
+      const tree = after.find((t) => sameIdentity(t, item))
+      const old = before.find((t) => sameIdentity(t, item))
+      if (tree && (!old || (item.nodes ?? []).some((id) => tree.nodes[id] && !old.nodes[id])))
+        throw new ContextError('上次删除的内容还没有清理完，暂时不能用相同标识重建。本次保存未写入，请稍后再试。', 'CONFLICT')
+    }
   }
 
   /** Drop what belongs to a removed tree, or to removed nodes. Called with the lock held. */
@@ -1487,9 +1887,11 @@ export function createPlanService(
     if (nodeIds) {
       if (!nodeIds.length) return
       for (const id of nodeIds) jobs.delete(key + ':' + id)
+      await versions.removeLocked(tree, nodeIds)
       return context.removeNodesLocked(tree, nodeIds)
     }
     for (const id of jobs.keys()) if (id.startsWith(key + ':')) jobs.delete(id)
+    await versions.removeLocked(tree)
     await storage.delete(key)
     await context.remove(tree)
   }
@@ -1509,6 +1911,13 @@ export function createPlanService(
     endRunsLocked,
     readAfterRounds,
     voidNodes,
+    versionNodesLocked,
+    discardVersions: versions.discard,
+    publishVersionsLocked: versions.publishLocked,
+    sweepLocked,
+    noteGoneLocked,
+    purgeLocked,
+    checkReuse,
     // Creation dialogs validate sources before the node exists.
     normalizeSources: (raw: unknown) => {
       requireLocal()

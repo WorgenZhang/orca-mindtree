@@ -1,3 +1,4 @@
+import type { Origin } from './core/versions.ts'
 import crypto from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
@@ -71,7 +72,9 @@ export interface NodeCloseChatResult extends CloseChatResult {
   chatId?: string
 }
 
-export type LockedState = Pick<MainViewBackend, 'loadState' | 'saveState'> & {
+export type LockedState = Pick<MainViewBackend, 'loadState'> & {
+  // `origin` says where changed texts come from, for their history.
+  saveState(trees: MindTree[], prefs: UserPrefs, origin?: Origin): Promise<FullStatePayload>
   attachSources?(tree: MindTree, nodeIds: readonly string[], sources: ContextSource[]): Promise<void>
 }
 
@@ -344,7 +347,7 @@ const DEFAULT_ASSETS_DIR = fileURLToPath(new URL('./mainview', import.meta.url))
 
 async function computeAssetVersion(assetsDir: string): Promise<string> {
   const hash = crypto.createHash('sha256')
-  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js', 'context.js']
+  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js', 'context.js', 'history.js']
   let hashedAny = false
   for (const fileName of assetFiles) {
     try {
@@ -414,7 +417,7 @@ export async function startMainViewServer(
   let serverPort = 0
 
   const edit = <T>(change: (state: LockedState) => Promise<T>): Promise<T> =>
-    backend.edit ? backend.edit(change) : change(backend)
+    backend.edit ? backend.edit(change) : change({ ...backend, saveState: (trees, prefs) => backend.saveState(trees, prefs) })
 
   // Validated before anything is created, so a bad source never leaves a node behind.
   const creationSources = async (body: Record<string, unknown>): Promise<ContextSource[]> => {
@@ -510,6 +513,12 @@ export async function startMainViewServer(
 
       if (method === 'GET' && url.pathname === '/assets/context.js') {
         const js = await readAsset('context.js')
+        sendText(res, 200, 'application/javascript; charset=utf-8', js)
+        return
+      }
+
+      if (method === 'GET' && url.pathname === '/assets/history.js') {
+        const js = await readAsset('history.js')
         sendText(res, 200, 'application/javascript; charset=utf-8', js)
         return
       }
@@ -628,7 +637,7 @@ export async function startMainViewServer(
           const saved = await backend.saveState([created, ...current.trees], {
             ...current.prefs,
             activeTreeId: created.id
-          })
+          }, { kind: 'import', via: '新建脉络' })
           sendJson(res, 200, { ok: true, tree: saved.trees.find((t) => t.id === created.id) ?? created, state: attachLayouts(saved) })
         })
         return
@@ -645,7 +654,7 @@ export async function startMainViewServer(
           const saved = await backend.saveState(mergedTrees, {
             ...current.prefs,
             activeTreeId
-          })
+          }, { kind: 'import', via: '示例导入' })
           sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
         })
         return
@@ -880,7 +889,8 @@ export async function startMainViewServer(
           }
           const nextTrees = [...current.trees]
           nextTrees[idx] = updateNode(normalizeTreeRoles(current.trees[idx]), nodeId, patch)
-          const saved = await backend.saveState(nextTrees, current.prefs)
+          // Saved while typing. It becomes a version when the user is done with it.
+          const saved = await backend.saveState(nextTrees, current.prefs, { kind: 'manual', via: '编辑正文', draft: true })
           sendJson(res, 200, { ok: true, state: attachLayouts(saved) })
         })
         return
@@ -920,7 +930,7 @@ export async function startMainViewServer(
             const next = deciding
               ? decideNode(targetTree, nodeId, conclusion)
               : rejectNode(targetTree, nodeId, rejectReason)
-            const saved = await backend.saveState(current.trees.map((t) => (t === targetTree ? next : t)), current.prefs)
+            const saved = await backend.saveState(current.trees.map((t) => (t === targetTree ? next : t)), current.prefs, { kind: 'manual', via: deciding ? '锁定定案' : '否决' })
             const close =
               typeof body.closeChildChat === 'boolean' ? body.closeChildChat : Boolean(current.prefs.closeChildChatOnDecide)
             return { saved, node: next.nodes[nodeId], close: close && nodeId !== targetTree.rootId }
@@ -1048,7 +1058,8 @@ export async function startMainViewServer(
           if (nextTree !== targetTree) {
             const nextTrees = [...current.trees]
             nextTrees[idx] = nextTree
-            saved = await backend.saveState(nextTrees, current.prefs)
+            // An unsourced candidate, but one the user looked at and took.
+            saved = await backend.saveState(nextTrees, current.prefs, { kind: 'adopted', via: '采纳无来源候选' })
           }
           const latestTree = saved.trees.find((t) => t.id === treeId) ?? nextTree
           sendJson(res, 200, {
@@ -1310,7 +1321,7 @@ export async function startMainViewServer(
                 subtreeSourceVersion: computeSubtreeSourceVersion(current.trees[idx], nodeId),
                 lastSaid: result.lastSaid || existingNode.lastSaid
               })
-              saved = await backend.saveState(nextTrees, current.prefs)
+              saved = await backend.saveState(nextTrees, current.prefs, { kind: 'auto', via: '提炼定论' })
             }
           }
           sendJson(res, 200, { ok: true, ...result, state: attachLayouts(saved) })

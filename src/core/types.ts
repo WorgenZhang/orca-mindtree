@@ -98,6 +98,11 @@ export interface MindNode {
   contextFenceAfter?: string
   // Adopted runs, oldest first. Details live in the tree's context store.
   evidenceIds?: string[]
+  // Version of `conclusion`, typed text that is not a version yet, and the last restore.
+  // All three are written with the text they belong to. See versions.ts.
+  versionId?: string
+  draft?: { since: number; at: number; print: string; via?: string }
+  restored?: string
   queueMeta?: NodeQueueMeta
   createdAt: number
   updatedAt: number

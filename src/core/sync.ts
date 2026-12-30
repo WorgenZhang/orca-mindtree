@@ -53,7 +53,7 @@ const has = Object.hasOwn as (o: object, k: string) => boolean
 const OWN = ['title', 'prompt', 'role', 'status', 'conclusion', 'rejectReason', 'parentId', 'childrenOrder', 'distillMeta'] as const
 // Written by dispatch and adoption only. Text and its evidence must never part.
 const LOCKED = [
-  'evidenceIds', 'contextRunId', 'contextFence', 'contextFenceAfter', 'dispatchCount', 'dispatchHistory',
+  'evidenceIds', 'versionId', 'draft', 'restored', 'contextRunId', 'contextFence', 'contextFenceAfter', 'dispatchCount', 'dispatchHistory',
   'dispatchedAt', 'dispatchBaselineVersion', 'dispatchRefNodeIds', 'createdAt', 'id'
 ] as const
 const NOISE = ['stamp', 'updatedAt', 'rev']
@@ -183,7 +183,7 @@ function reachesRoot(nodes: Record<string, MindNode>, id: string, rootId: string
   return false
 }
 /** Records of dispatches and adoptions exist only for trees and nodes already stored. */
-const carriesRecords = (n: MindNode) => Boolean(n.evidenceIds?.length || n.contextRunId || n.distillMeta?.pendingRunId)
+const carriesRecords = (n: MindNode) => Boolean(n.evidenceIds?.length || n.versionId || n.draft || n.restored || n.contextRunId || n.distillMeta?.pendingRunId)
 
 /**
  * Accept a tree the client made itself. Returns undefined if it is stored already.
