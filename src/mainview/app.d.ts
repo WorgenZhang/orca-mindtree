@@ -356,3 +356,101 @@ export function formatFinalizeCloseToast(
   baseText: string,
   closeResult?: FinalizeCloseResultLike | null
 ): string
+
+export const CONFLICT_FIELD_LABELS: Record<string, string>
+
+export interface WriteConflictApiErrorLike {
+  message?: string
+  status?: number
+  code?: string
+  conflict?: {
+    kind?: string
+    treeId?: string
+    nodeId?: string
+    fields?: string[]
+    fieldLabels?: string[]
+    expectedRevision?: number
+    currentRevision?: number
+    summary?: string
+    serverValues?: Record<string, string | boolean | null>
+  }
+  serverState?: unknown
+}
+
+export interface NodeDraftEntry {
+  treeId: string
+  nodeId: string
+  baseRevision: number
+  baseFields: Record<string, unknown>
+  draftFields: Record<string, unknown>
+}
+
+export interface ActiveWriteConflictEntry {
+  treeId: string | null
+  nodeId: string | null
+  message: string
+  conflict: WriteConflictApiErrorLike['conflict'] | null
+  serverState: unknown
+  retryAction: (() => Promise<unknown>) | null
+}
+
+export interface WriteConflictGuard {
+  recordFieldEdit(input: {
+    treeId: string
+    nodeId: string
+    field: string
+    value: unknown
+    serverValue: unknown
+    baseRevision?: number
+  }): void
+  getDraft(treeId: string, nodeId: string): NodeDraftEntry | null
+  hasProtectedDraft(treeId: string, nodeId: string): boolean
+  hasAnyProtectedDraft(): boolean
+  getFieldInputValue<T = string>(input: {
+    treeId: string
+    nodeId: string
+    field: string
+    serverValue: T
+  }): T
+  buildUpdatePayload(input: {
+    treeId: string
+    nodeId: string
+    patch: Record<string, unknown>
+    currentRevision?: number
+    force?: boolean
+  }): {
+    treeId: string
+    nodeId: string
+    patch: Record<string, unknown>
+    expectedRevision: number
+    baseFields?: Record<string, unknown>
+    force?: true
+  }
+  markPatchSaved(input: {
+    treeId: string
+    nodeId: string
+    savedPatch: Record<string, unknown>
+    nextRevision?: number
+  }): void
+  enterConflict(input: {
+    error: WriteConflictApiErrorLike
+    treeId?: string
+    nodeId?: string
+    retryAction?: () => Promise<unknown>
+    preservedDraft?: Record<string, unknown>
+  }): ActiveWriteConflictEntry
+  getActiveConflict(treeId?: string, nodeId?: string): ActiveWriteConflictEntry | null
+  getAnyActiveConflict(): ActiveWriteConflictEntry | null
+  isAutoSavePaused(treeId: string, nodeId: string): boolean
+  getCopyableDraftText(treeId: string, nodeId: string): string
+  acceptServerLatest(treeId?: string, nodeId?: string): unknown
+  clearConflict(treeId?: string, nodeId?: string): void
+  clearDraft(treeId: string, nodeId: string): void
+}
+
+export function isWriteConflictApiError(err: unknown): boolean
+export function formatConflictServerPreview(
+  conflict: WriteConflictApiErrorLike['conflict'] | null | undefined
+): string
+export function createWriteConflictGuard(): WriteConflictGuard
+

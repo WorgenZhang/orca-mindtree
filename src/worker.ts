@@ -15,6 +15,15 @@ import {
   type OrcaCli
 } from './cli.ts'
 import {
+  buildConflictErrorMessage,
+  checkStateRevisionConflict,
+  createSerialWriteQueue,
+  isWriteConflictError,
+  nextRevision,
+  normalizeRevision,
+  WriteConflictError
+} from './core/concurrency.ts'
+import {
   buildDistillLineageContext,
   cleanAssistantMessageForDistill,
   combineDistillSourceVersion,
@@ -65,12 +74,13 @@ import {
   type ProjectSessionInfo,
   type ProjectSessionRef,
   type ProjectSessionSnapshot,
+  type SaveStateOptions,
   type SessionKind,
   type StoredMindTreeState,
   type UserPrefs,
   type WaitingBotItemInfo
 } from './core/types.ts'
-import type { DispatchNodeResult, OpenChatMode } from './protocol.ts'
+import type { DispatchNodeResult, OpenChatMode, SaveStateRpcOutput } from './protocol.ts'
 import './protocol.ts'
 import {
   selectReusableMindTreeTab,
@@ -79,6 +89,7 @@ import {
   type MainViewBackend,
   type MainViewServer,
   type MainViewServerOptions,
+  type MainViewWriteTx,
   type OpenChatBackendResult
 } from './server.ts'
 
@@ -211,6 +222,7 @@ function normalizeStoredState(raw: unknown, defaultCloseOnDecide: boolean): Stor
   if (!raw || typeof raw !== 'object') {
     return {
       version: 1,
+      revision: 0,
       trees: [],
       prefs: {
         ...DEFAULT_PREFS,
@@ -224,6 +236,7 @@ function normalizeStoredState(raw: unknown, defaultCloseOnDecide: boolean): Stor
   const rawPrefs = obj.prefs && typeof obj.prefs === 'object' ? (obj.prefs as Partial<UserPrefs>) : undefined
   return {
     version: 1,
+    revision: normalizeRevision(obj.revision),
     trees: [...trees].sort((a, b) => b.updatedAt - a.updatedAt),
     prefs: normalizeUserPrefs(rawPrefs, defaultCloseOnDecide)
   }
@@ -272,14 +285,12 @@ export function registerWorkerHandlers(
   let mainViewServer: MainViewServer | null = null
   let serverStartPromise: Promise<MainViewServer> | null = null
   let openMainViewQueue: Promise<unknown> = Promise.resolve()
-  let statePatchQueue: Promise<unknown> = Promise.resolve()
+  const writeQueue = createSerialWriteQueue()
   let lastInternalWriteAt = 0
   let disposed = false
 
   function serializeStatePatch<T>(fn: () => Promise<T>): Promise<T> {
-    const next = statePatchQueue.then(fn, fn)
-    statePatchQueue = next.catch(() => undefined)
-    return next
+    return writeQueue.run(fn)
   }
 
   const bgSyncEnabled = deps.backgroundSync?.enabled ?? true
@@ -443,7 +454,7 @@ export function registerWorkerHandlers(
             },
             now
           )
-          await saveFullState(nextTrees, curState.prefs, { skipCascadeDiff: true })
+          await persistStateUnlocked(nextTrees, curState.prefs, { skipCascadeDiff: true })
         })
       }
 
@@ -527,7 +538,7 @@ export function registerWorkerHandlers(
               },
               now
             )
-            await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+            await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
           }
           return
         }
@@ -552,7 +563,7 @@ export function registerWorkerHandlers(
               },
               now
             )
-            await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+            await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
           }
           return
         }
@@ -595,7 +606,7 @@ export function registerWorkerHandlers(
           }
           const nextTrees = [...latestState.trees]
           nextTrees[latestIdx] = updateNode(latestTree, task.nodeId, { distillMeta: nextMeta }, now)
-          await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+          await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
           return
         }
 
@@ -609,7 +620,7 @@ export function registerWorkerHandlers(
         if (applied.tree !== latestTree) {
           const nextTrees = [...latestState.trees]
           nextTrees[latestIdx] = applied.tree
-          await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+          await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
           const fallbackHint =
             distilled.source === 'heuristic' && distilled.aiFailed && distilled.error
               ? `（AI 不可用已降级本地兜底：${distilled.error}）`
@@ -651,7 +662,7 @@ export function registerWorkerHandlers(
                   },
                   now
                 )
-                await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+                await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
               }
             }
           })
@@ -810,7 +821,7 @@ export function registerWorkerHandlers(
         if (stagedTree !== origTree) {
           const nextTrees = [...state.trees]
           nextTrees[idx] = stagedTree
-          await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
+          await persistStateUnlocked(nextTrees, state.prefs, { skipCascadeDiff: true })
         }
 
         return pendingTasks
@@ -992,33 +1003,52 @@ export function registerWorkerHandlers(
     }
   }
 
-  async function loadFullState(): Promise<FullStatePayload> {
+  async function loadFullState(): Promise<FullStatePayload & { revision: number }> {
     const settings = await readSettings(orca)
     const state = await loadStoredState(orca, settings)
     scheduleBackgroundSync(state.trees)
     return toCleanJson({
+      revision: normalizeRevision(state.revision),
       trees: state.trees,
       prefs: state.prefs,
       settings
     })
   }
 
-  async function saveFullState(
+  /**
+   * Low-level persistence primitive. Callers MUST already hold `writeQueue`.
+   */
+  async function persistStateUnlocked(
     trees: MindTree[],
     prefs: UserPrefs,
-    options?: { skipCascadeDiff?: boolean }
-  ): Promise<FullStatePayload> {
+    options?: SaveStateOptions
+  ): Promise<FullStatePayload & { revision: number }> {
     const settings = await readSettings(orca)
-    const shouldDiffCascade = autoDistillEnabled && !disposed && !options?.skipCascadeDiff
-    let prevTreesById: Map<string, MindTree> | null = null
-    if (shouldDiffCascade) {
-      try {
-        const prevState = await loadStoredState(orca, settings)
-        prevTreesById = new Map(prevState.trees.map((t) => [t.id, t]))
-      } catch {
-        prevTreesById = null
-      }
+    const prevState = await loadStoredState(orca, settings)
+    const currentRevision = normalizeRevision(prevState.revision)
+
+    const revisionConflict = checkStateRevisionConflict({
+      expectedRevision: options?.expectedRevision,
+      currentRevision,
+      force: options?.force
+    })
+    if (revisionConflict) {
+      throw new WriteConflictError<FullStatePayload & { revision: number }>(
+        buildConflictErrorMessage(revisionConflict),
+        revisionConflict,
+        toCleanJson({
+          revision: currentRevision,
+          trees: prevState.trees,
+          prefs: prevState.prefs,
+          settings
+        })
+      )
     }
+
+    const shouldDiffCascade = autoDistillEnabled && !disposed && !options?.skipCascadeDiff
+    const prevTreesById = shouldDiffCascade
+      ? new Map(prevState.trees.map((t) => [t.id, t]))
+      : null
 
     const normalizedPrefs: UserPrefs = {
       viewMode: prefs.viewMode === 'outline' ? 'outline' : 'mindmap',
@@ -1029,24 +1059,30 @@ export function registerWorkerHandlers(
       autoCloseDefaultMigrated: true,
       ...(typeof prefs.activeTreeId === 'string' ? { activeTreeId: prefs.activeTreeId } : {})
     }
+    const nextRev = nextRevision(currentRevision)
     const sorted: StoredMindTreeState = toCleanJson({
       version: 1,
+      revision: nextRev,
       trees: [...trees].map(normalizeTreeRoles).sort((a, b) => b.updatedAt - a.updatedAt),
       prefs: normalizedPrefs
     })
     if (disposed) {
-      return { trees: sorted.trees, prefs: sorted.prefs, settings }
+      return { revision: currentRevision, trees: sorted.trees, prefs: sorted.prefs, settings }
     }
     lastInternalWriteAt = Date.now()
     await orca.storage.set(STORAGE_KEY, sorted as unknown as Parameters<typeof orca.storage.set>[1])
 
-    const fullPayload: FullStatePayload = {
+    const fullPayload: FullStatePayload & { revision: number } = {
+      revision: nextRev,
       trees: sorted.trees,
       prefs: sorted.prefs,
       settings
     }
 
-    const eventPayload: { activeTreeId?: string; updatedAt: number } = { updatedAt: nowFn() }
+    const eventPayload: { activeTreeId?: string; updatedAt: number; revision: number } = {
+      updatedAt: nowFn(),
+      revision: nextRev
+    }
     if (sorted.prefs.activeTreeId) {
       eventPayload.activeTreeId = sorted.prefs.activeTreeId
     }
@@ -1068,9 +1104,18 @@ export function registerWorkerHandlers(
     return fullPayload
   }
 
+  async function saveFullState(
+    trees: MindTree[],
+    prefs: UserPrefs,
+    options?: SaveStateOptions
+  ): Promise<FullStatePayload & { revision: number }> {
+    return writeQueue.run(() => persistStateUnlocked(trees, prefs, options))
+  }
+
   interface HealCandidate {
     state: StoredMindTreeState
     treeIdx: number
+    treeId: string
     nodeId: string
     matched: BotChatInfo
   }
@@ -1099,61 +1144,79 @@ export function registerWorkerHandlers(
     })
     if (!matched || !isValidChatId(matched.id)) return null
 
-    return { state, treeIdx: ref.treeIdx, nodeId: ref.nodeId, matched }
+    return { state, treeIdx: ref.treeIdx, treeId: tree.id, nodeId: ref.nodeId, matched }
   }
 
   async function persistHealedNodeChat(
     candidate: HealCandidate,
     options?: { markOpen?: boolean; markClosed?: boolean }
   ): Promise<MindTree> {
-    const tree = candidate.state.trees[candidate.treeIdx]
-    const node = tree.nodes[candidate.nodeId]
-    const oldChatId = node?.chatId
-    const chatClosed = options?.markOpen
-      ? false
-      : options?.markClosed !== undefined
-        ? options.markClosed
-        : Boolean(candidate.matched.closed)
+    const origTree = candidate.state.trees[candidate.treeIdx]
+    const origNode = origTree?.nodes[candidate.nodeId]
+    const botName =
+      origNode?.botName || (candidate.nodeId === origTree?.rootId ? origTree?.rootBotName : undefined)
 
-    const now = nowFn()
-    let updatedTree = updateNode(
-      tree,
-      candidate.nodeId,
-      {
-        chatId: candidate.matched.id,
-        chatTitle: candidate.matched.title || node?.chatTitle,
-        chatClosed
-      },
-      now
-    )
+    // Gather external CLI signals strictly outside the state write lock
+    const [runtimeMap, automations, waitingItems] = botName
+      ? await Promise.all([
+          safeListChatRuntimeStates(),
+          safeListAutomations(),
+          safeListWaitingBotItems(botName)
+        ])
+      : [{}, [], []]
 
-    const botName = node?.botName || (candidate.nodeId === tree.rootId ? tree.rootBotName : undefined)
-    if (botName) {
-      const [runtimeMap, automations, waitingItems] = await Promise.all([
-        safeListChatRuntimeStates(),
-        safeListAutomations(),
-        safeListWaitingBotItems(botName)
-      ])
-      const refreshed = applyChatStatusRefresh(
-        updatedTree,
-        { [botName]: [candidate.matched] },
-        now,
-        runtimeMap,
-        { automations, waitingItemsByBot: { [botName]: waitingItems } }
+    return writeQueue.run(async () => {
+      const latestSettings = await readSettings(orca)
+      const latestState = await loadStoredState(orca, latestSettings)
+      const liveIdx = latestState.trees.findIndex((t) => t.id === candidate.treeId)
+      if (liveIdx < 0) return origTree
+      const tree = latestState.trees[liveIdx]
+      const node = tree.nodes[candidate.nodeId]
+      if (!node) return tree
+
+      const oldChatId = node.chatId
+      const chatClosed = options?.markOpen
+        ? false
+        : options?.markClosed !== undefined
+          ? options.markClosed
+          : Boolean(candidate.matched.closed)
+
+      const now = nowFn()
+      let updatedTree = updateNode(
+        tree,
+        candidate.nodeId,
+        {
+          chatId: candidate.matched.id,
+          chatTitle: candidate.matched.title || node.chatTitle,
+          chatClosed
+        },
+        now
       )
-      updatedTree = refreshed.tree
-      if (options?.markOpen || options?.markClosed !== undefined) {
-        updatedTree = updateNode(updatedTree, candidate.nodeId, { chatClosed }, now)
-      }
-    }
 
-    const nextTrees = [...candidate.state.trees]
-    nextTrees[candidate.treeIdx] = updatedTree
-    await saveFullState(nextTrees, candidate.state.prefs)
-    orca.log(
-      `已自愈节点「${node?.title ?? candidate.nodeId}」的聊窗 ID：${oldChatId ?? '无'} -> ${candidate.matched.id}`
-    )
-    return updatedTree
+      const liveBotName =
+        node.botName || (candidate.nodeId === tree.rootId ? tree.rootBotName : undefined)
+      if (liveBotName) {
+        const refreshed = applyChatStatusRefresh(
+          updatedTree,
+          { [liveBotName]: [candidate.matched] },
+          now,
+          runtimeMap,
+          { automations, waitingItemsByBot: { [liveBotName]: waitingItems } }
+        )
+        updatedTree = refreshed.tree
+        if (options?.markOpen || options?.markClosed !== undefined) {
+          updatedTree = updateNode(updatedTree, candidate.nodeId, { chatClosed }, now)
+        }
+      }
+
+      const nextTrees = [...latestState.trees]
+      nextTrees[liveIdx] = updatedTree
+      await persistStateUnlocked(nextTrees, latestState.prefs)
+      orca.log(
+        `已自愈节点「${node.title ?? candidate.nodeId}」的聊窗 ID：${oldChatId ?? '无'} -> ${candidate.matched.id}`
+      )
+      return updatedTree
+    })
   }
 
   async function clearNodeChatClosedIfNeeded(query: {
@@ -1176,7 +1239,7 @@ export function registerWorkerHandlers(
         if (!node || node.chatClosed !== true) return false
         const nextTrees = [...state.trees]
         nextTrees[ref.treeIdx] = updateNode(tree, ref.nodeId, { chatClosed: false }, nowFn())
-        await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
+        await persistStateUnlocked(nextTrees, state.prefs, { skipCascadeDiff: true })
         return true
       } catch {
         return false
@@ -1285,7 +1348,7 @@ export function registerWorkerHandlers(
                   },
                   nowFn()
                 )
-                await saveFullState(nextTrees, curState.prefs, { skipCascadeDiff: true })
+                await persistStateUnlocked(nextTrees, curState.prefs, { skipCascadeDiff: true })
                 stateUpdated = true
               })
             }
@@ -1490,7 +1553,7 @@ export function registerWorkerHandlers(
       )
       const nextTrees = [...state.trees]
       nextTrees[idx] = updatedTree
-      await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
+      await persistStateUnlocked(nextTrees, state.prefs, { skipCascadeDiff: true })
       orca.log(
         `已重绑节点「${node.title}」到项目会话 ${cleanSessionId}（${formatProjectSessionLocation(input.projectSession)}）`
       )
@@ -2509,74 +2572,77 @@ export function registerWorkerHandlers(
       .map((id) => resultByNodeId.get(id))
       .filter((item): item is DispatchNodeResult => Boolean(item))
 
-    // Reload latest state before writing back so edits during serial dispatch are preserved
-    const latestSettings = await readSettings(orca)
-    const latestState = await loadStoredState(orca, latestSettings)
-    const latestIdx = latestState.trees.findIndex((t) => t.id === treeId)
-    const writeTrees = latestIdx >= 0 ? [...latestState.trees] : [...state.trees]
-    const writeIdx = latestIdx >= 0 ? latestIdx : treeIdx
-    const writePrefs = latestIdx >= 0 ? latestState.prefs : state.prefs
+    // Reload latest state inside writeQueue before writing back so concurrent edits during serial dispatch are preserved
+    const updatedTree = await writeQueue.run(async () => {
+      const latestSettings = await readSettings(orca)
+      const latestState = await loadStoredState(orca, latestSettings)
+      const latestIdx = latestState.trees.findIndex((t) => t.id === treeId)
+      const writeTrees = latestIdx >= 0 ? [...latestState.trees] : [...state.trees]
+      const writeIdx = latestIdx >= 0 ? latestIdx : treeIdx
+      const writePrefs = latestIdx >= 0 ? latestState.prefs : state.prefs
 
-    let updatedTree = writeTrees[writeIdx] ?? baseTree
-    const now = nowFn()
-    for (const item of settled) {
-      const node = updatedTree.nodes[item.nodeId]
-      if (!node) continue
-      if (!item.ok) {
-        if (item.disconnected && getNodeSessionKind(node, updatedTree) === 'project') {
-          updatedTree = updateNode(
-            updatedTree,
-            item.nodeId,
-            {
-              sessionDisconnected: true,
-              sessionDisconnectedReason: item.error || '原项目会话已失联或关闭'
-            },
-            now
-          )
+      let nextTree = writeTrees[writeIdx] ?? baseTree
+      const now = nowFn()
+      for (const item of settled) {
+        const node = nextTree.nodes[item.nodeId]
+        if (!node) continue
+        if (!item.ok) {
+          if (item.disconnected && getNodeSessionKind(node, nextTree) === 'project') {
+            nextTree = updateNode(
+              nextTree,
+              item.nodeId,
+              {
+                sessionDisconnected: true,
+                sessionDisconnectedReason: item.error || '原项目会话已失联或关闭'
+              },
+              now
+            )
+          }
+          continue
         }
-        continue
-      }
-      const attachedRefIds = resolvedRefIdsByNodeId.get(item.nodeId)
-      const meta = resolvedMetaByNodeId.get(item.nodeId)
-      const beforeTerminalAncestors = getAncestors(updatedTree, item.nodeId)
-        .filter((anc) => anc.id !== updatedTree.rootId && isTerminalNodeStatus(anc.status))
-        .map((anc) => anc.id)
+        const attachedRefIds = resolvedRefIdsByNodeId.get(item.nodeId)
+        const meta = resolvedMetaByNodeId.get(item.nodeId)
+        const beforeTerminalAncestors = getAncestors(nextTree, item.nodeId)
+          .filter((anc) => anc.id !== nextTree.rootId && isTerminalNodeStatus(anc.status))
+          .map((anc) => anc.id)
 
-      updatedTree = markNodeDispatched(updatedTree, item.nodeId, {
-        ...(meta?.sessionKind === 'project'
-          ? {
-              sessionKind: 'project' as const,
-              projectSession: meta.projectSession ?? item.projectSession
-            }
-          : {
-              botName: item.botName,
-              ...(meta?.botId ? { botId: meta.botId } : {})
-            }),
-        chatId: item.chatId,
-        chatTitle: item.chatTitle || node.chatTitle || node.title,
-        dispatchedAt: now,
-        isFollowUp: Boolean(meta?.isFollowUp),
-        ...(meta?.baselineVersion ? { dispatchBaselineVersion: meta.baselineVersion } : {}),
-        ...(meta?.followUpInstruction ? { followUpInstruction: meta.followUpInstruction } : {}),
-        ...(attachedRefIds !== undefined ? { dispatchRefNodeIds: attachedRefIds } : {})
-      })
+        nextTree = markNodeDispatched(nextTree, item.nodeId, {
+          ...(meta?.sessionKind === 'project'
+            ? {
+                sessionKind: 'project' as const,
+                projectSession: meta.projectSession ?? item.projectSession
+              }
+            : {
+                botName: item.botName,
+                ...(meta?.botId ? { botId: meta.botId } : {})
+              }),
+          chatId: item.chatId,
+          chatTitle: item.chatTitle || node.chatTitle || node.title,
+          dispatchedAt: now,
+          isFollowUp: Boolean(meta?.isFollowUp),
+          ...(meta?.baselineVersion ? { dispatchBaselineVersion: meta.baselineVersion } : {}),
+          ...(meta?.followUpInstruction ? { followUpInstruction: meta.followUpInstruction } : {}),
+          ...(attachedRefIds !== undefined ? { dispatchRefNodeIds: attachedRefIds } : {})
+        })
 
-      const unlockedAncestorIds = beforeTerminalAncestors.filter((ancId) => {
-        const afterAnc = updatedTree.nodes[ancId]
-        return Boolean(afterAnc && !isTerminalNodeStatus(afterAnc.status))
-      })
-      if (unlockedAncestorIds.length > 0) {
-        item.unlockedAncestorIds = unlockedAncestorIds
+        const unlockedAncestorIds = beforeTerminalAncestors.filter((ancId) => {
+          const afterAnc = nextTree.nodes[ancId]
+          return Boolean(afterAnc && !isTerminalNodeStatus(afterAnc.status))
+        })
+        if (unlockedAncestorIds.length > 0) {
+          item.unlockedAncestorIds = unlockedAncestorIds
+        }
+        const latestDispatchedNode = nextTree.nodes[item.nodeId]
+        if (latestDispatchedNode?.dispatchCount !== undefined) {
+          item.dispatchCount = latestDispatchedNode.dispatchCount
+        }
+        failedDistillVersions.delete(distillKey(treeId, item.nodeId))
       }
-      const latestDispatchedNode = updatedTree.nodes[item.nodeId]
-      if (latestDispatchedNode?.dispatchCount !== undefined) {
-        item.dispatchCount = latestDispatchedNode.dispatchCount
-      }
-      failedDistillVersions.delete(distillKey(treeId, item.nodeId))
-    }
 
-    writeTrees[writeIdx] = updatedTree
-    await saveFullState(writeTrees, writePrefs)
+      writeTrees[writeIdx] = nextTree
+      await persistStateUnlocked(writeTrees, writePrefs)
+      return nextTree
+    })
 
     return toCleanJson({
       tree: updatedTree,
@@ -2815,15 +2881,12 @@ export function registerWorkerHandlers(
       return { trees: state.trees, changedNodeIds: [], waitingNodeIds: [], chattingNodeIds: [] }
     }
 
-    const now = nowFn()
-    let finalTrees = [...state.trees]
-    let anyMutated = false
+    const queueSignals = { automations, waitingItemsByBot }
     const allChanged: string[] = []
     const allWaiting: string[] = []
     const allQueued: string[] = []
     const allTimedOut: string[] = []
     const allChatting: string[] = []
-    const queueSignals = { automations, waitingItemsByBot }
     const pendingEnqueue: AutoDistillTask[] = []
     const pendingAutoClose: Array<{
       treeId: string
@@ -2833,176 +2896,197 @@ export function registerWorkerHandlers(
       nodeTitle: string
     }> = []
 
-    for (const idx of indicesWithWork) {
-      const origTree = state.trees[idx]
-      let workingTree = healDirtyNodeChatIds(origTree, chatsByBot, now)
+    // Phase 1: reload fresh state inside writeQueue so concurrent user edits during CLI polling are never clobbered
+    let finalTrees = await writeQueue.run(async () => {
+      const latestSettings = await readSettings(orca)
+      const latestState = await loadStoredState(orca, latestSettings)
+      if (disposed) return latestState.trees
 
-      // Self-heal stale `distilling` badges left behind by a prior worker restart
-      for (const node of Object.values(workingTree.nodes)) {
-        if (
-          node.distillMeta?.status === 'distilling' &&
-          !inFlightDistillVersions.has(distillKey(workingTree.id, node.id))
-        ) {
-          workingTree = {
-            ...workingTree,
-            nodes: {
-              ...workingTree.nodes,
-              [node.id]: {
-                ...node,
-                distillMeta: {
-                  ...node.distillMeta,
-                  status: 'idle'
+      const now = nowFn()
+      const liveIndices = targetTreeId
+        ? (() => {
+            const i = latestState.trees.findIndex((t) => t.id === targetTreeId)
+            return i >= 0 ? [i] : []
+          })()
+        : latestState.trees.map((_t, i) => i)
+
+      const stagedTrees = [...latestState.trees]
+      let anyMutated = false
+
+      for (const idx of liveIndices) {
+        const origTree = latestState.trees[idx]
+        if (getSyncableNodes(origTree).length === 0) continue
+
+        let workingTree = healDirtyNodeChatIds(origTree, chatsByBot, now)
+
+        // Self-heal stale `distilling` badges left behind by a prior worker restart
+        for (const node of Object.values(workingTree.nodes)) {
+          if (
+            node.distillMeta?.status === 'distilling' &&
+            !inFlightDistillVersions.has(distillKey(workingTree.id, node.id))
+          ) {
+            workingTree = {
+              ...workingTree,
+              nodes: {
+                ...workingTree.nodes,
+                [node.id]: {
+                  ...node,
+                  distillMeta: {
+                    ...node.distillMeta,
+                    status: 'idle'
+                  }
                 }
               }
             }
           }
         }
-      }
 
-      const res = applyChatStatusRefresh(
-        workingTree,
-        chatsByBot,
-        now,
-        runtimeMap,
-        queueSignals,
-        effectiveProjectSnapshots
-      )
-      let stagedTree = res.tree
-      const extraDistillCandidates = [...res.distillCandidates]
+        const res = applyChatStatusRefresh(
+          workingTree,
+          chatsByBot,
+          now,
+          runtimeMap,
+          queueSignals,
+          effectiveProjectSnapshots
+        )
+        let stagedTree = res.tree
+        const extraDistillCandidates = [...res.distillCandidates]
 
-      // Apply on-demand disappearance fallback outcomes for chatting project nodes
-      if (disappearedOutcomes.size > 0) {
-        for (const node of Object.values(stagedTree.nodes)) {
-          if (
-            node.id === stagedTree.rootId ||
-            node.status !== 'chatting' ||
-            getNodeSessionKind(node, stagedTree) !== 'project' ||
-            !node.chatId ||
-            !isValidChatId(node.chatId)
-          ) {
-            continue
-          }
-          const cleanId = normalizeChatId(node.chatId)
-          const outcome = disappearedOutcomes.get(cleanId)
-          if (!outcome) continue
+        // Apply on-demand disappearance fallback outcomes for chatting project nodes
+        if (disappearedOutcomes.size > 0) {
+          for (const node of Object.values(stagedTree.nodes)) {
+            if (
+              node.id === stagedTree.rootId ||
+              node.status !== 'chatting' ||
+              getNodeSessionKind(node, stagedTree) !== 'project' ||
+              !node.chatId ||
+              !isValidChatId(node.chatId)
+            ) {
+              continue
+            }
+            const cleanId = normalizeChatId(node.chatId)
+            const outcome = disappearedOutcomes.get(cleanId)
+            if (!outcome) continue
 
-          const incomingSaid = outcome.latestAssistantText?.trim() ?? ''
-          const prevSaid = node.lastSaid?.trim() ?? ''
-          const fallbackTs = outcome.updatedAt || now
-          const incomingVersion = incomingSaid
-            ? computeChatSourceVersion({ lastActivityAt: fallbackTs, lastSaid: incomingSaid })
-            : ''
-          const baseline = node.dispatchBaselineVersion?.trim() || ''
-          const hasFreshReply =
-            Boolean(incomingSaid) &&
-            incomingSaid !== prevSaid &&
-            (!baseline || (Boolean(incomingVersion) && incomingVersion !== baseline))
+            const incomingSaid = outcome.latestAssistantText?.trim() ?? ''
+            const prevSaid = node.lastSaid?.trim() ?? ''
+            const fallbackTs = outcome.updatedAt || now
+            const incomingVersion = incomingSaid
+              ? computeChatSourceVersion({ lastActivityAt: fallbackTs, lastSaid: incomingSaid })
+              : ''
+            const baseline = node.dispatchBaselineVersion?.trim() || ''
+            const hasFreshReply =
+              Boolean(incomingSaid) &&
+              incomingSaid !== prevSaid &&
+              (!baseline || (Boolean(incomingVersion) && incomingVersion !== baseline))
 
-          stagedTree = updateNode(
-            stagedTree,
-            node.id,
-            {
-              status: 'waiting',
-              ...(hasFreshReply ? { lastSaid: incomingSaid, lastActivityAt: fallbackTs } : {}),
-              projectNeedsInput: undefined,
-              dispatchBaselineVersion: undefined,
-              sessionDisconnected: true,
-              sessionDisconnectedReason: outcome.disconnectedReason
-            },
-            now
-          )
-          res.changedNodeIds.push(node.id)
-          res.waitingNodeIds.push(node.id)
-          if (hasFreshReply && incomingVersion) {
-            extraDistillCandidates.push({ nodeId: node.id, sourceVersion: incomingVersion })
-          }
-        }
-      }
-
-      if (autoDistillEnabled && extraDistillCandidates.length > 0) {
-        for (const cand of extraDistillCandidates) {
-          const subtreeVer = computeSubtreeSourceVersion(stagedTree, cand.nodeId)
-          const combinedVersion = combineDistillSourceVersion(cand.sourceVersion, subtreeVer)
-          const key = distillKey(stagedTree.id, cand.nodeId)
-          if (
-            inFlightDistillVersions.get(key) === combinedVersion ||
-            failedDistillVersions.get(key) === combinedVersion
-          ) {
-            continue
-          }
-          const targetNode = stagedTree.nodes[cand.nodeId]
-          if (!targetNode || targetNode.status !== 'waiting') continue
-
-          const stagedMeta: NodeDistillMeta = {
-            ...(targetNode.distillMeta ?? {}),
-            status: 'distilling',
-            updatedAt: now
-          }
-          delete stagedMeta.errorMessage
-          stagedTree = {
-            ...stagedTree,
-            nodes: {
-              ...stagedTree.nodes,
-              [cand.nodeId]: {
-                ...targetNode,
-                distillMeta: stagedMeta
-              }
+            stagedTree = updateNode(
+              stagedTree,
+              node.id,
+              {
+                status: 'waiting',
+                ...(hasFreshReply ? { lastSaid: incomingSaid, lastActivityAt: fallbackTs } : {}),
+                projectNeedsInput: undefined,
+                dispatchBaselineVersion: undefined,
+                sessionDisconnected: true,
+                sessionDisconnectedReason: outcome.disconnectedReason
+              },
+              now
+            )
+            res.changedNodeIds.push(node.id)
+            res.waitingNodeIds.push(node.id)
+            if (hasFreshReply && incomingVersion) {
+              extraDistillCandidates.push({ nodeId: node.id, sourceVersion: incomingVersion })
             }
           }
-          pendingEnqueue.push({
-            treeId: stagedTree.id,
-            nodeId: cand.nodeId,
-            chatSourceVersion: cand.sourceVersion,
-            subtreeSourceVersion: subtreeVer,
-            combinedVersion,
-            trigger: 'chat'
-          })
         }
-      }
 
-      if (state.prefs.closeChildChatOnDecide && res.waitingNodeIds.length > 0) {
-        for (const waitingId of res.waitingNodeIds) {
-          const waitingNode = stagedTree.nodes[waitingId]
-          if (
-            !waitingNode ||
-            waitingNode.status !== 'waiting' ||
-            waitingNode.queueMeta?.timedOut === true ||
-            waitingNode.id === stagedTree.rootId ||
-            getNodeSessionKind(waitingNode, stagedTree) === 'project' ||
-            !waitingNode.botName ||
-            !waitingNode.chatId ||
-            waitingNode.chatClosed === true
-          ) {
-            continue
+        if (autoDistillEnabled && extraDistillCandidates.length > 0) {
+          for (const cand of extraDistillCandidates) {
+            const subtreeVer = computeSubtreeSourceVersion(stagedTree, cand.nodeId)
+            const combinedVersion = combineDistillSourceVersion(cand.sourceVersion, subtreeVer)
+            const key = distillKey(stagedTree.id, cand.nodeId)
+            if (
+              inFlightDistillVersions.get(key) === combinedVersion ||
+              failedDistillVersions.get(key) === combinedVersion
+            ) {
+              continue
+            }
+            const targetNode = stagedTree.nodes[cand.nodeId]
+            if (!targetNode || targetNode.status !== 'waiting') continue
+
+            const stagedMeta: NodeDistillMeta = {
+              ...(targetNode.distillMeta ?? {}),
+              status: 'distilling',
+              updatedAt: now
+            }
+            delete stagedMeta.errorMessage
+            stagedTree = {
+              ...stagedTree,
+              nodes: {
+                ...stagedTree.nodes,
+                [cand.nodeId]: {
+                  ...targetNode,
+                  distillMeta: stagedMeta
+                }
+              }
+            }
+            pendingEnqueue.push({
+              treeId: stagedTree.id,
+              nodeId: cand.nodeId,
+              chatSourceVersion: cand.sourceVersion,
+              subtreeSourceVersion: subtreeVer,
+              combinedVersion,
+              trigger: 'chat'
+            })
           }
-          pendingAutoClose.push({
-            treeId: stagedTree.id,
-            nodeId: waitingNode.id,
-            botName: waitingNode.botName,
-            chatId: waitingNode.chatId,
-            nodeTitle: waitingNode.title
-          })
         }
+
+        if (latestState.prefs.closeChildChatOnDecide && res.waitingNodeIds.length > 0) {
+          for (const waitingId of res.waitingNodeIds) {
+            const waitingNode = stagedTree.nodes[waitingId]
+            if (
+              !waitingNode ||
+              waitingNode.status !== 'waiting' ||
+              waitingNode.queueMeta?.timedOut === true ||
+              waitingNode.id === stagedTree.rootId ||
+              getNodeSessionKind(waitingNode, stagedTree) === 'project' ||
+              !waitingNode.botName ||
+              !waitingNode.chatId ||
+              waitingNode.chatClosed === true
+            ) {
+              continue
+            }
+            pendingAutoClose.push({
+              treeId: stagedTree.id,
+              nodeId: waitingNode.id,
+              botName: waitingNode.botName,
+              chatId: waitingNode.chatId,
+              nodeTitle: waitingNode.title
+            })
+          }
+        }
+
+        if (stagedTree !== origTree) {
+          stagedTrees[idx] = stagedTree
+          anyMutated = true
+        }
+        if (res.changedNodeIds.length > 0) allChanged.push(...res.changedNodeIds)
+        if (res.waitingNodeIds.length > 0) allWaiting.push(...res.waitingNodeIds)
+        if (res.queuedNodeIds.length > 0) allQueued.push(...res.queuedNodeIds)
+        if (res.timedOutNodeIds.length > 0) allTimedOut.push(...res.timedOutNodeIds)
+        if (res.chattingNodeIds.length > 0) allChatting.push(...res.chattingNodeIds)
       }
 
-      if (stagedTree !== origTree) {
-        finalTrees[idx] = stagedTree
-        anyMutated = true
+      if (anyMutated) {
+        const savedPhase1 = await persistStateUnlocked(stagedTrees, latestState.prefs, {
+          skipCascadeDiff: true
+        })
+        return savedPhase1.trees
       }
-      if (res.changedNodeIds.length > 0) allChanged.push(...res.changedNodeIds)
-      if (res.waitingNodeIds.length > 0) allWaiting.push(...res.waitingNodeIds)
-      if (res.queuedNodeIds.length > 0) allQueued.push(...res.queuedNodeIds)
-      if (res.timedOutNodeIds.length > 0) allTimedOut.push(...res.timedOutNodeIds)
-      if (res.chattingNodeIds.length > 0) allChatting.push(...res.chattingNodeIds)
-    }
-
-    // Phase 1: persist status transitions & `distilling` indicators immediately without blocking
-    if (anyMutated) {
-      const savedPhase1 = await saveFullState(finalTrees, state.prefs, { skipCascadeDiff: true })
-      finalTrees = savedPhase1.trees
-    } else {
-      scheduleBackgroundSync(finalTrees)
-    }
+      scheduleBackgroundSync(stagedTrees)
+      return stagedTrees
+    })
 
     // Phase 2: kick off background rate-limited distillation tasks asynchronously
     const queuedNodeIds: string[] = []
@@ -3095,7 +3179,7 @@ export function registerWorkerHandlers(
           }
 
           if (closeMutated) {
-            const savedPhase3 = await saveFullState(patchedTrees, latestState.prefs, {
+            const savedPhase3 = await persistStateUnlocked(patchedTrees, latestState.prefs, {
               skipCascadeDiff: true
             })
             finalTrees = savedPhase3.trees
@@ -3175,20 +3259,30 @@ export function registerWorkerHandlers(
             lastSaid = snap.lastSaid.trim()
           }
           const now = nowFn()
-          const refreshed = applyChatStatusRefresh(
-            workingTree,
-            {},
-            now,
-            psSnap.runtimeByChatId,
-            undefined,
-            { [effectiveChatId]: snap }
-          )
-          if (refreshed.tree !== workingTree) {
-            workingTree = refreshed.tree
-            const nextTrees = [...state.trees]
-            nextTrees[treeIdx] = refreshed.tree
-            await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
-          }
+          const snapChatId = effectiveChatId
+          const updatedWorking = await writeQueue.run(async () => {
+            const latestSettings = await readSettings(orca)
+            const latestState = await loadStoredState(orca, latestSettings)
+            const liveIdx = latestState.trees.findIndex((t) => t.id === treeId)
+            if (liveIdx < 0) return workingTree
+            const liveTree = latestState.trees[liveIdx]
+            const refreshed = applyChatStatusRefresh(
+              liveTree,
+              {},
+              now,
+              psSnap.runtimeByChatId,
+              undefined,
+              { [snapChatId]: snap }
+            )
+            if (refreshed.tree !== liveTree) {
+              const nextTrees = [...latestState.trees]
+              nextTrees[liveIdx] = refreshed.tree
+              await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+              return refreshed.tree
+            }
+            return liveTree
+          })
+          workingTree = updatedWorking
         }
       } catch (err) {
         orca.log(
@@ -3221,37 +3315,46 @@ export function registerWorkerHandlers(
           if (matched.lastSaid?.trim()) {
             lastSaid = matched.lastSaid.trim()
           }
-          const now = nowFn()
-          let updatedTree = healed
-            ? updateNode(
-                workingTree,
-                nodeId,
-                {
-                  chatId: matched.id,
-                  chatTitle: matched.title || node.chatTitle
-                },
-                now
-              )
-            : workingTree
           const [runtimeMap, automations, waitingItems] = await Promise.all([
             safeListChatRuntimeStates(),
             safeListAutomations(),
             safeListWaitingBotItems(boundBotName)
           ])
-          const refreshed = applyChatStatusRefresh(
-            updatedTree,
-            { [boundBotName]: [matched] },
-            now,
-            runtimeMap,
-            { automations, waitingItemsByBot: { [boundBotName]: waitingItems } }
-          )
-          updatedTree = refreshed.tree
-          if (updatedTree !== workingTree) {
-            workingTree = updatedTree
-            const nextTrees = [...state.trees]
-            nextTrees[treeIdx] = updatedTree
-            await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
-          }
+          workingTree = await writeQueue.run(async () => {
+            const latestSettings = await readSettings(orca)
+            const latestState = await loadStoredState(orca, latestSettings)
+            const liveIdx = latestState.trees.findIndex((t) => t.id === treeId)
+            if (liveIdx < 0) return workingTree
+            const liveTree = latestState.trees[liveIdx]
+            const liveNode = liveTree.nodes[nodeId]
+            if (!liveNode) return liveTree
+            const now = nowFn()
+            let updatedTree = healed
+              ? updateNode(
+                  liveTree,
+                  nodeId,
+                  {
+                    chatId: matched.id,
+                    chatTitle: matched.title || liveNode.chatTitle
+                  },
+                  now
+                )
+              : liveTree
+            const refreshed = applyChatStatusRefresh(
+              updatedTree,
+              { [boundBotName]: [matched] },
+              now,
+              runtimeMap,
+              { automations, waitingItemsByBot: { [boundBotName]: waitingItems } }
+            )
+            updatedTree = refreshed.tree
+            if (updatedTree !== liveTree) {
+              const nextTrees = [...latestState.trees]
+              nextTrees[liveIdx] = updatedTree
+              await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+            }
+            return updatedTree
+          })
         }
       } catch (err) {
         orca.log(
@@ -3281,24 +3384,26 @@ export function registerWorkerHandlers(
 
     const finalConclusion = distilled.conclusion.trim() || existingConclusion || ''
 
-    // Persist manual distillation result: save incrementally merged conclusion, sync lastAutoText & subtree fingerprint, clear pending
-    const latestSettings = await readSettings(orca)
-    const latestState = await loadStoredState(orca, latestSettings)
-    const latestIdx = latestState.trees.findIndex((t) => t.id === treeId)
-    if (finalConclusion && latestIdx >= 0 && latestState.trees[latestIdx].nodes[nodeId]) {
-      const now = nowFn()
-      const latestTree = latestState.trees[latestIdx]
-      const subtreeSourceVersion = computeSubtreeSourceVersion(latestTree, nodeId)
-      const nextTrees = [...latestState.trees]
-      nextTrees[latestIdx] = applyManualDistillResult(latestTree, nodeId, {
-        conclusion: finalConclusion,
-        sourceVersion,
-        subtreeSourceVersion,
-        lastSaid: lastSaid || undefined,
-        now
-      })
-      await saveFullState(nextTrees, latestState.prefs)
-    }
+    // Persist manual distillation result inside writeQueue so concurrent edits are never lost
+    await writeQueue.run(async () => {
+      const latestSettings = await readSettings(orca)
+      const latestState = await loadStoredState(orca, latestSettings)
+      const latestIdx = latestState.trees.findIndex((t) => t.id === treeId)
+      if (finalConclusion && latestIdx >= 0 && latestState.trees[latestIdx].nodes[nodeId]) {
+        const now = nowFn()
+        const latestTree = latestState.trees[latestIdx]
+        const subtreeSourceVersion = computeSubtreeSourceVersion(latestTree, nodeId)
+        const nextTrees = [...latestState.trees]
+        nextTrees[latestIdx] = applyManualDistillResult(latestTree, nodeId, {
+          conclusion: finalConclusion,
+          sourceVersion,
+          subtreeSourceVersion,
+          lastSaid: lastSaid || undefined,
+          now
+        })
+        await persistStateUnlocked(nextTrees, latestState.prefs)
+      }
+    })
 
     return toCleanJson({
       conclusion: finalConclusion,
@@ -3347,14 +3452,20 @@ export function registerWorkerHandlers(
           const reason = inspection.sleeping
             ? `主线项目会话「${targetLabel}」已休眠（工作区已关闭），无法合回主干；请重新打开工作区或在主线节点点击「重绑会话」后再合回。`
             : `主线项目会话「${targetLabel}」已失联或已关闭，无法合回主干；请先在主线节点点击「重绑会话」后再合回。`
-          const nextTrees = [...state.trees]
-          nextTrees[treeIdx] = updateNode(
-            tree,
-            tree.rootId,
-            { sessionDisconnected: true, sessionDisconnectedReason: reason },
-            nowFn()
-          )
-          await saveFullState(nextTrees, state.prefs, { skipCascadeDiff: true })
+          await writeQueue.run(async () => {
+            const latestSettings = await readSettings(orca)
+            const latestState = await loadStoredState(orca, latestSettings)
+            const liveIdx = latestState.trees.findIndex((t) => t.id === treeId)
+            if (liveIdx < 0) return
+            const nextTrees = [...latestState.trees]
+            nextTrees[liveIdx] = updateNode(
+              latestState.trees[liveIdx],
+              latestState.trees[liveIdx].rootId,
+              { sessionDisconnected: true, sessionDisconnectedReason: reason },
+              nowFn()
+            )
+            await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+          })
           throw new Error(reason)
         }
       }
@@ -3368,38 +3479,48 @@ export function registerWorkerHandlers(
         })
       )
 
-      const now = nowFn()
-      const resolvedChatTitle = inspection?.title || tree.rootChatTitle
-      let updatedTree: MindTree = {
-        ...tree,
-        rootChatId: cleanSessionId,
-        ...(resolvedChatTitle ? { rootChatTitle: resolvedChatTitle } : {}),
-        merges: [
-          ...tree.merges,
-          {
-            mergedAt: now,
-            summary: cleanSummary,
-            nodeIds: [...nodeIds],
-            chatId: cleanSessionId,
-            botName: '',
-            sessionKind: 'project',
-            targetLabel
-          }
-        ],
-        updatedAt: now
-      }
-      if (rootNode?.sessionDisconnected) {
-        updatedTree = updateNode(
-          updatedTree,
-          updatedTree.rootId,
-          { sessionDisconnected: undefined, sessionDisconnectedReason: undefined },
-          now
-        )
-      }
+      const updatedTree = await writeQueue.run(async () => {
+        const latestSettings = await readSettings(orca)
+        const latestState = await loadStoredState(orca, latestSettings)
+        const liveIdx = latestState.trees.findIndex((t) => t.id === treeId)
+        const liveTree = liveIdx >= 0 ? latestState.trees[liveIdx] : tree
+        const liveRootNode = liveTree.nodes[liveTree.rootId]
+        const now = nowFn()
+        const resolvedChatTitle = inspection?.title || liveTree.rootChatTitle
+        let nextTree: MindTree = {
+          ...liveTree,
+          rootChatId: cleanSessionId,
+          ...(resolvedChatTitle ? { rootChatTitle: resolvedChatTitle } : {}),
+          merges: [
+            ...liveTree.merges,
+            {
+              mergedAt: now,
+              summary: cleanSummary,
+              nodeIds: [...nodeIds],
+              chatId: cleanSessionId,
+              botName: '',
+              sessionKind: 'project',
+              targetLabel
+            }
+          ],
+          updatedAt: now
+        }
+        if (liveRootNode?.sessionDisconnected) {
+          nextTree = updateNode(
+            nextTree,
+            nextTree.rootId,
+            { sessionDisconnected: undefined, sessionDisconnectedReason: undefined },
+            now
+          )
+        }
 
-      const nextTrees = [...state.trees]
-      nextTrees[treeIdx] = updatedTree
-      await saveFullState(nextTrees, state.prefs)
+        if (liveIdx >= 0) {
+          const nextTrees = [...latestState.trees]
+          nextTrees[liveIdx] = nextTree
+          await persistStateUnlocked(nextTrees, latestState.prefs)
+        }
+        return nextTree
+      })
 
       return toCleanJson({
         tree: updatedTree,
@@ -3472,35 +3593,44 @@ export function registerWorkerHandlers(
       resolvedChatTitle = created.chatTitle || resolvedChatTitle
     }
 
-    const now = nowFn()
-    let updatedTree: MindTree = {
-      ...tree,
-      rootChatId: resolvedChatId ?? tree.rootChatId,
-      ...(resolvedChatTitle ? { rootChatTitle: resolvedChatTitle } : {}),
-      merges: [
-        ...tree.merges,
-        {
-          mergedAt: now,
-          summary: cleanSummary,
-          nodeIds: [...nodeIds],
-          chatId: resolvedChatId,
-          botName
-        }
-      ],
-      updatedAt: now
-    }
-    if (resolvedChatId && resolvedChatId !== tree.rootChatId) {
-      updatedTree = updateNode(
-        updatedTree,
-        updatedTree.rootId,
-        { chatId: resolvedChatId, chatTitle: resolvedChatTitle || tree.title },
-        now
-      )
-    }
+    const updatedTree = await writeQueue.run(async () => {
+      const latestSettings = await readSettings(orca)
+      const latestState = await loadStoredState(orca, latestSettings)
+      const liveIdx = latestState.trees.findIndex((t) => t.id === treeId)
+      const liveTree = liveIdx >= 0 ? latestState.trees[liveIdx] : tree
+      const now = nowFn()
+      let nextTree: MindTree = {
+        ...liveTree,
+        rootChatId: resolvedChatId ?? liveTree.rootChatId,
+        ...(resolvedChatTitle ? { rootChatTitle: resolvedChatTitle } : {}),
+        merges: [
+          ...liveTree.merges,
+          {
+            mergedAt: now,
+            summary: cleanSummary,
+            nodeIds: [...nodeIds],
+            chatId: resolvedChatId,
+            botName
+          }
+        ],
+        updatedAt: now
+      }
+      if (resolvedChatId && resolvedChatId !== liveTree.rootChatId) {
+        nextTree = updateNode(
+          nextTree,
+          nextTree.rootId,
+          { chatId: resolvedChatId, chatTitle: resolvedChatTitle || liveTree.title },
+          now
+        )
+      }
 
-    const nextTrees = [...state.trees]
-    nextTrees[treeIdx] = updatedTree
-    await saveFullState(nextTrees, state.prefs)
+      if (liveIdx >= 0) {
+        const nextTrees = [...latestState.trees]
+        nextTrees[liveIdx] = nextTree
+        await persistStateUnlocked(nextTrees, latestState.prefs)
+      }
+      return nextTree
+    })
 
     return toCleanJson({
       tree: updatedTree,
@@ -3542,7 +3672,14 @@ export function registerWorkerHandlers(
 
   const backend: MainViewBackend = {
     loadState: loadFullState,
-    saveState: saveFullState,
+    saveState: (trees, prefs, options) => saveFullState(trees, prefs, options),
+    runWrite: <T>(fn: (tx: MainViewWriteTx) => Promise<T>) =>
+      writeQueue.run(() =>
+        fn({
+          loadState: loadFullState,
+          saveState: persistStateUnlocked
+        })
+      ),
     listBots: () => cli.listBots(),
     listProjectSessions,
     listChats: (botName, includeClosed) => cli.listChats(botName, includeClosed ?? true),
@@ -3857,9 +3994,17 @@ export function registerWorkerHandlers(
       : current.trees[0]
 
     if (resolvedTreeId && current.prefs.activeTreeId !== resolvedTreeId) {
-      await saveFullState(current.trees, {
-        ...current.prefs,
-        activeTreeId: resolvedTreeId
+      await writeQueue.run(async () => {
+        const latest = await loadFullState()
+        if (
+          latest.trees.some((t) => t.id === resolvedTreeId) &&
+          latest.prefs.activeTreeId !== resolvedTreeId
+        ) {
+          await persistStateUnlocked(latest.trees, {
+            ...latest.prefs,
+            activeTreeId: resolvedTreeId
+          })
+        }
       })
     }
 
@@ -4016,10 +4161,34 @@ export function registerWorkerHandlers(
   // Panel RPC handlers
   const panelSubs = [
     orca.panels.handle('mindtree.loadState', () => loadFullState()),
-    orca.panels.handle('mindtree.saveState', async ({ trees, prefs }) => {
-      await saveFullState(trees, prefs)
-      return { ok: true as const }
-    }),
+    orca.panels.handle(
+      'mindtree.saveState',
+      async ({ trees, prefs, expectedRevision, force }): Promise<SaveStateRpcOutput> => {
+        try {
+          const saved = await saveFullState(trees, prefs, {
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(force ? { force: true } : {})
+          })
+          return { ok: true as const, revision: normalizeRevision(saved.revision) }
+        } catch (err) {
+          if (isWriteConflictError<FullStatePayload & { revision: number }>(err)) {
+            return toCleanJson({
+              ok: false as const,
+              code: 'WRITE_CONFLICT' as const,
+              error: err.message,
+              conflict: err.conflict,
+              state: {
+                revision: normalizeRevision(err.state.revision),
+                trees: err.state.trees,
+                prefs: err.state.prefs,
+                settings: err.state.settings
+              }
+            })
+          }
+          throw err
+        }
+      }
+    ),
     orca.panels.handle('mindtree.listBots', async () => {
       const bots = await cli.listBots()
       return toCleanJson({ bots })

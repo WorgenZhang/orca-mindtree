@@ -1,4 +1,5 @@
 import type { JsonValue } from 'orca/host'
+import { normalizeRevision } from './core/concurrency.ts'
 import { buildDemoTrees } from './core/sample.ts'
 import { createTree, getSyncableNodes, normalizeTreeRoles, renameTree, searchTrees } from './core/tree.ts'
 import { formatReplyPreviewInline } from './mainview/replyPreview.js'
@@ -14,11 +15,19 @@ import {
   type ProjectSessionRef,
   type UserPrefs
 } from './core/types.ts'
+import type { SaveStateConflictResponse, SaveStateRpcOutput } from './protocol.ts'
 import './protocol.ts'
 
 const STORAGE_KEY = 'mindtree.state.v1'
 
+interface SidebarConflictState {
+  message: string
+  serverState?: SaveStateConflictResponse['state']
+  retryAction?: () => Promise<void>
+}
+
 interface SidebarState {
+  revision: number
   trees: MindTree[]
   prefs: UserPrefs
   settings: MindTreeSettings
@@ -28,9 +37,11 @@ interface SidebarState {
   projectSessionsCache: ProjectSessionInfo[]
   mainViewConnected: number
   openingMainView: boolean
+  activeConflict: SidebarConflictState | null
 }
 
 const state: SidebarState = {
+  revision: 0,
   trees: [],
   prefs: {
     viewMode: 'mindmap',
@@ -46,7 +57,8 @@ const state: SidebarState = {
   botsCache: [],
   projectSessionsCache: [],
   mainViewConnected: 0,
-  openingMainView: false
+  openingMainView: false,
+  activeConflict: null
 }
 
 let toastTimer: number | null = null
@@ -70,6 +82,10 @@ const dom = {
   searchInput: byId<HTMLInputElement>('search-input'),
   btnSearchClear: byId<HTMLButtonElement>('btn-search-clear'),
   listSubtitle: byId<HTMLDivElement>('list-subtitle'),
+  conflictBanner: byId<HTMLDivElement>('conflict-banner'),
+  conflictDesc: byId<HTMLDivElement>('conflict-desc'),
+  btnConflictReload: byId<HTMLButtonElement>('btn-conflict-reload'),
+  btnConflictRetry: byId<HTMLButtonElement>('btn-conflict-retry'),
   emptyState: byId<HTMLElement>('empty-state'),
   btnEmptyNew: byId<HTMLButtonElement>('btn-empty-new'),
   btnEmptyDemo: byId<HTMLButtonElement>('btn-empty-demo'),
@@ -130,10 +146,14 @@ function showToast(message: string, isError = false, durationMs?: number): void 
 }
 
 function applyLoadedState(loaded: {
+  revision?: number
   trees: MindTree[]
   prefs?: Partial<UserPrefs>
   settings?: Partial<MindTreeSettings>
 }): void {
+  if (loaded.revision !== undefined) {
+    state.revision = normalizeRevision(loaded.revision)
+  }
   state.trees = [...loaded.trees].map(normalizeTreeRoles).sort((a, b) => b.updatedAt - a.updatedAt)
   if (loaded.settings) {
     state.settings = {
@@ -179,40 +199,75 @@ async function hydrateFromStorage(): Promise<void> {
   }
 
   if (rawState && typeof rawState === 'object') {
-    const obj = rawState as { trees?: MindTree[]; prefs?: Partial<UserPrefs> }
+    const obj = rawState as { revision?: number; trees?: MindTree[]; prefs?: Partial<UserPrefs> }
     applyLoadedState({
+      revision: normalizeRevision(obj.revision),
       trees: Array.isArray(obj.trees) ? obj.trees : [],
       prefs: obj.prefs,
       settings
     })
   } else {
-    applyLoadedState({ trees: [], settings })
+    applyLoadedState({ revision: 0, trees: [], settings })
   }
 }
 
-async function persistState(): Promise<void> {
-  if (state.activeTreeId) {
-    state.prefs.activeTreeId = state.activeTreeId
-  } else {
-    delete state.prefs.activeTreeId
+function renderSidebarConflictBanner(): void {
+  const conflict = state.activeConflict
+  if (!conflict) {
+    dom.conflictBanner.hidden = true
+    dom.conflictDesc.textContent = ''
+    return
   }
-  const sortedTrees = [...state.trees].sort((a, b) => b.updatedAt - a.updatedAt)
-  state.trees = sortedTrees
-  lastLocalSaveAt = Date.now()
+  dom.conflictBanner.hidden = false
+  dom.conflictDesc.textContent = conflict.message
+  dom.btnConflictRetry.hidden = !conflict.retryAction
+}
+
+async function persistState(
+  nextTrees: MindTree[],
+  nextPrefs: UserPrefs,
+  options?: { expectedRevision?: number; force?: boolean }
+): Promise<SaveStateRpcOutput> {
+  const sortedTrees = [...nextTrees].sort((a, b) => b.updatedAt - a.updatedAt)
   const cleanTrees = cleanForIpc(sortedTrees)
-  const cleanPrefs = cleanForIpc(state.prefs)
+  const cleanPrefs = cleanForIpc(nextPrefs)
+  const expectedRevision = options?.expectedRevision ?? state.revision
 
   try {
-    await orca.plugin.request('mindtree.saveState', {
+    const res = await orca.plugin.request('mindtree.saveState', {
       trees: cleanTrees,
-      prefs: cleanPrefs
+      prefs: cleanPrefs,
+      expectedRevision,
+      ...(options?.force ? { force: true } : {})
     })
+    if (res.ok) {
+      lastLocalSaveAt = Date.now()
+      state.trees = sortedTrees
+      state.prefs = { ...cleanPrefs }
+      state.activeTreeId = cleanPrefs.activeTreeId ?? sortedTrees[0]?.id ?? null
+      state.revision = normalizeRevision(res.revision)
+      state.activeConflict = null
+    }
+    return res
   } catch {
-    // Fallback to direct storage write (e.g. during static panel checks without worker)
+    // Fallback to direct storage write ONLY when worker RPC is unavailable (e.g. static panel checks)
+    const nextRev = state.revision + 1
+    lastLocalSaveAt = Date.now()
     await orca.storage.set(
       STORAGE_KEY,
-      cleanForIpc({ version: 1 as const, trees: cleanTrees, prefs: cleanPrefs }) as unknown as JsonValue
+      cleanForIpc({
+        version: 1 as const,
+        revision: nextRev,
+        trees: cleanTrees,
+        prefs: cleanPrefs
+      }) as unknown as JsonValue
     )
+    state.trees = sortedTrees
+    state.prefs = { ...cleanPrefs }
+    state.activeTreeId = cleanPrefs.activeTreeId ?? sortedTrees[0]?.id ?? null
+    state.revision = nextRev
+    state.activeConflict = null
+    return { ok: true, revision: nextRev }
   }
 }
 
@@ -398,6 +453,7 @@ function render(): void {
   dom.treeCountPill.textContent = `${state.trees.length} 棵`
   dom.btnSearchClear.hidden = state.searchQuery.length === 0
   dom.btnFootDemo.hidden = state.trees.length > 0
+  renderSidebarConflictBanner()
   renderConnectionStatus()
 
   if (state.trees.length === 0) {
@@ -545,11 +601,45 @@ function openModal(title: string, bodyNode: HTMLElement, footerNodes: HTMLElemen
   dom.modalBackdrop.hidden = false
 }
 
+function renderInlineConflictBanner(
+  container: HTMLDivElement,
+  message: string,
+  actions: Array<{ label: string; primary?: boolean; danger?: boolean; onClick: () => void }>
+): void {
+  container.innerHTML = ''
+  const titleEl = document.createElement('div')
+  titleEl.className = 'mt-conflict-title'
+  titleEl.textContent = '⚠️ 其他窗口或后台刚更新过数据，你输入的内容已保留'
+  const descEl = document.createElement('div')
+  descEl.className = 'mt-conflict-desc'
+  descEl.textContent = message
+  const actRow = document.createElement('div')
+  actRow.className = 'mt-conflict-actions'
+  for (const act of actions) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = act.primary
+      ? 'mt-btn-sm mt-btn-primary'
+      : act.danger
+        ? 'mt-btn-sm mt-btn-danger'
+        : 'mt-btn-sm'
+    btn.textContent = act.label
+    btn.addEventListener('click', act.onClick)
+    actRow.appendChild(btn)
+  }
+  container.append(titleEl, descEl, actRow)
+  container.hidden = false
+}
+
 async function openNewTreeModal(): Promise<void> {
   const wrap = document.createElement('div')
   wrap.style.display = 'flex'
   wrap.style.flexDirection = 'column'
   wrap.style.gap = '9px'
+
+  const conflictBox = document.createElement('div')
+  conflictBox.className = 'mt-conflict-banner is-inline'
+  conflictBox.hidden = true
 
   // Top segmented switch: Bot Chat vs Project Session
   const modeTabs = document.createElement('div')
@@ -645,7 +735,7 @@ async function openNewTreeModal(): Promise<void> {
   titleInput.placeholder = '输入本次要拆解拍板的方案主题…'
   titleField.appendChild(titleInput)
 
-  wrap.append(modeTabs, botPane, projectPane, titleField)
+  wrap.append(conflictBox, modeTabs, botPane, projectPane, titleField)
 
   let activeMode: 'bot' | 'project' = 'bot'
   let selectedChat: BotChatInfo | null = null
@@ -775,14 +865,15 @@ async function openNewTreeModal(): Promise<void> {
   btnCreate.type = 'button'
   btnCreate.className = 'mt-btn-sm mt-btn-primary'
   btnCreate.textContent = '创建并打开大视图'
-  btnCreate.addEventListener('click', async () => {
+  const submitCreate = async (force = false) => {
+    let created: MindTree
     if (activeMode === 'project') {
       if (!selectedProjectSession) {
         showToast('请先选择一个已有项目会话', true)
         return
       }
       const title = titleInput.value.trim() || selectedProjectSession.title || '未命名脉络'
-      const created = createTree({
+      created = createTree({
         title,
         rootBotName: '',
         rootSessionKind: 'project',
@@ -792,36 +883,65 @@ async function openNewTreeModal(): Promise<void> {
         rootLastSaid: selectedProjectSession.lastSaid,
         rootLastActivityAt: selectedProjectSession.updatedAt
       })
-      state.trees = [created, ...state.trees]
-      state.activeTreeId = created.id
+    } else {
+      const botName = botSelect.value.trim()
+      const title = titleInput.value.trim() || selectedChat?.title || '未命名脉络'
+      if (!botName) {
+        showToast('请先选择一个 Bot', true)
+        return
+      }
+      created = createTree({
+        title,
+        rootBotName: botName,
+        rootChatId: selectedChat?.id,
+        rootChatTitle: selectedChat?.title,
+        rootLastSaid: selectedChat?.lastSaid,
+        rootLastActivityAt: selectedChat?.lastActivityAt
+      })
+    }
+    btnCreate.disabled = true
+    try {
+      const nextTrees = [created, ...state.trees]
+      const nextPrefs: UserPrefs = { ...state.prefs, activeTreeId: created.id }
+      const saveRes = await persistState(nextTrees, nextPrefs, {
+        expectedRevision: state.revision,
+        force
+      })
+      if (!saveRes.ok) {
+        renderInlineConflictBanner(conflictBox, saveRes.error, [
+          {
+            label: '拉取最新（保留输入）',
+            onClick: () => {
+              applyLoadedState(saveRes.state)
+              conflictBox.hidden = true
+              render()
+              showToast('已拉取最新数据，可直接再次点击「创建并打开大视图」')
+            }
+          },
+          {
+            label: '合并到最新并创建',
+            primary: true,
+            onClick: () => {
+              applyLoadedState(saveRes.state)
+              conflictBox.hidden = true
+              void submitCreate(false)
+            }
+          }
+        ])
+        showToast('检测到并发更新，已保留你输入的内容', true, 4200)
+        btnCreate.disabled = false
+        return
+      }
       render()
       closeModal()
-      await persistState()
       await openMainView(created.id)
-      return
+    } catch (err) {
+      showToast(`创建失败：${err instanceof Error ? err.message : String(err)}`, true)
+      btnCreate.disabled = false
     }
+  }
 
-    const botName = botSelect.value.trim()
-    const title = titleInput.value.trim() || selectedChat?.title || '未命名脉络'
-    if (!botName) {
-      showToast('请先选择一个 Bot', true)
-      return
-    }
-    const created = createTree({
-      title,
-      rootBotName: botName,
-      rootChatId: selectedChat?.id,
-      rootChatTitle: selectedChat?.title,
-      rootLastSaid: selectedChat?.lastSaid,
-      rootLastActivityAt: selectedChat?.lastActivityAt
-    })
-    state.trees = [created, ...state.trees]
-    state.activeTreeId = created.id
-    render()
-    closeModal()
-    await persistState()
-    await openMainView(created.id)
-  })
+  btnCreate.addEventListener('click', () => void submitCreate(false))
 
   openModal('新建决策脉络', wrap, [btnCancel, btnCreate])
 
@@ -896,9 +1016,20 @@ async function openNewTreeModal(): Promise<void> {
 }
 
 function openRenameTreeModal(tree: MindTree): void {
+  const wrap = document.createElement('div')
+  wrap.style.display = 'flex'
+  wrap.style.flexDirection = 'column'
+  wrap.style.gap = '8px'
+
+  const conflictBox = document.createElement('div')
+  conflictBox.className = 'mt-conflict-banner is-inline'
+  conflictBox.hidden = true
+
   const input = document.createElement('input')
   input.className = 'mt-input'
   input.value = tree.title
+
+  wrap.append(conflictBox, input)
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -906,26 +1037,79 @@ function openRenameTreeModal(tree: MindTree): void {
   btnCancel.textContent = '取消'
   btnCancel.addEventListener('click', closeModal)
 
-  const submit = async () => {
-    const next = input.value.trim()
-    if (!next) return
-    state.trees = state.trees.map((t) => (t.id === tree.id ? renameTree(t, next) : t))
-    render()
-    closeModal()
-    await persistState()
-    showToast('已重命名脉络')
-  }
-
   const btnOk = document.createElement('button')
   btnOk.type = 'button'
   btnOk.className = 'mt-btn-sm mt-btn-primary'
   btnOk.textContent = '保存名称'
-  btnOk.addEventListener('click', () => void submit())
+
+  const submit = async (force = false) => {
+    const next = input.value.trim()
+    if (!next) return
+    btnOk.disabled = true
+    try {
+      const nextTrees = state.trees.map((t) => (t.id === tree.id ? renameTree(t, next) : t))
+      const nextPrefs: UserPrefs = {
+        ...state.prefs,
+        ...(state.activeTreeId ? { activeTreeId: state.activeTreeId } : {})
+      }
+      const saveRes = await persistState(nextTrees, nextPrefs, {
+        expectedRevision: state.revision,
+        force
+      })
+      if (!saveRes.ok) {
+        const latestTree = saveRes.state.trees.find((t) => t.id === tree.id)
+        const detail = latestTree
+          ? latestTree.title !== tree.title
+            ? `该脉络标题已被其他窗口改为「${latestTree.title}」，你输入的「${next}」已保留。`
+            : saveRes.error
+          : '该脉络已被其他窗口删除，你输入的名称已保留在下方输入框中供复制。'
+        renderInlineConflictBanner(conflictBox, detail, [
+          {
+            label: '拉取最新（保留输入）',
+            onClick: () => {
+              applyLoadedState(saveRes.state)
+              conflictBox.hidden = true
+              render()
+              if (!latestTree) {
+                showToast('已拉取最新数据（该脉络已被删除，输入框仍保留供你复制）', true, 4200)
+              } else {
+                showToast('已拉取最新数据，可再次点击「保存名称」')
+              }
+            }
+          },
+          ...(latestTree
+            ? [
+                {
+                  label: '仍以我的名称覆盖',
+                  primary: true,
+                  onClick: () => {
+                    applyLoadedState(saveRes.state)
+                    conflictBox.hidden = true
+                    void submit(true)
+                  }
+                }
+              ]
+            : [])
+        ])
+        showToast('检测到并发更新，已保留你输入的名称', true, 4200)
+        btnOk.disabled = false
+        return
+      }
+      render()
+      closeModal()
+      showToast('已重命名脉络')
+    } catch (err) {
+      showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`, true)
+      btnOk.disabled = false
+    }
+  }
+
+  btnOk.addEventListener('click', () => void submit(false))
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') void submit()
+    if (e.key === 'Enter') void submit(false)
   })
 
-  openModal('重命名脉络', input, [btnCancel, btnOk])
+  openModal('重命名脉络', wrap, [btnCancel, btnOk])
   window.requestAnimationFrame(() => {
     input.focus()
     input.select()
@@ -933,6 +1117,15 @@ function openRenameTreeModal(tree: MindTree): void {
 }
 
 function openConfirmDeleteTreeModal(tree: MindTree): void {
+  const wrap = document.createElement('div')
+  wrap.style.display = 'flex'
+  wrap.style.flexDirection = 'column'
+  wrap.style.gap = '8px'
+
+  const conflictBox = document.createElement('div')
+  conflictBox.className = 'mt-conflict-banner is-inline'
+  conflictBox.hidden = true
+
   const msg = document.createElement('div')
   msg.className = 'mt-muted-text'
   msg.style.color = 'var(--mt-fg)'
@@ -940,6 +1133,8 @@ function openConfirmDeleteTreeModal(tree: MindTree): void {
     getTreeRootSessionKind(tree) === 'project'
       ? `确定要删除脉络「${tree.title}」吗？原项目会话历史不会被删除。`
       : `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
+
+  wrap.append(conflictBox, msg)
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -951,28 +1146,88 @@ function openConfirmDeleteTreeModal(tree: MindTree): void {
   btnDel.type = 'button'
   btnDel.className = 'mt-btn-sm mt-btn-danger'
   btnDel.textContent = '确认删除'
-  btnDel.addEventListener('click', async () => {
-    state.trees = state.trees.filter((t) => t.id !== tree.id)
-    if (state.activeTreeId === tree.id) {
-      state.activeTreeId = state.trees[0]?.id ?? null
-    }
-    render()
-    closeModal()
-    await persistState()
-    showToast('已删除该脉络')
-  })
 
-  openModal('删除脉络', msg, [btnCancel, btnDel])
+  const submitDelete = async (force = false) => {
+    btnDel.disabled = true
+    try {
+      const nextTrees = state.trees.filter((t) => t.id !== tree.id)
+      const nextActiveId =
+        state.activeTreeId === tree.id ? (nextTrees[0]?.id ?? null) : state.activeTreeId
+      const nextPrefs: UserPrefs = { ...state.prefs }
+      if (nextActiveId) {
+        nextPrefs.activeTreeId = nextActiveId
+      } else {
+        delete nextPrefs.activeTreeId
+      }
+      const saveRes = await persistState(nextTrees, nextPrefs, {
+        expectedRevision: state.revision,
+        force
+      })
+      if (!saveRes.ok) {
+        renderInlineConflictBanner(conflictBox, saveRes.error, [
+          {
+            label: '拉取最新并取消',
+            onClick: () => {
+              applyLoadedState(saveRes.state)
+              render()
+              closeModal()
+              showToast('已拉取最新数据，未删除该脉络')
+            }
+          },
+          {
+            label: '仍确认删除',
+            danger: true,
+            onClick: () => {
+              applyLoadedState(saveRes.state)
+              conflictBox.hidden = true
+              void submitDelete(true)
+            }
+          }
+        ])
+        showToast('检测到并发更新，请确认是否仍要删除', true, 4200)
+        btnDel.disabled = false
+        return
+      }
+      render()
+      closeModal()
+      showToast('已删除该脉络')
+    } catch (err) {
+      showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, true)
+      btnDel.disabled = false
+    }
+  }
+
+  btnDel.addEventListener('click', () => void submitDelete(false))
+
+  openModal('删除脉络', wrap, [btnCancel, btnDel])
 }
 
-async function handleLoadDemo(): Promise<void> {
+async function handleLoadDemo(force = false): Promise<void> {
   const demos = buildDemoTrees()
   const existingIds = new Set(state.trees.map((t) => t.id))
   const unique = demos.filter((d) => !existingIds.has(d.id))
-  state.trees = [...unique, ...state.trees]
-  state.activeTreeId = unique[0]?.id ?? demos[0].id
+  const nextTrees = [...unique, ...state.trees]
+  const nextActiveId = unique[0]?.id ?? demos[0].id
+  const nextPrefs: UserPrefs = { ...state.prefs, activeTreeId: nextActiveId }
+  const saveRes = await persistState(nextTrees, nextPrefs, {
+    expectedRevision: state.revision,
+    force
+  })
+  if (!saveRes.ok) {
+    state.activeConflict = {
+      message: saveRes.error,
+      serverState: saveRes.state,
+      retryAction: async () => {
+        applyLoadedState(saveRes.state)
+        state.activeConflict = null
+        await handleLoadDemo(true)
+      }
+    }
+    render()
+    showToast('检测到并发更新，已暂停加载示例', true, 4200)
+    return
+  }
   render()
-  await persistState()
   showToast('已加载示例脉络，点击任意卡片可在主窗口打开大视图')
 }
 
@@ -983,6 +1238,29 @@ function wireEvents(): void {
   dom.btnFootNew.addEventListener('click', () => void openNewTreeModal())
   dom.btnEmptyDemo.addEventListener('click', () => void handleLoadDemo())
   dom.btnFootDemo.addEventListener('click', () => void handleLoadDemo())
+
+  dom.btnConflictReload.addEventListener('click', async () => {
+    const cached = state.activeConflict?.serverState
+    state.activeConflict = null
+    if (cached) {
+      applyLoadedState(cached)
+    } else {
+      await hydrateFromStorage()
+    }
+    render()
+    showToast('已拉取最新脉络数据')
+  })
+
+  dom.btnConflictRetry.addEventListener('click', async () => {
+    const retry = state.activeConflict?.retryAction
+    if (!retry) return
+    dom.btnConflictRetry.disabled = true
+    try {
+      await retry()
+    } finally {
+      dom.btnConflictRetry.disabled = false
+    }
+  })
 
   dom.searchInput.addEventListener('input', () => {
     state.searchQuery = dom.searchInput.value
@@ -1026,6 +1304,8 @@ async function init(): Promise<void> {
 
   const syncFromExternal = async () => {
     if (Date.now() - lastLocalSaveAt < 300) return
+    // When user is actively editing in a modal or resolving a conflict, avoid overwriting state revision under them
+    if (!dom.modalBackdrop.hidden || state.activeConflict) return
     try {
       await hydrateFromStorage()
       render()

@@ -255,6 +255,45 @@ button {
   padding: 0 2px;
 }
 
+/* Concurrency Conflict Banner */
+.mt-conflict-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 10px 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1.5px solid var(--mt-waiting);
+  background: var(--mt-waiting-bg);
+  flex-shrink: 0;
+}
+
+.mt-conflict-banner.is-inline {
+  margin: 0 0 8px;
+}
+
+.mt-conflict-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mt-fg);
+  line-height: 1.4;
+}
+
+.mt-conflict-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--mt-fg);
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.mt-conflict-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* Body & Scrollable Card List */
 .mt-side-body {
   flex: 1;

@@ -191,6 +191,46 @@
           </div>
 
           <div class="mv-drawer-body">
+            <!-- Concurrency Write Conflict Banner -->
+            <div
+              id="insp-conflict-banner"
+              class="mv-conflict-banner"
+              hidden
+              role="alert"
+              aria-live="assertive"
+            >
+              <div class="mv-conflict-banner-head">
+                <span id="insp-conflict-title" class="mv-conflict-banner-title">
+                  ⚠️ 其他窗口或后台刚更新过数据，你输入的内容已保留
+                </span>
+              </div>
+              <div id="insp-conflict-desc" class="mv-conflict-banner-desc"></div>
+              <div id="insp-conflict-server-preview" class="mv-conflict-banner-preview" hidden></div>
+              <div class="mv-conflict-banner-actions">
+                <button
+                  id="btn-insp-conflict-reload"
+                  class="mv-btn mv-btn-subtle mv-btn-xs"
+                  type="button"
+                >
+                  采用最新
+                </button>
+                <button
+                  id="btn-insp-conflict-copy"
+                  class="mv-btn mv-btn-subtle mv-btn-xs"
+                  type="button"
+                >
+                  复制我的输入
+                </button>
+                <button
+                  id="btn-insp-conflict-overwrite"
+                  class="mv-btn mv-btn-primary mv-btn-xs"
+                  type="button"
+                >
+                  仍以我的内容覆盖
+                </button>
+              </div>
+            </div>
+
             <!-- Chat binding & primary action card -->
             <div class="mv-chat-banner">
               <div id="insp-chat-chip" class="mv-chat-banner-info">🤖 未指定 Bot</div>
