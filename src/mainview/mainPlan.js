@@ -40,8 +40,9 @@ const el = (doc, tag, className = '', text = '') => {
   element.textContent = text
   return element
 }
-function button(doc, text, action, primary = false) {
-  const result = el(doc, 'button', `mv-btn ${primary ? 'mv-btn-primary' : 'mv-btn-subtle'} mv-btn-sm`, text)
+function button(doc, text, action, primary = false, extraClass = '') {
+  const cls = `mv-btn ${primary ? 'mv-btn-primary' : 'mv-btn-subtle'} mv-btn-sm${extraClass ? ` ${extraClass}` : ''}`
+  const result = el(doc, 'button', cls, text)
   result.type = 'button'
   result.addEventListener('click', action)
   return result
@@ -80,48 +81,146 @@ function projectRootLabel(tree) {
   const ref = tree.rootProjectSession || tree.nodes[tree.rootId]?.projectSession
   return [ref?.repoName, ref?.workspaceName].filter(Boolean).join('/') || tree.rootChatTitle || tree.rootChatId || '项目会话'
 }
+function isProjectNode(node) {
+  return node.sessionKind === 'project' || (!node.sessionKind && Boolean(node.projectSession?.worktreeId))
+}
+
 function treeSelection(doc, tree, mode, onChange) {
   const wrap = el(doc, 'div', 'mv-plan-tree')
   const entries = []
-  let ordered = rows(tree).filter(({ node }) => node.id !== tree.rootId && node.status !== 'rejected' && (mode === 'sources' || (mode === 'chats' ? node.chatId : node.conclusion?.trim())))
-  if (mode === 'sources') ordered = [...ordered.filter(({ node }) => node.status === 'decided'), ...ordered.filter(({ node }) => node.status !== 'decided')]
+  let ordered = rows(tree).filter(({ node }) =>
+    node.id !== tree.rootId &&
+    node.status !== 'rejected' &&
+    (mode === 'sources' || (mode === 'chats' ? Boolean(node.chatId) : Boolean(node.conclusion?.trim())))
+  )
+  ordered = [
+    ...ordered.filter(({ node }) => node.status === 'decided'),
+    ...ordered.filter(({ node }) => node.status !== 'decided')
+  ]
+  const emptyFiltered = el(doc, 'p', 'mv-muted mv-plan-empty', '没有匹配的分支。')
+  emptyFiltered.hidden = true
+
   for (const { node, depth } of ordered) {
     const row = el(doc, 'div', 'mv-plan-tree-row')
-    row.style.paddingLeft = `${Math.min(4, Math.max(0, depth - 1)) * 12}px`
-    const project = node.sessionKind === 'project' || (!node.sessionKind && node.projectSession?.worktreeId)
-    const selected = check(doc, `${node.status === 'decided' ? '✓ 已定案' : '○ 未定案'} · ${node.title}${project ? ' · 💻 项目会话' : ''}`, mode !== 'chats' && node.status === 'decided' && Boolean(node.conclusion?.trim()))
-    selected.input.addEventListener('change', onChange)
-    row.append(selected.label)
-    const entry = { node, selected: selected.input }
+    const indent = Math.min(3, Math.max(0, depth - 1)) * 10
+    if (indent > 0) row.style.paddingLeft = `${8 + indent}px`
+
+    const mainLabel = el(doc, 'label', 'mv-plan-row-main')
+    const checkbox = el(doc, 'input')
+    checkbox.type = 'checkbox'
+    // Always start unchecked so users explicitly pick only the branches they want.
+    checkbox.checked = false
+
+    const decided = node.status === 'decided'
+    const badge = el(doc, 'span', `mv-plan-status-badge ${decided ? 'is-decided' : 'is-open'}`, decided ? '✓' : '○')
+    badge.title = decided ? '已定案' : '未定案（仅供参考）'
+
+    const titleText = `${node.title}${isProjectNode(node) ? ' 💻' : ''}`
+    const titleSpan = el(doc, 'span', 'mv-plan-row-title', titleText)
+    titleSpan.title = `${decided ? '已定案' : '未定案'} · ${node.title}`
+
+    mainLabel.append(checkbox, badge, titleSpan)
+    row.append(mainLabel)
+
+    const entry = { node, row, selected: checkbox, readChat: false, chatChip: null }
+
     if (mode === 'sources' && node.chatId) {
-      const scope = el(doc, 'select', 'mv-select mv-plan-scope')
-      scope.setAttribute('aria-label', `${node.title}素材范围`)
-      scope.append(new Option('仅带定论', 'conclusion'), new Option('同时读近期对话', 'chat'))
-      scope.addEventListener('change', onChange)
-      row.append(scope); entry.scope = scope
+      const chip = el(doc, 'button', 'mv-plan-chat-chip', '含聊天记录')
+      chip.type = 'button'
+      chip.setAttribute('aria-pressed', 'false')
+      chip.setAttribute('aria-label', `${node.title}附带读取近期聊天记录`)
+      chip.title = '默认只读定论；点亮后同时读取近期聊天记录'
+      const syncChip = () => {
+        chip.className = entry.readChat ? 'mv-plan-chat-chip is-active' : 'mv-plan-chat-chip'
+        chip.setAttribute('aria-pressed', entry.readChat ? 'true' : 'false')
+      }
+      chip.addEventListener('click', () => {
+        entry.readChat = !entry.readChat
+        if (entry.readChat && !checkbox.checked) checkbox.checked = true
+        syncChip()
+        onChange()
+      })
+      checkbox.addEventListener('change', () => {
+        if (!checkbox.checked && entry.readChat) {
+          entry.readChat = false
+          syncChip()
+        }
+        onChange()
+      })
+      entry.chatChip = chip
+      entry.resetChat = () => { entry.readChat = false; syncChip() }
+      row.append(chip)
+    } else {
+      checkbox.addEventListener('change', onChange)
     }
-    entries.push(entry); wrap.append(row)
+
+    entries.push(entry)
+    wrap.append(row)
   }
-  if (!entries.length) wrap.append(el(doc, 'p', 'mv-muted', mode === 'chats' ? '当前树没有可选分叉会话。' : '当前树暂无可用素材。'))
-  return { wrap, entries, ids: () => entries.filter((entry) => entry.selected.checked).map((entry) => entry.node.id), sources: () => entries.filter((entry) => entry.selected.checked).map((entry) => ({ nodeId: entry.node.id, readChat: entry.scope?.value === 'chat' })) }
+
+  if (!entries.length) {
+    wrap.append(el(doc, 'p', 'mv-muted mv-plan-empty', mode === 'chats' ? '当前树没有可附带的分支聊窗。' : '当前树暂无可选分支。'))
+  } else {
+    wrap.append(emptyFiltered)
+  }
+
+  const filter = (keyword) => {
+    const q = String(keyword || '').trim().toLowerCase()
+    let visible = 0
+    for (const entry of entries) {
+      const matched = !q || entry.node.title.toLowerCase().includes(q)
+      entry.row.hidden = !matched
+      if (matched) visible += 1
+    }
+    emptyFiltered.hidden = !entries.length || visible > 0
+  }
+
+  const clear = () => {
+    for (const entry of entries) {
+      entry.selected.checked = false
+      entry.resetChat?.()
+    }
+  }
+
+  return {
+    wrap,
+    entries,
+    filter,
+    clear,
+    count: () => entries.filter((entry) => entry.selected.checked).length,
+    ids: () => entries.filter((entry) => entry.selected.checked).map((entry) => entry.node.id),
+    sources: () => entries.filter((entry) => entry.selected.checked).map((entry) => ({ nodeId: entry.node.id, readChat: entry.readChat }))
+  }
 }
-function externalSelection(doc, tree, host, onChange) {
+
+function externalSelection(doc, tree, host, onChange, summaryText = '+ 顺手引用树外其他聊窗') {
   const details = el(doc, 'details', 'mv-plan-external')
-  details.append(el(doc, 'summary', '', '＋ 引用其他聊窗（树外）'))
+  const summaryEl = el(doc, 'summary', '', summaryText)
+  details.append(summaryEl)
   const select = el(doc, 'select', 'mv-select')
-  select.setAttribute('aria-label', '树外会话来源（Bot / 项目）')
+  select.setAttribute('aria-label', '树外聊窗来源')
   const list = el(doc, 'div', 'mv-plan-external-list')
   const selected = new Map()
   const chips = el(doc, 'div', 'mv-plan-external-chips')
   let initialized = false, active = true, request = 0
   details.append(select, chips, list)
+
+  const syncSummary = () => {
+    summaryEl.textContent = selected.size > 0 ? `${summaryText} · 已选 ${selected.size} 个` : summaryText
+  }
   const renderChips = () => {
     chips.replaceChildren()
-    for (const [id, ref] of selected) chips.append(button(doc, `× ${ref.title || id}`, () => { selected.delete(id); renderChips(); loadChats(); onChange() }))
+    for (const [id, ref] of selected) {
+      chips.append(button(doc, `× ${ref.title || id}`, () => {
+        selected.delete(id)
+        renderChips(); syncSummary(); loadChats(); onChange()
+      }))
+    }
   }
   async function loadChats() {
+    if (!initialized || !select.value) return
     const seq = ++request
-    list.textContent = '正在读取官方 Bot 聊窗列表…'
+    list.textContent = '正在读取聊窗列表…'
     try {
       const project = select.value === '__mindtree_project_sessions__'
       const query = project ? 'sessionKind=project' : `botName=${encodeURIComponent(select.value)}`
@@ -129,17 +228,29 @@ function externalSelection(doc, tree, host, onChange) {
       if (!active || seq !== request) return
       list.replaceChildren()
       for (const chat of result.chats || []) {
-        const input = check(doc, `${chat.title || chat.id}${chat.closed ? ' · 已关闭' : ''}`, selected.has(chat.id))
-        input.input.addEventListener('change', () => {
-          if (input.input.checked && selected.size >= 8 && !selected.has(chat.id)) { input.input.checked = false; host.toast('最多选择 8 个树外聊窗；最终执行包还会与树内会话去重。', true); return }
-          if (input.input.checked) selected.set(chat.id, { chatId: chat.id, botName: project ? undefined : select.value, title: chat.title })
+        const row = el(doc, 'label', 'mv-plan-tree-row mv-plan-ext-row')
+        const checkbox = el(doc, 'input')
+        checkbox.type = 'checkbox'
+        checkbox.checked = selected.has(chat.id)
+        const title = el(doc, 'span', 'mv-plan-row-title', `${chat.title || chat.id}${chat.closed ? ' · 已关闭' : ''}`)
+        title.title = chat.title || chat.id
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked && selected.size >= 8 && !selected.has(chat.id)) {
+            checkbox.checked = false
+            host.toast('最多顺手引用 8 个树外聊窗。', true)
+            return
+          }
+          if (checkbox.checked) selected.set(chat.id, { chatId: chat.id, botName: project ? undefined : select.value, title: chat.title })
           else selected.delete(chat.id)
-          renderChips(); onChange()
+          renderChips(); syncSummary(); onChange()
         })
-        list.append(input.label)
+        row.append(checkbox, title)
+        list.append(row)
       }
-      if (!result.chats?.length) list.textContent = project ? '暂无树外项目会话。' : '该 Bot 没有树外近期聊窗。'
-    } catch (error) { if (active && seq === request) list.textContent = `加载失败：${error.message}` }
+      if (!result.chats?.length) list.textContent = project ? '暂无树外项目会话。' : '该 Bot 没有其他近期聊窗。'
+    } catch (error) {
+      if (active && seq === request) list.textContent = `读取失败：${error.message}`
+    }
   }
   select.addEventListener('change', loadChats)
   details.addEventListener('toggle', async () => {
@@ -152,10 +263,25 @@ function externalSelection(doc, tree, host, onChange) {
       select.append(new Option('💻 项目会话', '__mindtree_project_sessions__'))
       if (select.value) await loadChats()
       else list.textContent = '当前没有可用 Bot。'
-    } catch (error) { initialized = false; list.textContent = `加载失败：${error.message}` }
+    } catch (error) {
+      initialized = false
+      list.textContent = `读取失败：${error.message}`
+    }
   })
-  return { wrap: details, refs: () => [...selected.values()], dispose: () => { active = false } }
+  return {
+    wrap: details,
+    count: () => selected.size,
+    refs: () => [...selected.values()],
+    clear: () => {
+      if (!selected.size) return
+      selected.clear()
+      renderChips(); syncSummary()
+      if (initialized) void loadChats()
+    },
+    dispose: () => { active = false }
+  }
 }
+
 function setupModal(host, title, wrap, footer, dispose) {
   host.openModal(title, wrap, footer)
   host.modal.classList.add('is-dispatch-wide', 'is-main-plan')
@@ -166,87 +292,392 @@ export function openMainPlanEditor(tree, host) {
   const doc = host.doc
   const draft = drafts.get(tree.id) || { body: tree.mainPlan?.body || '', summary: tree.mainPlan?.summary || '', revision: tree.mainPlan?.revision || 0 }
   drafts.set(tree.id, draft)
-  let active = true, busy = false, previewMode = false, generation = 0
+  let active = true, busy = false, generating = false, previewMode = false, generation = 0, currentStep = 1
+
   const wrap = el(doc, 'div', 'mv-plan-grid')
   const left = el(doc, 'div', 'mv-plan-column mv-plan-editor-column')
-  const right = el(doc, 'div', 'mv-plan-column')
+  const right = el(doc, 'div', 'mv-plan-column mv-plan-wizard-column')
+
+  // ===== Left Column: Clean Markdown Plan Editor =====
   const toolbar = el(doc, 'div', 'mv-plan-toolbar')
   const count = el(doc, 'span', 'mv-muted')
   const body = el(doc, 'textarea', 'mv-textarea mv-plan-body')
-  body.setAttribute('aria-label', '主线 Markdown 方案正文'); body.placeholder = '# 主线目标\n\n## 执行方案\n写下你的方案；原自动结论始终保留。'; body.value = draft.body
-  const preview = el(doc, 'div', 'mv-plan-markdown'); preview.hidden = true
-  const summary = el(doc, 'input', 'mv-input'); summary.value = draft.summary; summary.placeholder = '留空保持原有汇总结论（最多 120 字）'; summary.maxLength = 120
-  const message = el(doc, 'div', 'mv-plan-message'); message.setAttribute('role', 'status')
-  const conflict = el(doc, 'div', 'mv-plan-conflict'); conflict.hidden = true
-  const updateDraft = () => { draft.body = body.value; draft.summary = summary.value; count.textContent = `${body.value.length.toLocaleString()} 字符 · 版本 ${draft.revision}` }
-  body.addEventListener('input', updateDraft); summary.addEventListener('input', updateDraft); updateDraft()
+  body.setAttribute('aria-label', '主线方案正文')
+  body.placeholder = '# 主线目标\n\n## 执行方案\n在这里编写或调整主线方案；右侧勾选分支可以让 AI 帮你整理补充要点。'
+  body.value = draft.body
+
+  const preview = el(doc, 'div', 'mv-plan-markdown')
+  preview.hidden = true
+
   const toggle = button(doc, '👁 预览', () => {
-    previewMode = !previewMode; body.hidden = previewMode; preview.hidden = !previewMode
+    previewMode = !previewMode
+    body.hidden = previewMode
+    preview.hidden = !previewMode
     toggle.textContent = previewMode ? '✏️ 编辑' : '👁 预览'
     if (previewMode) preview.innerHTML = renderMainPlanMarkdown(body.value)
   })
-  toolbar.append(el(doc, 'strong', '', '执行蓝图'), count, toggle)
-  const summaryButton = button(doc, '✨ 从正文生成一句摘要', async () => {
+  toolbar.append(el(doc, 'strong', '', '主线方案'), count, toggle)
+
+  // Collapsible custom canvas card summary at bottom of left column
+  const summaryFold = el(doc, 'details', 'mv-plan-summary-fold')
+  const summaryTrigger = el(doc, 'summary', 'mv-plan-summary-trigger')
+  const summaryTriggerText = el(doc, 'span', '')
+  const summaryCustomBadge = el(doc, 'span', 'mv-plan-custom-badge', '已自定义')
+  summaryTrigger.append(summaryTriggerText, summaryCustomBadge)
+
+  const summaryBody = el(doc, 'div', 'mv-plan-summary-body')
+  const summaryRow = el(doc, 'div', 'mv-plan-summary-row')
+  const summary = el(doc, 'input', 'mv-input')
+  summary.setAttribute('aria-label', '自定义画布主线卡片摘要')
+  summary.value = draft.summary
+  summary.placeholder = '留空保持原样（最多 120 字）'
+  summary.maxLength = 120
+
+  const summaryStatus = el(doc, 'div', 'mv-plan-summary-status')
+  summaryStatus.setAttribute('role', 'status')
+  summaryStatus.hidden = true
+  const setSummaryStatus = (text) => {
+    summaryStatus.textContent = text
+    summaryStatus.hidden = !text
+  }
+
+  const summaryButton = button(doc, '✨ 从正文浓缩一句', async () => {
     if (busy) return
     const originalBody = body.value, originalSummary = summary.value
+    if (!originalBody.trim()) {
+      setSummaryStatus('请先在上方填写一些方案正文，再浓缩摘要。')
+      return
+    }
     summaryButton.disabled = true
+    setSummaryStatus('正在浓缩一句话摘要…')
     try {
       const result = await host.api('/api/main-plan/summary', { body: { body: originalBody } })
       if (!active) return
-      if (body.value !== originalBody || summary.value !== originalSummary) { message.textContent = '正文或摘要已修改，未替换你正在编辑的摘要。'; return }
-      summary.value = result.summary; updateDraft(); message.textContent = result.warning || '已生成摘要；保存后才会用于主线卡片。'
-    } catch (error) { if (active) message.textContent = error.message }
-    finally { summaryButton.disabled = false }
+      if (body.value !== originalBody || summary.value !== originalSummary) {
+        setSummaryStatus('正文或摘要已修改，未替换你正在编辑的内容。')
+        return
+      }
+      summary.value = result.summary
+      updateDraft()
+      setSummaryStatus(result.warning || '已生成摘要；点「保存方案」后会显示在画布主线卡片上。')
+    } catch (error) {
+      if (active) setSummaryStatus(error.message)
+    } finally {
+      summaryButton.disabled = false
+    }
   })
-  left.append(toolbar, body, preview, field(doc, '主线卡片自定义摘要（可选）', summary), summaryButton, conflict, message)
-  const materials = treeSelection(doc, tree, 'sources', () => {})
-  const external = externalSelection(doc, tree, host, () => {})
-  right.append(el(doc, 'strong', '', '精选素材'), el(doc, 'p', 'mv-muted', '优先列出已定案；未定案仅作参考。近期对话只走官方读取，最多 8 个会话。'), materials.wrap, external.wrap)
+
+  summaryRow.append(summary, summaryButton)
+  summaryBody.append(summaryRow, summaryStatus)
+  summaryFold.append(summaryTrigger, summaryBody)
+
+  // Save-only feedback and conflict banner (never receives right-pane AI errors!)
+  const conflict = el(doc, 'div', 'mv-plan-conflict')
+  conflict.hidden = true
+  const saveStatus = el(doc, 'div', 'mv-plan-save-status')
+  saveStatus.setAttribute('role', 'status')
+  saveStatus.hidden = true
+  const setSaveStatus = (text, isError = false) => {
+    saveStatus.textContent = text
+    saveStatus.hidden = !text
+    saveStatus.className = isError ? 'mv-plan-save-status is-error' : 'mv-plan-save-status'
+  }
+
+  const updateDraft = () => {
+    draft.body = body.value
+    draft.summary = summary.value
+    count.textContent = `${body.value.length.toLocaleString()} 字`
+    const hasCustom = Boolean(summary.value.trim())
+    summaryTriggerText.textContent = hasCustom
+      ? '自定义画布主线卡片摘要'
+      : '自定义画布主线卡片摘要（可选 · 留空保持原样）'
+    summaryCustomBadge.hidden = !hasCustom
+  }
+  body.addEventListener('input', updateDraft)
+  summary.addEventListener('input', updateDraft)
+  updateDraft()
+
+  left.append(toolbar, body, preview, summaryFold, conflict, saveStatus)
+
+  // ===== Right Column: Clear Two-Step Wizard =====
+  const stepper = el(doc, 'div', 'mv-plan-stepper')
+  const step1Tab = el(doc, 'button', 'mv-plan-step-pill is-active', '① 挑素材')
+  step1Tab.type = 'button'
+  const stepArrow = el(doc, 'span', 'mv-plan-step-arrow', '→')
+  const step2Tab = el(doc, 'button', 'mv-plan-step-pill', '② 审建议并插入')
+  step2Tab.type = 'button'
+  step2Tab.disabled = true
+  stepper.append(step1Tab, stepArrow, step2Tab)
+
+  // --- Step 1: Pick Materials ---
+  const step1Pane = el(doc, 'div', 'mv-plan-step')
+  const step1Hint = el(doc, 'p', 'mv-plan-step-hint', '勾几个真正有用的分支，让 AI 帮你在左边补充要点')
+
+  const filterBar = el(doc, 'div', 'mv-plan-filter-bar')
+  const searchInput = el(doc, 'input', 'mv-input mv-plan-search')
+  searchInput.type = 'search'
+  searchInput.setAttribute('aria-label', '搜索分支')
+  searchInput.placeholder = '搜索分支…'
+  const selectedCounter = el(doc, 'span', 'mv-plan-sel-count', '已选 0 项')
+  const clearMaterialsBtn = button(doc, '清空', () => {
+    materials.clear()
+    external.clear()
+    syncSelectionState()
+  }, false, 'mv-btn-xs')
+  clearMaterialsBtn.disabled = true
+  filterBar.append(searchInput, selectedCounter, clearMaterialsBtn)
+
+  const step1Scroll = el(doc, 'div', 'mv-plan-step-scroll')
   let suggestions = []
-  const suggestionsBox = el(doc, 'div', 'mv-plan-suggestions')
   const suggestionInputs = []
-  function showSuggestions() {
-    suggestionsBox.replaceChildren(); suggestionInputs.length = 0
+
+  const step1Notice = el(doc, 'div', 'mv-plan-step-notice')
+  step1Notice.setAttribute('role', 'status')
+  step1Notice.hidden = true
+  const setStep1Notice = (text, tone = 'info') => {
+    step1Notice.textContent = text
+    step1Notice.hidden = !text
+    step1Notice.className = tone === 'error'
+      ? 'mv-plan-step-notice is-error'
+      : tone === 'warn'
+        ? 'mv-plan-step-notice is-warn'
+        : 'mv-plan-step-notice'
+  }
+
+  const materials = treeSelection(doc, tree, 'sources', () => syncSelectionState())
+  const external = externalSelection(doc, tree, host, () => syncSelectionState(), '+ 顺手引用树外其他聊窗')
+  searchInput.addEventListener('input', () => materials.filter(searchInput.value))
+  step1Scroll.append(materials.wrap, external.wrap)
+
+  const step1Foot = el(doc, 'div', 'mv-plan-sticky-foot')
+  const step1EmptyTip = el(doc, 'div', 'mv-plan-foot-tip', '先在上方勾 1 个以上分支或聊窗')
+  const step1Actions = el(doc, 'div', 'mv-plan-foot-actions')
+
+  const viewExistingBtn = button(doc, '查看已生成建议 →', () => setStep(2))
+  viewExistingBtn.hidden = true
+
+  const generateBtn = button(doc, '✨ 让 AI 整理补充建议', async () => {
+    if (busy || generating) return
+    const sources = materials.sources()
+    const externalChats = external.refs()
+    if (!sources.length && !externalChats.length) {
+      setStep1Notice('请先在上方勾选至少 1 个分支或聊窗。', 'warn')
+      return
+    }
+    const seq = ++generation
+    generating = true
+    generateBtn.disabled = true
+    generateBtn.textContent = '⏳ 正在整理补充建议…'
+    setStep1Notice('正在后台整理补充要点，不会新建任何聊窗…', 'info')
+    try {
+      const result = await host.api('/api/main-plan/suggestions', {
+        body: { treeId: tree.id, body: body.value, sources, externalChats }
+      })
+      if (!active || seq !== generation) return
+      suggestions = (result.suggestions || []).map((item) => ({ ...item, selected: true }))
+      setStep1Notice('')
+      renderSuggestions()
+      const warnings = result.warnings || []
+      if (warnings.length) {
+        setStep2Notice(warnings.join(' '), 'warn')
+      } else if (suggestions.length) {
+        setStep2Notice(`已整理 ${suggestions.length} 条补充建议，可直接修改后插入左边方案。`, 'ok')
+      } else {
+        setStep2Notice('所选素材的要点已基本覆盖在左边方案中，暂无新增建议。', 'info')
+      }
+      setStep(2)
+    } catch (error) {
+      if (active && seq === generation) {
+        setStep1Notice(error.message || '生成失败，请稍后重试。', 'error')
+      }
+    } finally {
+      if (seq === generation) {
+        generating = false
+        generateBtn.textContent = '✨ 让 AI 整理补充建议'
+        syncSelectionState()
+      }
+    }
+  }, true, 'mv-plan-primary-cta')
+  generateBtn.disabled = true
+
+  step1Actions.append(generateBtn, viewExistingBtn)
+  step1Foot.append(step1Notice, step1EmptyTip, step1Actions)
+  step1Pane.append(step1Hint, filterBar, step1Scroll, step1Foot)
+
+  // --- Step 2: Review & Insert Suggestions ---
+  const step2Pane = el(doc, 'div', 'mv-plan-step')
+  step2Pane.hidden = true
+
+  const step2Head = el(doc, 'div', 'mv-plan-step2-head')
+  const backToStep1Btn = button(doc, '← 返回重选素材', () => setStep(1), false, 'mv-btn-xs')
+  const step2Count = el(doc, 'span', 'mv-plan-step2-count', '共 0 条 · 已勾 0 条')
+  const toggleAllBtn = button(doc, '全不选', () => {
+    if (!suggestionInputs.length) return
+    const allChecked = suggestionInputs.every((entry) => entry.selected.checked)
+    for (const entry of suggestionInputs) entry.selected.checked = !allChecked
+    syncStep2State()
+  }, false, 'mv-btn-xs')
+  step2Head.append(backToStep1Btn, step2Count, toggleAllBtn)
+
+  const step2Notice = el(doc, 'div', 'mv-plan-step-notice')
+  step2Notice.setAttribute('role', 'status')
+  step2Notice.hidden = true
+  const setStep2Notice = (text, tone = 'info') => {
+    step2Notice.textContent = text
+    step2Notice.hidden = !text
+    step2Notice.className = tone === 'error'
+      ? 'mv-plan-step-notice is-error'
+      : tone === 'warn'
+        ? 'mv-plan-step-notice is-warn'
+        : tone === 'ok'
+          ? 'mv-plan-step-notice is-ok'
+          : 'mv-plan-step-notice'
+  }
+
+  const step2Scroll = el(doc, 'div', 'mv-plan-step-scroll')
+  const suggestionsBox = el(doc, 'div', 'mv-plan-suggestions')
+  step2Scroll.append(suggestionsBox)
+
+  const step2Foot = el(doc, 'div', 'mv-plan-sticky-foot')
+  const adoptBtn = button(doc, '✓ 把勾中的 0 条插入左边方案', async () => {
+    const selectedEntries = suggestionInputs.filter((entry) => entry.selected.checked)
+    if (!selectedEntries.length) return
+    const originalBody = body.value
+    const selectedIds = selectedEntries.map((entry) => entry.suggestion.id)
+    adoptBtn.disabled = true
+    try {
+      const payloadSuggestions = suggestionInputs.map((entry) => ({
+        ...entry.suggestion,
+        heading: entry.heading.value,
+        content: entry.content.value
+      }))
+      const result = await host.api('/api/main-plan/adopt', {
+        body: { body: originalBody, suggestions: payloadSuggestions, selectedIds }
+      })
+      if (!active) return
+      if (body.value !== originalBody) {
+        setStep2Notice('左边正文在插入期间刚被改动，已中止以避免覆盖；请再点一次插入。', 'warn')
+        return
+      }
+      body.value = result.body
+      updateDraft()
+      if (previewMode) preview.innerHTML = renderMainPlanMarkdown(body.value)
+      suggestions = suggestionInputs
+        .filter((entry) => !selectedIds.includes(entry.suggestion.id))
+        .map((entry, index) => ({
+          ...entry.suggestion,
+          heading: entry.heading.value,
+          content: entry.content.value,
+          selected: entry.selected.checked,
+          id: `suggestion-${index + 1}`
+        }))
+      renderSuggestions()
+      setStep2Notice(`已插入 ${selectedIds.length} 条到左边方案；确认无误后记得点左下角「保存方案」。`, 'ok')
+    } catch (error) {
+      if (active) setStep2Notice(error.message || '插入失败，请检查内容后重试。', 'error')
+    } finally {
+      syncStep2State()
+    }
+  }, true, 'mv-plan-primary-cta')
+  adoptBtn.disabled = true
+  step2Foot.append(adoptBtn)
+  step2Pane.append(step2Head, step2Notice, step2Scroll, step2Foot)
+
+  function syncSelectionState() {
+    const total = materials.count() + external.count()
+    selectedCounter.textContent = `已选 ${total} 项`
+    clearMaterialsBtn.disabled = total === 0
+    step1EmptyTip.hidden = total > 0 || generating
+    if (!generating) generateBtn.disabled = total === 0
+    viewExistingBtn.hidden = suggestions.length === 0
+    if (suggestions.length > 0) {
+      viewExistingBtn.textContent = `查看已生成建议 (${suggestions.length}) →`
+    }
+    step2Tab.disabled = suggestions.length === 0 && currentStep !== 2
+  }
+
+  function syncStep2State() {
+    const total = suggestionInputs.length
+    const checked = suggestionInputs.filter((entry) => entry.selected.checked).length
+    step2Count.textContent = `共 ${total} 条 · 已勾 ${checked} 条`
+    toggleAllBtn.disabled = total === 0
+    toggleAllBtn.textContent = total > 0 && checked === total ? '全不选' : '全选'
+    adoptBtn.textContent = `✓ 把勾中的 ${checked} 条插入左边方案`
+    adoptBtn.disabled = checked === 0
+    syncSelectionState()
+  }
+
+  function renderSuggestions() {
+    suggestionsBox.replaceChildren()
+    suggestionInputs.length = 0
+    if (!suggestions.length) {
+      const emptyCard = el(doc, 'div', 'mv-plan-empty-card')
+      emptyCard.append(
+        el(doc, 'p', '', '当前没有待插入的建议。'),
+        button(doc, '← 返回继续挑素材', () => setStep(1))
+      )
+      suggestionsBox.append(emptyCard)
+      syncStep2State()
+      return
+    }
     for (const suggestion of suggestions) {
       const card = el(doc, 'div', 'mv-plan-suggestion')
-      const selected = check(doc, suggestion.type === 'revise' ? '~ 修订（补充，不覆盖）' : '+ 新增', suggestion.selected !== false)
-      const heading = el(doc, 'input', 'mv-input'); heading.value = suggestion.heading; heading.setAttribute('aria-label', '建议归属标题')
-      const content = el(doc, 'textarea', 'mv-textarea'); content.rows = 3; content.value = suggestion.content; content.setAttribute('aria-label', '建议内容')
-      suggestionInputs.push({ suggestion, selected: selected.input, heading, content })
-      card.append(selected.label, heading, content); suggestionsBox.append(card)
+      const head = el(doc, 'div', 'mv-plan-suggestion-head')
+      const isRevise = suggestion.type === 'revise'
+      const tag = el(doc, 'span', `mv-plan-sug-tag ${isRevise ? 'is-revise' : 'is-add'}`, isRevise ? '补充' : '新增')
+      const pickLabel = el(doc, 'label', 'mv-plan-sug-pick')
+      const pickInput = el(doc, 'input')
+      pickInput.type = 'checkbox'
+      pickInput.checked = suggestion.selected !== false
+      pickInput.addEventListener('change', syncStep2State)
+      pickLabel.append(pickInput, el(doc, 'span', '', '采纳'))
+      head.append(tag, pickLabel)
+
+      const headingWrap = el(doc, 'div', 'mv-plan-sug-field')
+      const headingLabel = el(doc, 'label', 'mv-plan-sug-label', '小标题')
+      const heading = el(doc, 'input', 'mv-input')
+      heading.value = suggestion.heading
+      heading.placeholder = '输入归属的二级小标题'
+      heading.setAttribute('aria-label', '小标题')
+      headingLabel.append(heading)
+      headingWrap.append(headingLabel)
+
+      const contentWrap = el(doc, 'div', 'mv-plan-sug-field')
+      const contentLabel = el(doc, 'label', 'mv-plan-sug-label', '补充内容')
+      const content = el(doc, 'textarea', 'mv-textarea')
+      content.rows = 3
+      content.value = suggestion.content
+      content.placeholder = '可直接修改要插入左边方案的要点内容'
+      content.setAttribute('aria-label', '补充内容')
+      contentLabel.append(content)
+      contentWrap.append(contentLabel)
+
+      suggestionInputs.push({ suggestion, selected: pickInput, heading, content })
+      card.append(head, headingWrap, contentWrap)
+      suggestionsBox.append(card)
     }
-    adopt.disabled = !suggestions.length
+    syncStep2State()
   }
-  const generate = button(doc, '✨ 生成逐条增量建议', async () => {
-    if (busy) return
-    const seq = ++generation
-    generate.disabled = true; message.textContent = '正在后台生成逐条建议，不会新开任何素材聊窗…'
-    try {
-      const result = await host.api('/api/main-plan/suggestions', { body: { treeId: tree.id, body: body.value, sources: materials.sources(), externalChats: external.refs() } })
-      if (!active || seq !== generation) return
-      suggestions = result.suggestions; showSuggestions()
-      message.textContent = [...(result.warnings || []), `已生成 ${suggestions.length} 条建议；勾选和编辑后再采纳。`].join(' ')
-    } catch (error) { if (active) message.textContent = error.message }
-    finally { generate.disabled = false }
+
+  function setStep(nextStep) {
+    currentStep = nextStep
+    step1Pane.hidden = nextStep !== 1
+    step2Pane.hidden = nextStep !== 2
+    step1Tab.className = nextStep === 1 ? 'mv-plan-step-pill is-active' : 'mv-plan-step-pill'
+    step2Tab.className = nextStep === 2 ? 'mv-plan-step-pill is-active' : 'mv-plan-step-pill'
+    syncSelectionState()
+  }
+
+  step1Tab.addEventListener('click', () => setStep(1))
+  step2Tab.addEventListener('click', () => {
+    if (suggestions.length > 0 || currentStep === 2) setStep(2)
   })
-  const adopt = button(doc, '✓ 采纳勾选并写入正文', async () => {
-    const originalBody = body.value
-    adopt.disabled = true
-    const selectedIds = suggestionInputs.filter((entry) => entry.selected.checked).map((entry) => entry.suggestion.id)
-    try {
-      const result = await host.api('/api/main-plan/adopt', { body: { body: originalBody, suggestions: suggestionInputs.map((entry) => ({ ...entry.suggestion, heading: entry.heading.value, content: entry.content.value })), selectedIds } })
-      if (!active) return
-      if (body.value !== originalBody) { message.textContent = '正文在采纳期间发生编辑，未覆盖；请再次采纳。'; return }
-      body.value = result.body; updateDraft()
-      if (previewMode) preview.innerHTML = renderMainPlanMarkdown(body.value)
-      suggestions = suggestionInputs.filter((entry) => !selectedIds.includes(entry.suggestion.id)).map((entry, index) => ({ ...entry.suggestion, heading: entry.heading.value, content: entry.content.value, selected: entry.selected.checked, id: `suggestion-${index + 1}` })); showSuggestions()
-      message.textContent = `已无损追加 ${selectedIds.length} 条建议；尚未保存。`
-    } catch (error) { if (active) message.textContent = error.message }
-    finally { adopt.disabled = !suggestions.length }
-  })
-  adopt.disabled = true
-  right.append(generate, suggestionsBox, adopt)
+
+  right.append(stepper, step1Pane, step2Pane)
   wrap.append(left, right)
+  syncSelectionState()
+
+  // ===== Modal Footer: Save & Execute =====
   const save = button(doc, '保存方案', () => persist(false), true)
   const execute = button(doc, '🚀 保存并发回主线执行 →', () => persist(true), true)
   async function persist(andExecute) {
@@ -256,18 +687,24 @@ export function openMainPlanEditor(tree, host) {
     try {
       const result = await host.api('/api/main-plan/save', { body: { treeId: tree.id, ...submitted } })
       host.applyState(result.state)
-      draft.revision = result.tree.mainPlan.revision; updateDraft(); conflict.hidden = true
+      draft.revision = result.tree.mainPlan.revision
+      updateDraft()
+      conflict.hidden = true
       if (!active) return
-      message.textContent = '方案已保存，原自动汇总结论完整保留。'
+      setSaveStatus('✓ 方案已保存（原自动结论仍完整保留）。')
       if (andExecute) {
-        if (body.value !== submitted.body || summary.value !== submitted.summary) { message.textContent = '保存期间又有编辑，已保留你的新输入；请再次保存后发回。'; return }
+        if (body.value !== submitted.body || summary.value !== submitted.summary) {
+          setSaveStatus('保存期间正文又有新改动，已保留你的输入；请再次保存后发回。', true)
+          return
+        }
         openMainExecutionModal(result.tree, host)
       }
     } catch (error) {
       if (!active) return
-      message.textContent = error.message
+      setSaveStatus(error.message, true)
       if (error.code === 'MAIN_PLAN_CONFLICT') {
-        conflict.hidden = false; conflict.replaceChildren(el(doc, 'p', '', '另一处已更新。当前输入不会丢失：刷新将替换为已保存方案，覆盖会用当前输入保存到最新版本。'))
+        conflict.hidden = false
+        conflict.replaceChildren(el(doc, 'p', '', '方案已在另一处被更新，你的当前输入已保留。请选择刷新加载最新版，或用当前内容覆盖保存：'))
         const refresh = async (overwrite) => {
           try {
             const current = await host.api('/api/state')
@@ -275,15 +712,35 @@ export function openMainPlanEditor(tree, host) {
             if (!active || !latest) return
             draft.revision = latest.mainPlan?.revision || 0
             host.applyState(current)
-            if (overwrite) { busy = false; await persist(andExecute) }
-            else { body.value = latest.mainPlan?.body || ''; summary.value = latest.mainPlan?.summary || ''; updateDraft(); if (previewMode) preview.innerHTML = renderMainPlanMarkdown(body.value); conflict.hidden = true }
-          } catch (failure) { if (active) message.textContent = failure.message }
+            if (overwrite) {
+              busy = false
+              await persist(andExecute)
+            } else {
+              body.value = latest.mainPlan?.body || ''
+              summary.value = latest.mainPlan?.summary || ''
+              updateDraft()
+              if (previewMode) preview.innerHTML = renderMainPlanMarkdown(body.value)
+              conflict.hidden = true
+              setSaveStatus('已加载最新保存的方案。')
+            }
+          } catch (failure) {
+            if (active) setSaveStatus(failure.message, true)
+          }
         }
-        conflict.append(button(doc, '刷新已保存方案', () => refresh(false)), button(doc, '用当前输入覆盖最新版本', () => refresh(true)))
+        conflict.append(
+          button(doc, '刷新已保存方案', () => refresh(false)),
+          button(doc, '用当前输入覆盖最新版本', () => refresh(true))
+        )
       }
-    } finally { busy = false; save.disabled = execute.disabled = false }
+    } finally {
+      busy = false
+      save.disabled = execute.disabled = false
+    }
   }
-  setupModal(host, '主线 Markdown 方案', wrap, [button(doc, '关闭（保留草稿）', host.closeModal), save, execute], () => { active = false; generation++; updateDraft(); external.dispose() })
+
+  setupModal(host, '主线方案', wrap, [button(doc, '关闭（保留草稿）', host.closeModal), save, execute], () => {
+    active = false; generation++; updateDraft(); external.dispose()
+  })
   body.focus()
 }
 
@@ -291,34 +748,102 @@ export function openMainExecutionModal(tree, host) {
   const doc = host.doc
   let active = true, timer, previewSeq = 0, previewBody = '', sent = false, sending = false
   const wrap = el(doc, 'div', 'mv-plan-grid is-execution')
-  const left = el(doc, 'div', 'mv-plan-column'), right = el(doc, 'div', 'mv-plan-column')
+  const left = el(doc, 'div', 'mv-plan-column')
+  const right = el(doc, 'div', 'mv-plan-column mv-plan-exec-preview-col')
+
   const project = isProjectRoot(tree)
-  const bot = el(doc, 'select', 'mv-select'); bot.setAttribute('aria-label', project ? '目标主线项目会话' : '目标主线 Bot')
+  const bot = el(doc, 'select', 'mv-select')
+  bot.setAttribute('aria-label', project ? '目标主线项目会话' : '目标主线 Bot')
   if (project) bot.append(new Option(`💻 ${projectRootLabel(tree)}`, ''))
   else if (tree.rootBotName) bot.append(new Option(tree.rootBotName, tree.rootBotName))
   bot.disabled = project || Boolean(tree.rootChatId)
-  left.append(field(doc, '目标主线会话', bot), el(doc, 'p', 'mv-muted', project ? `续发已绑定项目会话 · ${projectRootLabel(tree)}（不会切换为 Bot 或新开聊窗）` : tree.rootChatId ? `续发已绑定主线 · ${tree.rootChatTitle || tree.rootChatId}（关闭时静默恢复）` : '未绑定主线聊窗：确认发送时自动新建并回绑，不会新开素材聊窗。'))
-  if (!project && !tree.rootChatId) host.api('/api/bots').then((result) => { if (!active) return; const known = new Set([...bot.options].map((option) => option.value)); for (const item of result.bots || []) if (!known.has(item.name)) bot.append(new Option(item.name, item.name)); schedulePreview() }).catch((error) => { if (active) message.textContent = error.message })
-  const plan = check(doc, '主线 Markdown 方案正文', Boolean(tree.mainPlan?.body?.trim())); plan.input.disabled = !tree.mainPlan?.body?.trim()
-  const conclusions = check(doc, '精选树内节点定论', true)
-  const pointers = check(doc, '精选会话指针（去重后最多 8 个）', true)
+
+  const targetHint = project
+    ? `续发已绑定项目会话 · ${projectRootLabel(tree)}`
+    : tree.rootChatId
+      ? `续发已绑定主线聊窗 · ${tree.rootChatTitle || tree.rootChatId}`
+      : '尚未绑定主线聊窗：确认发送时会自动新建并绑定'
+  left.append(field(doc, '发给哪个主线窗口', bot), el(doc, 'p', 'mv-muted', targetHint))
+
+  if (!project && !tree.rootChatId) {
+    host.api('/api/bots').then((result) => {
+      if (!active) return
+      const known = new Set([...bot.options].map((option) => option.value))
+      for (const item of result.bots || []) if (!known.has(item.name)) bot.append(new Option(item.name, item.name))
+      schedulePreview()
+    }).catch((error) => { if (active) message.textContent = error.message })
+  }
+
+  const hasBody = Boolean(tree.mainPlan?.body?.trim())
+  const plan = check(doc, '附带主线方案正文', hasBody)
+  plan.input.disabled = !hasBody
+  const conclusions = check(doc, '附带分支定论', true)
+  const pointers = check(doc, '附带参考聊窗链接（最多 8 个）', true)
   const auto = check(doc, '附带原自动汇总结论', false)
-  const nodes = treeSelection(doc, tree, 'conclusions', schedulePreview)
-  const chats = treeSelection(doc, tree, 'chats', schedulePreview)
-  const external = externalSelection(doc, tree, host, schedulePreview)
-  const instruction = el(doc, 'textarea', 'mv-textarea'); instruction.rows = 3; instruction.setAttribute('aria-label', '本次执行指令'); instruction.placeholder = '例如：按方案完成第一阶段改动，运行测试后汇报。'
-  const message = el(doc, 'div', 'mv-plan-message'); message.setAttribute('role', 'status')
+
+  const nodes = treeSelection(doc, tree, 'conclusions', () => { syncExecCounts(); schedulePreview() })
+  const chats = treeSelection(doc, tree, 'chats', () => { syncExecCounts(); schedulePreview() })
+  const external = externalSelection(doc, tree, host, () => { syncExecCounts(); schedulePreview() }, '+ 顺手附带树外其他聊窗')
+
+  const nodesToolbar = el(doc, 'div', 'mv-plan-exec-bar')
+  const pickDecidedBtn = button(doc, '✨ 一键只选已定案精华', () => {
+    for (const entry of nodes.entries) entry.selected.checked = entry.node.status === 'decided'
+    conclusions.input.checked = true
+    syncExecCounts()
+    schedulePreview()
+  }, false, 'mv-btn-xs')
+  const clearNodesBtn = button(doc, '清空', () => {
+    nodes.clear()
+    syncExecCounts()
+    schedulePreview()
+  }, false, 'mv-btn-xs')
+  const nodesCountSpan = el(doc, 'span', 'mv-plan-sel-count', '已选 0 个')
+  nodesToolbar.append(pickDecidedBtn, clearNodesBtn, nodesCountSpan)
+
+  const syncExecCounts = () => {
+    const count = nodes.count()
+    nodesCountSpan.textContent = `已选 ${count} 个`
+    clearNodesBtn.disabled = count === 0
+  }
+  syncExecCounts()
+
+  const instruction = el(doc, 'textarea', 'mv-textarea')
+  instruction.rows = 3
+  instruction.setAttribute('aria-label', '本次执行指令')
+  instruction.placeholder = '例如：按方案完成第一阶段改动，跑完测试后汇报结果。'
+
+  const message = el(doc, 'div', 'mv-plan-message')
+  message.setAttribute('role', 'status')
   const preview = el(doc, 'pre', 'mv-preview-box mv-plan-execution-preview')
   const stats = el(doc, 'span', 'mv-muted')
-  left.append(plan.label, conclusions.label, button(doc, '✨ 一键只选已定案精华', () => { for (const entry of nodes.entries) entry.selected.checked = entry.node.status === 'decided'; conclusions.input.checked = true; schedulePreview() }), nodes.wrap, pointers.label, chats.wrap, external.wrap, auto.label, field(doc, '本次执行指令', instruction))
-  right.append(el(doc, 'strong', '', '完整发送正文'), stats, preview, message)
+
+  left.append(
+    plan.label,
+    conclusions.label,
+    nodesToolbar,
+    nodes.wrap,
+    pointers.label,
+    chats.wrap,
+    external.wrap,
+    auto.label,
+    field(doc, '本次执行指令', instruction)
+  )
+  right.append(el(doc, 'strong', '', '发给主线的完整内容'), stats, preview, message)
   wrap.append(left, right)
-  const back = button(doc, '← 返回编辑方案', () => { if (!sending) sent ? host.closeModal() : openMainPlanEditor(host.getTree(tree.id) || tree, host) })
+
+  const back = button(doc, '← 返回编辑方案', () => {
+    if (!sending) sent ? host.closeModal() : openMainPlanEditor(host.getTree(tree.id) || tree, host)
+  })
   const send = button(doc, '确认发回主线执行', async () => {
     if (sending) return
     if (sent) {
-      try { await host.api('/api/chats/open', { body: { botName: tree.rootBotName, chatId: tree.rootChatId, treeId: tree.id, nodeId: tree.rootId, sessionKind: isProjectRoot(tree) ? 'project' : 'bot' } }) }
-      catch (error) { if (active) message.textContent = `打开主线原窗失败：${error.message}` }
+      try {
+        await host.api('/api/chats/open', {
+          body: { botName: tree.rootBotName, chatId: tree.rootChatId, treeId: tree.id, nodeId: tree.rootId, sessionKind: isProjectRoot(tree) ? 'project' : 'bot' }
+        })
+      } catch (error) {
+        if (active) message.textContent = `打开主线原窗失败：${error.message}`
+      }
       return
     }
     if (!previewBody) return
@@ -331,31 +856,77 @@ export function openMainExecutionModal(tree, host) {
     try {
       const result = await host.api('/api/main-plan/execution/send', { body: payload, retry: false })
       host.applyState(result.state); tree = result.tree; sent = true; external.dispose()
-      if (active) { message.textContent = '已成功发回主线执行，并保存执行记录。'; send.textContent = '↗ 打开主线原窗'; back.textContent = '完成'; for (const element of left.querySelectorAll('input, select, textarea, button')) element.disabled = true }
-    } catch (error) { if (active) message.textContent = error.message }
-    finally {
+      if (active) {
+        message.textContent = '已发回主线执行，并记录本次发回历史。'
+        send.textContent = '↗ 打开主线原窗'
+        back.textContent = '完成'
+        for (const element of left.querySelectorAll('input, select, textarea, button')) element.disabled = true
+      }
+    } catch (error) {
+      if (active) message.textContent = error.message
+    } finally {
       sending = false
       if (!sent) controls.forEach((element, index) => { element.disabled = disabledBefore[index] })
       if (active) { send.disabled = false; back.disabled = false }
     }
   }, true)
-  function input() { return { treeId: tree.id, targetBotName: bot.value, expectedRevision: tree.mainPlan?.revision || 0, includePlan: plan.input.checked, nodeIds: conclusions.input.checked ? nodes.ids() : [], chatNodeIds: pointers.input.checked ? chats.ids() : [], externalChats: pointers.input.checked ? external.refs() : [], includeAutoConclusion: auto.input.checked, instruction: instruction.value } }
+
+  function input() {
+    return {
+      treeId: tree.id,
+      targetBotName: bot.value,
+      expectedRevision: tree.mainPlan?.revision || 0,
+      includePlan: plan.input.checked,
+      nodeIds: conclusions.input.checked ? nodes.ids() : [],
+      chatNodeIds: pointers.input.checked ? chats.ids() : [],
+      externalChats: pointers.input.checked ? external.refs() : [],
+      includeAutoConclusion: auto.input.checked,
+      instruction: instruction.value
+    }
+  }
   function schedulePreview() {
     if (!active || sent || sending) return
     clearTimeout(timer); previewBody = ''; send.disabled = true
     const seq = ++previewSeq
+    const payload = input()
+    const hasAnyContent = Boolean(
+      (payload.includePlan && hasBody) ||
+      payload.nodeIds.length ||
+      payload.chatNodeIds.length ||
+      payload.externalChats.length ||
+      (payload.includeAutoConclusion && tree.nodes[tree.rootId]?.conclusion?.trim()) ||
+      payload.instruction.trim()
+    )
+    if (!hasAnyContent) {
+      stats.textContent = '尚未勾选发送素材'
+      preview.textContent = '请在左侧勾选分支定论（可点「✨ 一键只选已定案精华」）、附带聊窗或填写本次执行指令，这里会实时展示完整发送内容。'
+      message.textContent = ''
+      return
+    }
     timer = setTimeout(async () => {
       try {
-        const result = await host.api('/api/main-plan/execution/preview', { body: input() })
+        const result = await host.api('/api/main-plan/execution/preview', { body: payload })
         if (!active || seq !== previewSeq) return
-        previewBody = result.body; preview.textContent = result.body
-        stats.textContent = `${result.stats.chars.toLocaleString()} 字符 · ${result.stats.nodes} 个定论 · ${result.stats.chats} 个会话 · 方案 ${result.stats.planChars} 字符`
-        message.textContent = result.omittedChatCount ? `超过 8 个会话，已忽略 ${result.omittedChatCount} 个；可减少选材。` : ''
+        previewBody = result.body
+        preview.textContent = result.body
+        stats.textContent = `${result.stats.chars.toLocaleString()} 字 · ${result.stats.nodes} 条定论 · ${result.stats.chats} 个聊窗 · 方案 ${result.stats.planChars.toLocaleString()} 字`
+        message.textContent = result.omittedChatCount ? `超过 8 个参考聊窗，已自动忽略多出的 ${result.omittedChatCount} 个。` : ''
         send.disabled = result.sessionKind === 'project' ? !result.chatId : !result.botName
-      } catch (error) { if (active && seq === previewSeq) { preview.textContent = ''; message.textContent = error.message } }
+      } catch (error) {
+        if (active && seq === previewSeq) {
+          preview.textContent = ''
+          message.textContent = error.message
+        }
+      }
     }, 180)
   }
-  for (const control of [bot, plan.input, conclusions.input, pointers.input, auto.input, instruction]) control.addEventListener('input', schedulePreview)
-  setupModal(host, '选材发回主线执行', wrap, [back, send], () => { active = false; clearTimeout(timer); previewSeq++; external.dispose() })
+
+  for (const control of [bot, plan.input, conclusions.input, pointers.input, auto.input, instruction]) {
+    control.addEventListener('input', schedulePreview)
+    if (control.type === 'checkbox') control.addEventListener('change', schedulePreview)
+  }
+  setupModal(host, '选材发回主线执行', wrap, [back, send], () => {
+    active = false; clearTimeout(timer); previewSeq++; external.dispose()
+  })
   schedulePreview()
 }
