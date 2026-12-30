@@ -575,7 +575,7 @@ export function registerWorkerHandlers(
               { distillMeta: settledMeta },
               now
             )
-            await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+            await persistStateUnlocked(nextTrees, latestState.prefs, { skipCascadeDiff: true })
             return
           }
           // AI unavailable/timed out while node already has hand-edited content: NEVER overwrite old conclusion
