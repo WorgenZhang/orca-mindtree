@@ -105,7 +105,7 @@
               <div class="mv-empty-mark" aria-hidden="true">🌿</div>
               <h1 class="mv-empty-title">把复杂方案拆成清晰决策脉络</h1>
               <p class="mv-empty-desc">
-                绑定主线 Bot 聊窗，把议题拆成「问明白 / 定方案 / 改功能」独立子聊窗并行推进，随时一键跳回原聊窗，锁定定论后再统一合回主线。
+                绑定主线 Bot 聊窗或已有项目会话，把议题拆成「问明白 / 定方案 / 改功能」独立分叉并行推进，随时一键定位原会话，锁定定论后再统一合回主干。
               </p>
               <div class="mv-empty-actions">
                 <button id="btn-empty-new" class="mv-btn mv-btn-primary mv-btn-lg" type="button">
@@ -127,8 +127,14 @@
               </div>
             </div>
 
-            <!-- Floating Top-Left Merge Ribbon -->
-            <div id="merge-ribbon" class="mv-float-pill mv-merge-ribbon" hidden></div>
+            <!-- Floating Top-Left Merge Trigger / History Ribbon -->
+            <button
+              id="merge-ribbon"
+              class="mv-float-pill mv-merge-ribbon"
+              type="button"
+              hidden
+              title="预览已锁定定案并合回主干会话"
+            ></button>
 
             <!-- Floating Top-Right Live Sync Indicator -->
             <div id="sync-pill" class="mv-float-pill mv-sync-pill" title="与 Orca 右侧插件栏实时双向同步">
@@ -157,6 +163,12 @@
 
           <!-- Wide Compact Outline Tree View -->
           <section id="outline-view" class="mv-outline-wrap" hidden>
+            <div id="outline-merge-bar" class="mv-outline-merge-bar" hidden>
+              <span id="outline-merge-meta" class="mv-muted"></span>
+              <button id="btn-outline-merge-trunk" class="mv-btn mv-btn-merge-trunk mv-btn-sm" type="button">
+                📦 合回主干
+              </button>
+            </div>
             <div id="outline-list" class="mv-outline-list"></div>
           </section>
         </main>
@@ -226,8 +238,14 @@
                 <button id="btn-insp-jump" class="mv-btn mv-btn-accent mv-btn-sm" type="button" hidden>
                   ↗ 进入原聊窗
                 </button>
+                <button id="btn-insp-rebind" class="mv-btn mv-btn-subtle mv-btn-sm" type="button" hidden>
+                  🔄 重绑会话
+                </button>
                 <button id="btn-insp-dispatch" class="mv-btn mv-btn-primary mv-btn-sm" type="button" hidden>
-                  🚀 派给 Bot
+                  🚀 派发任务
+                </button>
+                <button id="btn-insp-merge-trunk" class="mv-btn mv-btn-merge-trunk mv-btn-sm" type="button" hidden>
+                  📦 合回主干
                 </button>
               </div>
             </div>

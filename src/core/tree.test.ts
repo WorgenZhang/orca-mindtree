@@ -39,13 +39,19 @@ import {
 } from './tree.ts'
 import {
   BRANCH_ROLE_ORDER,
+  formatProjectSessionLocation,
+  getNodeSessionKind,
+  getNodeTargetLabel,
   getRoleMeta,
+  getTreeRootSessionKind,
+  isNodeBoundToSession,
   normalizeBranchRole,
   normalizeNodeRole,
   ROLE_META,
   STATUS_META,
   type MindNode,
-  type MindTree
+  type MindTree,
+  type ProjectSessionSnapshot
 } from './types.ts'
 
 describe('MindTree 核心树模型与布局', () => {
@@ -1978,6 +1984,232 @@ describe('MindTree 核心树模型与布局', () => {
     assert.equal(capTree.nodes['n_leaf'].dispatchCount, 22)
     assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.length, 15)
     assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.[14].instruction, '第22轮追加')
+  })
+
+  test('Issue #4 双轨数据模型：旧版 v1 Bot 树 100% 向后兼容、项目会话建树与子节点不误继承 chatId/空 botName、searchTrees 与 getSyncableNodes 适配', () => {
+    // 1. Legacy v1 Bot tree without sessionKind/rootSessionKind defaults cleanly to 'bot'
+    const legacyBotTree = createTree({
+      title: '旧版 Bot 主线',
+      rootBotName: '技术主管',
+      rootChatId: '11111111-1111-4111-8111-111111111111',
+      now: 1_000
+    })
+    assert.equal(legacyBotTree.rootSessionKind, undefined)
+    assert.equal(getTreeRootSessionKind(legacyBotTree), 'bot')
+    assert.equal(getNodeSessionKind(legacyBotTree.nodes[legacyBotTree.rootId], legacyBotTree), 'bot')
+    assert.equal(isNodeBoundToSession(legacyBotTree.nodes[legacyBotTree.rootId], legacyBotTree), true)
+    assert.equal(
+      getNodeTargetLabel(legacyBotTree.nodes[legacyBotTree.rootId], legacyBotTree, { withIcon: true }),
+      '🤖 技术主管'
+    )
+
+    // 2. Project-session rooted tree leaves rootBotName empty and sets explicit project fields
+    const projRef = {
+      worktreeId: 'repo-1::/Users/dev/orca-mindtree/feat-project-session',
+      worktreeSelector: 'id:repo-1::/Users/dev/orca-mindtree/feat-project-session',
+      repoName: 'orca-mindtree',
+      workspaceName: 'feat-project-session',
+      agentType: 'claude',
+      surface: 'chat' as const,
+      hostId: 'local'
+    }
+    let projTree = createTree({
+      title: 'Issue #4 项目会话支持',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: projRef,
+      rootChatId: '22222222-2222-4222-8222-222222222222',
+      rootChatTitle: '开发落地：Issue #4',
+      now: 2_000
+    })
+    const rootNode = projTree.nodes[projTree.rootId]
+    assert.equal(projTree.rootBotName, '')
+    assert.equal(projTree.rootSessionKind, 'project')
+    assert.equal(rootNode.botName, undefined)
+    assert.equal(getNodeSessionKind(rootNode, projTree), 'project')
+    assert.equal(isNodeBoundToSession(rootNode, projTree), true)
+    assert.equal(formatProjectSessionLocation(projRef), 'orca-mindtree/feat-project-session')
+    assert.equal(getNodeTargetLabel(rootNode, projTree), 'orca-mindtree/feat-project-session')
+    assert.equal(
+      getNodeTargetLabel(rootNode, projTree, { withIcon: true, withAgent: true }),
+      '💻 orca-mindtree/feat-project-session（claude）'
+    )
+
+    // 3. Adding a child under a project-session parent MUST NOT inherit chatId, sessionKind, projectSession, or empty botName
+    const childAdded = addChildNode(projTree, projTree.rootId, {
+      id: 'n_proj_child',
+      role: 'implement',
+      title: '落地后端状态机',
+      now: 2_500
+    })
+    projTree = childAdded.tree
+    const child = projTree.nodes['n_proj_child']
+    assert.equal(child.chatId, undefined)
+    assert.equal(child.botName, undefined)
+    assert.equal(child.sessionKind, undefined)
+    assert.equal(child.projectSession, undefined)
+    assert.equal(isNodeBoundToSession(child, projTree), false)
+
+    // 4. Dispatching child to an existing project session makes it syncable without botName
+    projTree = markNodeDispatched(projTree, 'n_proj_child', {
+      sessionKind: 'project',
+      projectSession: {
+        worktreeId: 'repo-2::/Users/dev/matebridge/main',
+        repoName: 'matebridge',
+        workspaceName: 'main',
+        agentType: 'codex',
+        surface: 'terminal',
+        terminalHandle: 'term_abc123'
+      },
+      chatId: '33333333-3333-4333-8333-333333333333',
+      chatTitle: 'Matebridge 终端会话',
+      dispatchedAt: 3_000,
+      dispatchBaselineVersion: 'v1:2800:4:deadbeef00000000'
+    })
+    const dispatchedChild = projTree.nodes['n_proj_child']
+    assert.equal(dispatchedChild.sessionKind, 'project')
+    assert.equal(dispatchedChild.botName, undefined)
+    assert.equal(isNodeBoundToSession(dispatchedChild, projTree), true)
+    assert.deepEqual(
+      getSyncableNodes(projTree).map((n) => n.id),
+      ['n_proj_child']
+    )
+
+    // 5. searchTrees matches repoName / workspaceName / agentType across root & child project sessions
+    assert.equal(searchTrees([legacyBotTree, projTree], 'orca-mindtree').length, 1)
+    assert.equal(searchTrees([legacyBotTree, projTree], 'feat-project-session')[0].tree.id, projTree.id)
+    assert.equal(searchTrees([legacyBotTree, projTree], 'codex')[0].tree.id, projTree.id)
+    assert.equal(searchTrees([legacyBotTree, projTree], 'matebridge')[0].tree.id, projTree.id)
+  })
+
+  test('Issue #4 applyChatStatusRefresh 项目会话分支：忽略 Bot 排队信号、基线门控防旧回复秒完结、working/子Worker 保持 chatting、blocked/waiting 标等待人工确认且产生 distillCandidates', () => {
+    let tree = createTree({
+      title: '项目会话状态机测试',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: {
+        worktreeId: 'repo-1::/proj',
+        repoName: 'my-repo',
+        workspaceName: 'main'
+      },
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 1_000
+    })
+    tree = addChildNode(tree, tree.rootId, {
+      id: 'n_proj',
+      role: 'implement',
+      title: '重构同步逻辑',
+      now: 1_100
+    }).tree
+
+    const sessionId = '55555555-5555-4555-8555-555555555555'
+    const oldReply = '这是派发前已经存在的旧回复'
+    const preBaseline = computeChatSourceVersion({ lastActivityAt: 5_000, lastSaid: oldReply })
+
+    tree = markNodeDispatched(tree, 'n_proj', {
+      sessionKind: 'project',
+      projectSession: {
+        worktreeId: 'repo-1::/proj-sub',
+        repoName: 'my-repo',
+        workspaceName: 'feat-sync',
+        agentType: 'claude',
+        surface: 'chat'
+      },
+      chatId: sessionId,
+      chatTitle: '已有项目会话',
+      dispatchedAt: 10_000,
+      dispatchBaselineVersion: preBaseline
+    })
+
+    // Bot-exclusive automation queue signals must be ignored for project nodes
+    const fakeBotQueueSignals = {
+      automations: [
+        {
+          id: 'auto-1',
+          name: 'Bot 专属接力',
+          enabled: true,
+          onceBy: 99_999,
+          chatId: sessionId
+        }
+      ]
+    }
+
+    // 1. Pre-dispatch old `done` snapshot matches dispatchBaselineVersion -> MUST stay `chatting`
+    const oldSnap: Record<string, ProjectSessionSnapshot> = {
+      [sessionId]: {
+        sessionId,
+        state: 'done',
+        lastSaid: oldReply,
+        updatedAt: 5_000,
+        worktreeId: 'repo-1::/proj-sub',
+        repoName: 'my-repo',
+        workspaceName: 'feat-sync'
+      }
+    }
+    const r1 = applyChatStatusRefresh(tree, {}, 10_500, {}, fakeBotQueueSignals, oldSnap)
+    assert.equal(r1.tree.nodes['n_proj'].status, 'chatting')
+    assert.equal(r1.waitingNodeIds.length, 0)
+    assert.equal(r1.distillCandidates.length, 0)
+
+    // 2. Agent working OR active child worker -> stays `chatting`, never flips `queued`
+    const workingSnap: Record<string, ProjectSessionSnapshot> = {
+      [sessionId]: {
+        sessionId,
+        state: 'done',
+        lastSaid: '正在调度子 Worker…',
+        updatedAt: 11_000,
+        hasActiveChildWorker: true
+      }
+    }
+    const r2 = applyChatStatusRefresh(r1.tree, {}, 11_200, {}, fakeBotQueueSignals, workingSnap)
+    assert.equal(r2.tree.nodes['n_proj'].status, 'chatting')
+    assert.equal(r2.queuedNodeIds.length, 0)
+
+    // 3. Agent enters `blocked` with fresh reply -> flips `waiting`, sets `projectNeedsInput: true`, emits distillCandidates
+    const blockedSnap: Record<string, ProjectSessionSnapshot> = {
+      [sessionId]: {
+        sessionId,
+        state: 'blocked',
+        lastSaid: '需要你确认是否执行数据库迁移脚本？',
+        updatedAt: 12_000,
+        terminalHandle: 'term_live_9'
+      }
+    }
+    const r3 = applyChatStatusRefresh(r2.tree, {}, 12_200, {}, fakeBotQueueSignals, blockedSnap)
+    assert.equal(r3.tree.nodes['n_proj'].status, 'waiting')
+    assert.equal(r3.tree.nodes['n_proj'].projectNeedsInput, true)
+    assert.equal(r3.tree.nodes['n_proj'].projectSession?.terminalHandle, 'term_live_9')
+    assert.deepEqual(r3.waitingNodeIds, ['n_proj'])
+    assert.ok(r3.distillCandidates.some((c) => c.nodeId === 'n_proj'))
+    assert.ok(estimateNodeHeight(r3.tree.nodes['n_proj']) >= 140)
+
+    // 4. User approves -> agent resumes `working` -> flips back to `chatting` and clears `projectNeedsInput`
+    const resumedSnap: Record<string, ProjectSessionSnapshot> = {
+      [sessionId]: {
+        sessionId,
+        state: 'working',
+        lastSaid: '需要你确认是否执行数据库迁移脚本？',
+        updatedAt: 13_000
+      }
+    }
+    const r4 = applyChatStatusRefresh(r3.tree, {}, 13_200, {}, fakeBotQueueSignals, resumedSnap)
+    assert.equal(r4.tree.nodes['n_proj'].status, 'chatting')
+    assert.equal(r4.tree.nodes['n_proj'].projectNeedsInput, undefined)
+    assert.deepEqual(r4.chattingNodeIds, ['n_proj'])
+
+    // 5. Agent completes (`done`) with new reply -> flips `waiting`, `projectNeedsInput` stays cleared, queues distill
+    const doneSnap: Record<string, ProjectSessionSnapshot> = {
+      [sessionId]: {
+        sessionId,
+        state: 'done',
+        lastSaid: '已完成迁移脚本执行与全部单测验证。',
+        updatedAt: 15_000
+      }
+    }
+    const r5 = applyChatStatusRefresh(r4.tree, {}, 15_200, {}, fakeBotQueueSignals, doneSnap)
+    assert.equal(r5.tree.nodes['n_proj'].status, 'waiting')
+    assert.equal(r5.tree.nodes['n_proj'].projectNeedsInput, undefined)
+    assert.ok(r5.distillCandidates.some((c) => c.nodeId === 'n_proj'))
   })
 
   test('applyChatStatusRefresh 在节点重新进入 chatting/queued 时自动清除残留的自动提炼 error 标志', () => {

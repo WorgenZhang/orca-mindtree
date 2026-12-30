@@ -2292,6 +2292,210 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
     }
   })
 
+  test('Issue #4 HTTP 路由全覆盖：GET /api/project-sessions、项目根建树、重绑会话、项目节点定案严格跳过关窗、分层打开与合回主干 UI 入口', async () => {
+    const closeCalls: Array<{ botName: string; chatId: string }> = []
+    const openCalls: Array<{ botName: string; chatId: string; sessionKind?: string }> = []
+    const dispatchTargets: unknown[] = []
+    const { backend } = createInMemoryBackend([])
+
+    backend.listProjectSessions = async () => [
+      {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        title: '主线项目会话',
+        state: 'done',
+        surface: 'chat',
+        agentType: 'claude',
+        worktreeId: 'repo-1::/ws/orca-mindtree/main',
+        worktreeSelector: 'id:repo-1::/ws/orca-mindtree/main',
+        repoName: 'orca-mindtree',
+        workspaceName: 'main',
+        isChildWorker: false,
+        updatedAt: 5_000
+      }
+    ]
+    backend.openChat = async (botName, chatId, _focus, ctx) => {
+      openCalls.push({ botName, chatId, sessionKind: ctx?.sessionKind })
+      return {
+        chatId,
+        mode: 'workspace_only',
+        title: '主线项目会话',
+        workspaceName: 'orca-mindtree/main'
+      }
+    }
+    backend.closeChat = async (botName, chatId) => {
+      closeCalls.push({ botName, chatId })
+      return { closed: true }
+    }
+    backend.dispatchNodes = async (treeId, nodeIds, targetBotName, _refs, opts) => {
+      dispatchTargets.push(opts?.target ?? targetBotName)
+      const st = await backend.loadState()
+      const t = st.trees.find((item) => item.id === treeId)!
+      return {
+        tree: t,
+        results: nodeIds.map((id) => ({
+          nodeId: id,
+          ok: true,
+          botName: '',
+          sessionKind: 'project' as const,
+          chatId: '22222222-2222-4222-8222-222222222222'
+        }))
+      }
+    }
+
+    const server = await startMainViewServer(backend)
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${server.token}`,
+      Origin: server.baseUrl
+    }
+
+    try {
+      // 1. GET /api/project-sessions
+      const psRes = await fetch(`${server.baseUrl}/api/project-sessions`, {
+        headers: { Authorization: `Bearer ${server.token}` }
+      })
+      assert.equal(psRes.status, 200)
+      const psJson = (await psRes.json()) as { ok: boolean; sessions: Array<{ sessionId: string }> }
+      assert.equal(psJson.ok, true)
+      assert.equal(psJson.sessions.length, 1)
+
+      // 2. POST /api/trees/create with rootSessionKind: 'project' (rejects missing rootChatId, accepts valid project root)
+      const badCreate = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: '缺会话ID', rootSessionKind: 'project' })
+      })
+      assert.equal(badCreate.status, 400)
+
+      const okCreate = await fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: '项目脉络测试',
+          rootBotName: '',
+          rootSessionKind: 'project',
+          rootChatId: '11111111-1111-4111-8111-111111111111',
+          rootChatTitle: '主线项目会话',
+          rootProjectSession: {
+            worktreeId: 'repo-1::/ws/orca-mindtree/main',
+            repoName: 'orca-mindtree',
+            workspaceName: 'main',
+            agentType: 'claude',
+            surface: 'chat'
+          }
+        })
+      })
+      assert.equal(okCreate.status, 200)
+      const createdJson = (await okCreate.json()) as { ok: boolean; tree: MindTree }
+      const treeId = createdJson.tree.id
+      assert.equal(createdJson.tree.rootSessionKind, 'project')
+      assert.equal(createdJson.tree.rootBotName, '')
+
+      // 3. Add a child and rebind it to a project session -> decide with closeChildChat: true MUST skip closeChat!
+      const addRes = await fetch(`${server.baseUrl}/api/nodes/add`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          parentId: createdJson.tree.rootId,
+          role: 'implement',
+          title: '项目分叉子任务'
+        })
+      })
+      assert.equal(addRes.status, 200)
+      const addJson = (await addRes.json()) as { node: { id: string } }
+      const childId = addJson.node.id
+
+      const rebindRes = await fetch(`${server.baseUrl}/api/nodes/rebind-session`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeId: childId,
+          sessionId: '22222222-2222-4222-8222-222222222222',
+          projectSession: {
+            worktreeId: 'repo-2::/ws/matebridge/dev',
+            repoName: 'matebridge',
+            workspaceName: 'dev',
+            agentType: 'codex',
+            surface: 'terminal'
+          },
+          chatTitle: '新绑定终端会话'
+        })
+      })
+      assert.equal(rebindRes.status, 200)
+      const rebindJson = (await rebindRes.json()) as { tree: MindTree }
+      assert.equal(rebindJson.tree.nodes[childId].sessionKind, 'project')
+      assert.equal(rebindJson.tree.nodes[childId].chatId, '22222222-2222-4222-8222-222222222222')
+
+      // 4. Open project session without botName succeeds and returns layered mode
+      const openRes = await fetch(`${server.baseUrl}/api/chats/open`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          botName: '',
+          chatId: '11111111-1111-4111-8111-111111111111',
+          sessionKind: 'project',
+          treeId,
+          nodeId: createdJson.tree.rootId
+        })
+      })
+      assert.equal(openRes.status, 200)
+      const openJson = (await openRes.json()) as { ok: boolean; mode?: string; title?: string }
+      assert.equal(openJson.mode, 'workspace_only')
+      assert.equal(openJson.title, '主线项目会话')
+      assert.equal(openCalls[0].sessionKind, 'project')
+
+      // 5. Decide project node with closeChildChat: true -> MUST NOT call closeChat
+      const decRes = await fetch(`${server.baseUrl}/api/nodes/decide`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeId: childId,
+          conclusion: '项目分叉已验证通过',
+          closeChildChat: true
+        })
+      })
+      assert.equal(decRes.status, 200)
+      assert.equal(closeCalls.length, 0, '项目会话节点定案绝不得触发自动关窗')
+
+      // 6. Dispatch with explicit target: { kind: 'project', ... }
+      const dispRes = await fetch(`${server.baseUrl}/api/dispatch`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId,
+          nodeIds: [childId],
+          targetBotName: '',
+          target: {
+            kind: 'project',
+            sessionId: '33333333-3333-4333-8333-333333333333',
+            projectSession: {
+              worktreeId: 'repo-2::/ws/matebridge/dev',
+              repoName: 'matebridge',
+              workspaceName: 'dev'
+            }
+          }
+        })
+      })
+      assert.equal(dispRes.status, 200)
+      assert.equal(
+        (dispatchTargets[0] as { kind?: string })?.kind,
+        'project'
+      )
+
+      // 7. MainView HTML exposes merge-to-trunk triggers & rebind entry without touching top toolbar
+      const html = await (await fetch(`${server.baseUrl}/mindtree?token=${server.token}`)).text()
+      assert.ok(html.includes('id="btn-insp-merge-trunk"'))
+      assert.ok(html.includes('id="btn-outline-merge-trunk"'))
+      assert.ok(html.includes('id="btn-insp-rebind"'))
+      assert.ok(html.includes('📦 合回主干'))
+    } finally {
+      await server.close()
+    }
+  })
+
   test('POST /api/distill 在手动重试返回同文本时仍清除残留的 distillMeta.status=error', async () => {
     const demo = buildDemoTrees(1000)[0]
     const targetId = 'demo_n_storage'

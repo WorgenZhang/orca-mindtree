@@ -5,6 +5,10 @@ import {
 } from './distill.ts'
 import { getAncestors, getDepthFirstNodes } from './tree.ts'
 import {
+  formatProjectSessionLocation,
+  getNodeSessionKind,
+  getNodeTargetLabel,
+  getTreeRootSessionKind,
   isValidChatId,
   normalizeChatId,
   normalizeNodeRole,
@@ -12,7 +16,9 @@ import {
   type MergeDraftItem,
   type MindNode,
   type MindTree,
-  type NodeRole
+  type NodeRole,
+  type ProjectSessionRef,
+  type SessionKind
 } from './types.ts'
 
 export interface DispatchPayload {
@@ -24,9 +30,23 @@ export interface DispatchReferenceSession {
   node: MindNode
   chatId: string
   lineagePath: string
+  sessionKind: SessionKind
   botName?: string
+  projectSession?: ProjectSessionRef
   chatClosed: boolean
 }
+
+export type DispatchPromptTarget =
+  | string
+  | {
+      kind: 'bot'
+      botName: string
+    }
+  | {
+      kind: 'project'
+      targetLabel?: string
+      projectSession?: ProjectSessionRef
+    }
 
 export const MAX_DISPATCH_ROOT_BACKGROUND_ITEMS = 4
 export const MAX_DISPATCH_ROOT_BACKGROUND_CHARS = 360
@@ -392,10 +412,10 @@ function getRoleTaskGuidance(
 
 function getExpectedReplyGuidance(
   role: NodeRole,
-  options?: { isSingleOptionFocus?: boolean }
+  options?: { isSingleOptionFocus?: boolean; isProjectTarget?: boolean }
 ): string {
-  const footer =
-    '（本任务由「脉络 · MindTree」插件投递，请在当前聊窗直接回复即可，无需调用 `orca orchestration reply`。）'
+  const surfaceWord = options?.isProjectTarget ? '当前会话' : '当前聊窗'
+  const footer = `（本任务由「脉络 · MindTree」插件投递，请在${surfaceWord}直接回复即可，无需调用 \`orca orchestration reply\`。）`
   if (options?.isSingleOptionFocus && role !== 'implement') {
     if (role === 'explore') {
       return [
@@ -464,16 +484,25 @@ export function resolveDispatchReferenceNodes(
 
     const refAncestors = getAncestors(tree, refNode.id)
     const lineagePath = [...refAncestors.map((a) => a.title), refNode.title].join(' → ')
+    const sessionKind = getNodeSessionKind(refNode, tree)
     const botName =
-      refNode.botName?.trim() ||
-      (refNode.id === tree.rootId ? tree.rootBotName?.trim() : undefined) ||
-      undefined
+      sessionKind === 'bot'
+        ? refNode.botName?.trim() ||
+          (refNode.id === tree.rootId ? tree.rootBotName?.trim() : undefined) ||
+          undefined
+        : undefined
+    const projectSession =
+      sessionKind === 'project'
+        ? (refNode.projectSession ?? (refNode.id === tree.rootId ? tree.rootProjectSession : undefined))
+        : undefined
 
     resolved.push({
       node: refNode,
       chatId: cleanChatId,
       lineagePath,
+      sessionKind,
       ...(botName ? { botName } : {}),
+      ...(projectSession ? { projectSession } : {}),
       chatClosed: Boolean(refNode.chatClosed)
     })
 
@@ -496,7 +525,11 @@ function buildReferenceSessionsSection(
     '如需查证关联分叉的历史讨论细节，请按需执行下方命令深读（仅作事实参考，勿整段照抄历史过程）：'
   ]
   for (const ref of refs) {
-    const statusLabel = ref.chatClosed ? '已关闭' : '打开中'
+    const statusLabel = ref.node.sessionDisconnected
+      ? '已失联'
+      : ref.chatClosed
+        ? '已关闭'
+        : '打开中'
     const hasNewUpdate =
       lastDispatchedAt > 0 &&
       typeof ref.node.lastActivityAt === 'number' &&
@@ -504,6 +537,10 @@ function buildReferenceSessionsSection(
     const metaParts = [`路径：${ref.lineagePath}`]
     if (ref.botName) {
       metaParts.push(`Bot：${ref.botName}`)
+    } else if (ref.sessionKind === 'project' || ref.projectSession) {
+      const loc = formatProjectSessionLocation(ref.projectSession) || '项目会话'
+      const agent = ref.projectSession?.agentType?.trim()
+      metaParts.push(`工作区：${loc}${agent ? `（${agent}）` : ''}`)
     }
     metaParts.push(`会话状态：${statusLabel}`)
     if (hasNewUpdate) {
@@ -516,15 +553,59 @@ function buildReferenceSessionsSection(
   return lines.join('\n')
 }
 
+function buildCollaborationSourceLine(
+  tree: MindTree,
+  root: MindNode | undefined,
+  target?: DispatchPromptTarget
+): string {
+  const rootKind = getTreeRootSessionKind(tree)
+  const rootLabel =
+    rootKind === 'project'
+      ? getNodeTargetLabel(root ?? { id: tree.rootId }, tree, { withAgent: true }) ||
+        tree.rootChatTitle?.trim() ||
+        '主线项目会话'
+      : tree.rootBotName.trim()
+
+  if (!target) return ''
+
+  if (typeof target === 'string' || target.kind === 'bot') {
+    const targetBotName = (typeof target === 'string' ? target : target.botName).trim()
+    if (!targetBotName) return ''
+    if (rootKind === 'project') {
+      return `\n**协作来源**：由主线项目会话（${rootLabel}）派发给 Bot（${targetBotName}）专项推进`
+    }
+    if (targetBotName !== tree.rootBotName) {
+      return `\n**协作来源**：由主线（${tree.rootBotName}）跨 Bot 派发给你（${targetBotName}）专项推进`
+    }
+    return ''
+  }
+
+  const projectLoc =
+    target.targetLabel?.trim() || formatProjectSessionLocation(target.projectSession) || '项目会话'
+  const agentSuffix =
+    target.projectSession?.agentType?.trim() && !projectLoc.includes(target.projectSession.agentType.trim())
+      ? `（${target.projectSession.agentType.trim()}）`
+      : ''
+  const targetDesc = `${projectLoc}${agentSuffix}`
+
+  if (rootKind === 'project') {
+    return `\n**协作来源**：由主线项目会话（${rootLabel}）派发给项目会话（${targetDesc}）专项推进`
+  }
+  if (rootLabel) {
+    return `\n**协作来源**：由主线 Bot（${rootLabel}）派发给项目会话（${targetDesc}）专项推进`
+  }
+  return `\n**协作来源**：由决策脉络派发给项目会话（${targetDesc}）专项推进`
+}
+
 /**
- * Builds the focused lineage context ("前情提要") sent to a newly spawned Bot child chat
+ * Builds the focused lineage context ("前情提要") sent to a target Bot child chat or Project session
  * so the sub-discussion immediately gets root goal + locked ancestor/sibling decisions
  * + optional Scheme-T1 attached reference session IDs.
  */
 export function buildDispatchPayload(
   tree: MindTree,
   nodeId: string,
-  targetBotName?: string,
+  target?: DispatchPromptTarget,
   referenceNodeIds?: readonly string[]
 ): DispatchPayload {
   const node = tree.nodes[nodeId]
@@ -539,6 +620,9 @@ export function buildDispatchPayload(
   const role = normalizeNodeRole(node.role, { isRoot: node.id === tree.rootId })
   const roleInfo = ROLE_META[role]
   const directParent = node.parentId ? tree.nodes[node.parentId] : undefined
+  const isProjectTarget =
+    (typeof target === 'object' && target !== null && target.kind === 'project') ||
+    (!target && getNodeSessionKind(node, tree) === 'project')
 
   // Parallel sibling candidate branches (non-implement) provide comparison context:
   // - For option-split children, include non-implement siblings even under root.
@@ -590,15 +674,14 @@ export function buildDispatchPayload(
 
   const subject = `[脉络·${roleInfo.shortLabel}] ${node.title}`.slice(0, 90)
   const rootBackground = extractDispatchRootBackground(tree, root)
+  const collabLine = buildCollaborationSourceLine(tree, root, target)
 
   const sections: string[] = []
   sections.push(`# 前情提要（来自「脉络 · MindTree」决策树）`)
   sections.push(
     `**🎯 主线目标**：${tree.title}` +
       (rootBackground ? `\n**主线背景**：${rootBackground}` : '') +
-      (targetBotName && targetBotName !== tree.rootBotName
-        ? `\n**协作来源**：由主线（${tree.rootBotName}）跨 Bot 派发给你（${targetBotName}）专项推进`
-        : '')
+      collabLine
   )
 
   if (lockedLines.length > 0) {
@@ -646,7 +729,7 @@ export function buildDispatchPayload(
     sections.push(buildReferenceSessionsSection(referenceSessions))
   }
 
-  sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus }))
+  sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus, isProjectTarget }))
 
   return {
     subject,
@@ -656,6 +739,8 @@ export function buildDispatchPayload(
 
 export interface FollowUpDispatchOptions {
   targetBotName?: string
+  targetKind?: SessionKind
+  targetLabel?: string
   referenceNodeIds?: readonly string[]
   followUpInstruction?: string
   dispatchRound?: number
@@ -663,7 +748,7 @@ export interface FollowUpDispatchOptions {
 
 /**
  * Builds a lightweight incremental follow-up payload for re-dispatching an already-bound node
- * inside its existing Bot chat without re-dumping the full initial "前情提要" background.
+ * inside its existing Bot chat or Project session without re-dumping the full initial background.
  */
 export function buildFollowUpDispatchPayload(
   tree: MindTree,
@@ -679,6 +764,10 @@ export function buildFollowUpDispatchPayload(
   const lockedLines = collectDispatchLockedLines(tree, node, ancestors)
   const role = normalizeNodeRole(node.role, { isRoot: node.id === tree.rootId })
   const roleInfo = ROLE_META[role]
+  const isProjectTarget =
+    options?.targetKind === 'project' ||
+    (options?.targetKind !== 'bot' && getNodeSessionKind(node, tree) === 'project')
+  const surfaceWord = isProjectTarget ? '当前会话' : '当前聊窗'
 
   const prevCount =
     typeof node.dispatchCount === 'number' && node.dispatchCount > 0
@@ -699,7 +788,7 @@ export function buildFollowUpDispatchPayload(
   sections.push(
     [
       `# 🔁 脉络追加派发（第 ${round} 轮 · 继续原会话）`,
-      `基于当前聊窗已有讨论继续推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}），无需重复之前已经讲过的内容。`
+      `基于${surfaceWord}已有讨论继续推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}），无需重复之前已经讲过的内容。`
     ].join('\n')
   )
 
@@ -726,7 +815,7 @@ export function buildFollowUpDispatchPayload(
     [
       '## ✅ 期望回复方式',
       '请直接基于原会话已有上下文输出本轮增量分析、改动与验证结果，最后用 **2～3 句大白话** 总结更新后的核心结论。',
-      '（本任务由「脉络 · MindTree」插件追加投递，请在当前聊窗直接回复即可，无需调用 `orca orchestration reply`。）'
+      `（本任务由「脉络 · MindTree」插件追加投递，请在${surfaceWord}直接回复即可，无需调用 \`orca orchestration reply\`。）`
     ].join('\n')
   )
 
@@ -785,9 +874,10 @@ export function formatMergeSummary(tree: MindTree, selectedNodeIds: readonly str
   }
 
   const mergeIndex = tree.merges.length + 1
+  const mergeSurfaceWord = getTreeRootSessionKind(tree) === 'project' ? '独立分叉会话' : '独立分叉聊窗'
   const lines: string[] = [
     `# 📦 脉络阶段性定案汇总（第 ${mergeIndex} 次合回）`,
-    `围绕主线「**${tree.title}**」，我已通过独立分叉聊窗推进并确认以下结论，请基于这些定论继续推进主线：`
+    `围绕主线「**${tree.title}**」，我已通过${mergeSurfaceWord}推进并确认以下结论，请基于这些定论继续推进主线：`
   ]
 
   if (decisions.length > 0) {

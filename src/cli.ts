@@ -11,6 +11,8 @@ import {
   isValidChatId,
   normalizeChatId,
   ROLE_META,
+  type AgentSessionInspection,
+  type AgentSessionPlace,
   type BotChatInfo,
   type BotInfo,
   type BotItemLinkInfo,
@@ -20,6 +22,9 @@ import {
   type ChatRuntimeState,
   type MindNode,
   type MindTree,
+  type ProjectSessionInfo,
+  type ProjectSessionSnapshot,
+  type ProjectSessionSurface,
   type WaitingBotItemInfo,
   type WorktreeAgentInfo
 } from './core/types.ts'
@@ -47,14 +52,23 @@ export interface ActiveWorktreeInfo {
   worktreeId: string
   selector: string
   displayName?: string
+  repoName?: string
+  branch?: string
   workspaceKind?: string
   botName?: string
+  botHome?: boolean
   hostId?: string
   environmentId?: string
   environmentName?: string
   isActive?: boolean
   isArchived?: boolean
   isPairedServer?: boolean
+}
+
+export interface WorktreeRuntimeSnapshot {
+  worktrees: ActiveWorktreeInfo[]
+  runtimeByChatId: Record<string, ChatRuntimeState>
+  projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
 }
 
 export const PAIRED_SERVER_BROWSER_ERR_RE =
@@ -97,15 +111,25 @@ export function isLocalDesktopWorktree(
 
 export function rankLocalFallbackWorktrees(
   worktrees: readonly ActiveWorktreeInfo[],
-  preferredBotName?: string
+  preferred?: string | { preferredBotName?: string; preferredWorktreeId?: string }
 ): ActiveWorktreeInfo[] {
-  const cleanPreferred = preferredBotName?.trim() || ''
+  const cleanPreferredBot =
+    typeof preferred === 'string'
+      ? preferred.trim()
+      : preferred?.preferredBotName?.trim() || ''
+  const cleanPreferredWorktreeId =
+    typeof preferred === 'object' && preferred !== null
+      ? preferred.preferredWorktreeId?.trim() || ''
+      : ''
   const localOnly = worktrees.filter((w) => !w.isArchived && isLocalDesktopWorktree(w))
   const tierOf = (w: ActiveWorktreeInfo): number => {
+    if (cleanPreferredWorktreeId && w.worktreeId === cleanPreferredWorktreeId) {
+      return 0
+    }
     if (
-      cleanPreferred &&
-      (w.botName === cleanPreferred ||
-        (w.worktreeId.startsWith('folder:') && w.displayName === cleanPreferred))
+      cleanPreferredBot &&
+      (w.botName === cleanPreferredBot ||
+        (w.worktreeId.startsWith('folder:') && w.displayName === cleanPreferredBot))
     ) {
       return 0
     }
@@ -140,6 +164,19 @@ export interface OrcaCli {
   listBots(): Promise<BotInfo[]>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
   listChatRuntimeStates?(): Promise<Record<string, ChatRuntimeState>>
+  listWorktreeRuntimeSnapshot?(): Promise<{
+    runtimeByChatId: Record<string, ChatRuntimeState>
+    projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
+  }>
+  listProjectSessions?(): Promise<ProjectSessionInfo[]>
+  inspectAgentSession?(sessionId: string): Promise<AgentSessionInspection>
+  sendToProjectSession?(
+    sessionId: string,
+    subject: string,
+    body: string,
+    options?: { terminalHandle?: string }
+  ): Promise<{ raw: unknown; recipient: string }>
+  switchTerminal?(terminalHandle: string): Promise<{ navigated: boolean }>
   listAutomations?(): Promise<ChatAutomationInfo[]>
   listWaitingBotItems?(botName: string): Promise<WaitingBotItemInfo[]>
   readChatHistory?(
@@ -589,6 +626,584 @@ export function formatWorktreeSelector(worktreeId: string): string {
   return `id:${clean}`
 }
 
+const NON_TERMINAL_HANDLE_PREFIX_RE = /^(?:orca_session_id:|chat:|bot:|msg_|task_|run_|ctx_|dispatch:|@)/i
+
+function pickValidTerminalHandle(val: unknown, requireTermPrefix = false): string | undefined {
+  if (typeof val !== 'string') return undefined
+  const clean = val.trim()
+  if (!clean || /\s/.test(clean) || NON_TERMINAL_HANDLE_PREFIX_RE.test(clean)) {
+    return undefined
+  }
+  if (requireTermPrefix && !/^term_/i.test(clean)) {
+    return undefined
+  }
+  return clean
+}
+
+/**
+ * Defensively extracts a runtime terminal handle (`term_...`) across all known/candidate
+ * `orca agent list`, `orca agent show`, and `orca worktree ps` JSON shapes.
+ */
+export function extractTerminalHandle(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Record<string, unknown>
+
+  for (const key of ['terminalHandle', 'terminal_handle', 'terminalId', 'terminal_id', 'handle']) {
+    const found = pickValidTerminalHandle(obj[key], false)
+    if (found) return found
+  }
+
+  if (typeof obj.terminal === 'string') {
+    const found = pickValidTerminalHandle(obj.terminal, false)
+    if (found) return found
+  } else if (obj.terminal && typeof obj.terminal === 'object') {
+    const termObj = obj.terminal as Record<string, unknown>
+    for (const key of ['handle', 'terminalHandle', 'terminal_handle', 'terminalId', 'terminal_id', 'id']) {
+      const found = pickValidTerminalHandle(termObj[key], false)
+      if (found) return found
+    }
+  }
+
+  if (obj.pane && typeof obj.pane === 'object') {
+    const paneObj = obj.pane as Record<string, unknown>
+    for (const key of ['terminalHandle', 'terminal_handle', 'handle', 'terminalId']) {
+      const found = pickValidTerminalHandle(paneObj[key], false)
+      if (found) return found
+    }
+  }
+
+  for (const key of ['address', 'paneKey']) {
+    const found = pickValidTerminalHandle(obj[key], true)
+    if (found) return found
+  }
+
+  return undefined
+}
+
+function inferProjectSurface(
+  raw: Record<string, unknown>,
+  terminalHandle?: string
+): ProjectSessionSurface {
+  const kind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+  if (kind === 'terminal') return 'terminal'
+  if (terminalHandle) return 'terminal'
+  const paneKey = typeof raw.paneKey === 'string' ? raw.paneKey.trim().toLowerCase() : ''
+  if (paneKey.startsWith('term_') || paneKey.startsWith('terminal')) return 'terminal'
+  return 'chat'
+}
+
+function extractSessionIdFromAgentRecord(raw: Record<string, unknown>): string | undefined {
+  for (const key of ['orcaSessionId', 'orca_session_id', 'sessionId', 'session_id']) {
+    if (isValidChatId(raw[key])) {
+      return normalizeChatId(String(raw[key]))
+    }
+  }
+  const addr = typeof raw.address === 'string' ? raw.address.trim() : ''
+  if (addr.startsWith('orca_session_id:') && isValidChatId(addr)) {
+    return normalizeChatId(addr)
+  }
+  return undefined
+}
+
+function pickNonEmptyString(...values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) {
+      return v.trim()
+    }
+  }
+  return undefined
+}
+
+function pickPositiveTimestamp(...values: unknown[]): number {
+  let best = 0
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > best) {
+      best = v
+    }
+  }
+  return best
+}
+
+export function parseWorktreeRow(row: Record<string, unknown>): ActiveWorktreeInfo | null {
+  if (typeof row.worktreeId !== 'string') return null
+  const worktreeId = row.worktreeId.trim()
+  if (!worktreeId) return null
+
+  const envObj =
+    row.environment && typeof row.environment === 'object'
+      ? (row.environment as Record<string, unknown>)
+      : null
+  const addrObj =
+    row.address && typeof row.address === 'object'
+      ? (row.address as Record<string, unknown>)
+      : null
+
+  const hostId =
+    typeof row.hostId === 'string' && row.hostId.trim() ? row.hostId.trim() : undefined
+  const addressEnvironment =
+    typeof addrObj?.environment === 'string' && addrObj.environment.trim()
+      ? addrObj.environment.trim()
+      : undefined
+  const environmentId =
+    typeof envObj?.id === 'string' && envObj.id.trim() ? envObj.id.trim() : addressEnvironment
+  const environmentName =
+    typeof envObj?.name === 'string' && envObj.name.trim() ? envObj.name.trim() : environmentId
+  const botName = typeof row.bot === 'string' && row.bot.trim() ? row.bot.trim() : undefined
+  const repoName = typeof row.repo === 'string' && row.repo.trim() ? row.repo.trim() : undefined
+  const branch = typeof row.branch === 'string' && row.branch.trim() ? row.branch.trim() : undefined
+
+  return {
+    worktreeId,
+    selector: formatWorktreeSelector(worktreeId),
+    displayName: typeof row.displayName === 'string' ? row.displayName : undefined,
+    ...(repoName ? { repoName } : {}),
+    ...(branch ? { branch } : {}),
+    workspaceKind: typeof row.workspaceKind === 'string' ? row.workspaceKind : undefined,
+    ...(botName ? { botName } : {}),
+    ...(row.botHome === true ? { botHome: true } : {}),
+    ...(hostId ? { hostId } : {}),
+    ...(environmentId ? { environmentId } : {}),
+    ...(environmentName ? { environmentName } : {}),
+    isActive: row.isActive === true,
+    isArchived: row.isArchived === true,
+    isPairedServer: isPairedServerWorktree({ hostId, environmentId, addressEnvironment })
+  }
+}
+
+/**
+ * Parses a single `orca worktree ps --json` response in one pass, producing:
+ * - normalized `worktrees`
+ * - `runtimeByChatId` (including cross-worktree active child worker tracking)
+ * - `projectSnapshotsBySessionId` for all local, non-Bot-Home (`wt.botHome !== true`) workspaces
+ */
+export function parseWorktreePsSnapshot(parsed: unknown): WorktreeRuntimeSnapshot {
+  if (!parsed || typeof parsed !== 'object') {
+    return { worktrees: [], runtimeByChatId: {}, projectSnapshotsBySessionId: {} }
+  }
+  const root = parsed as {
+    result?: { worktrees?: Array<Record<string, unknown>> }
+    worktrees?: Array<Record<string, unknown>>
+  }
+  const rawWorktrees = Array.isArray(root.result?.worktrees)
+    ? root.result!.worktrees
+    : Array.isArray(root.worktrees)
+      ? root.worktrees
+      : []
+
+  const worktrees: ActiveWorktreeInfo[] = []
+  const allAgents: WorktreeAgentInfo[] = []
+  const rawProjectEntries: Array<{
+    wt: ActiveWorktreeInfo
+    raw: Record<string, unknown>
+    sessionId: string
+  }> = []
+
+  for (const row of rawWorktrees) {
+    if (!row || typeof row !== 'object') continue
+    const wt = parseWorktreeRow(row)
+    if (wt) worktrees.push(wt)
+
+    const agents = Array.isArray(row.agents) ? row.agents : []
+    for (const item of agents) {
+      if (!item || typeof item !== 'object') continue
+      const raw = item as Record<string, unknown>
+      const sessionId = extractSessionIdFromAgentRecord(raw) ?? ''
+      const paneKey = typeof raw.paneKey === 'string' ? raw.paneKey.trim() : ''
+      const mainAgentObj =
+        raw.mainAgent && typeof raw.mainAgent === 'object'
+          ? (raw.mainAgent as Record<string, unknown>)
+          : null
+      const activityObj =
+        raw.activity && typeof raw.activity === 'object'
+          ? (raw.activity as Record<string, unknown>)
+          : null
+      const state =
+        pickNonEmptyString(raw.state, mainAgentObj?.state, activityObj?.status) ?? ''
+
+      if (sessionId || paneKey) {
+        allAgents.push({
+          orcaSessionId: sessionId,
+          paneKey,
+          parentPaneKey: typeof raw.parentPaneKey === 'string' ? raw.parentPaneKey : null,
+          state
+        })
+      }
+
+      if (
+        wt &&
+        wt.botHome !== true &&
+        !wt.isPairedServer &&
+        !wt.isArchived &&
+        sessionId
+      ) {
+        rawProjectEntries.push({ wt, raw, sessionId })
+      }
+    }
+  }
+
+  const runtimeByChatId = computeChatRuntimeMap(allAgents)
+  const projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot> = {}
+
+  for (const { wt, raw, sessionId } of rawProjectEntries) {
+    const mainAgentObj =
+      raw.mainAgent && typeof raw.mainAgent === 'object'
+        ? (raw.mainAgent as Record<string, unknown>)
+        : null
+    const activityObj =
+      raw.activity && typeof raw.activity === 'object'
+        ? (raw.activity as Record<string, unknown>)
+        : null
+
+    const terminalHandle = extractTerminalHandle(raw)
+    const surface = inferProjectSurface(raw, terminalHandle)
+    const state =
+      pickNonEmptyString(raw.state, mainAgentObj?.state, activityObj?.status) ?? 'done'
+    const title = pickNonEmptyString(
+      raw.conversationName,
+      raw.title,
+      raw.taskTitle,
+      raw.displayName,
+      activityObj?.title
+    )
+    const lastAsked = pickNonEmptyString(raw.prompt, raw.lastAsked)
+    const lastSaid = pickNonEmptyString(raw.lastAssistantMessage, raw.lastSaid)
+    const updatedAt = pickPositiveTimestamp(
+      raw.updatedAt,
+      activityObj?.sortAt,
+      raw.stateStartedAt,
+      mainAgentObj?.stateStartedAt
+    )
+    const agentType = pickNonEmptyString(raw.agentType, raw.agent)
+    const paneKey = typeof raw.paneKey === 'string' && raw.paneKey.trim() ? raw.paneKey.trim() : undefined
+    const parentPaneKey =
+      typeof raw.parentPaneKey === 'string' && raw.parentPaneKey.trim()
+        ? raw.parentPaneKey.trim()
+        : null
+    const sleeping = raw.sleeping === true || raw.asleep === true || state.toLowerCase() === 'sleeping'
+    const hasActiveChildWorker = Boolean(runtimeByChatId[sessionId]?.hasActiveChildWorker)
+
+    const candidate: ProjectSessionSnapshot = {
+      sessionId,
+      state,
+      surface,
+      ...(agentType ? { agentType } : {}),
+      ...(title ? { title } : {}),
+      ...(lastAsked ? { lastAsked } : {}),
+      ...(lastSaid ? { lastSaid } : {}),
+      updatedAt,
+      worktreeId: wt.worktreeId,
+      worktreeSelector: wt.selector,
+      ...(wt.repoName ? { repoName: wt.repoName } : {}),
+      ...(wt.displayName ? { workspaceName: wt.displayName } : {}),
+      ...(wt.hostId ? { hostId: wt.hostId } : {}),
+      ...(terminalHandle ? { terminalHandle } : {}),
+      ...(paneKey ? { paneKey } : {}),
+      parentPaneKey,
+      hasActiveChildWorker,
+      ...(sleeping ? { sleeping: true } : {})
+    }
+
+    const prev = projectSnapshotsBySessionId[sessionId]
+    if (!prev) {
+      projectSnapshotsBySessionId[sessionId] = candidate
+    } else {
+      const prevActive = isActiveAgentState(prev.state)
+      const candActive = isActiveAgentState(candidate.state)
+      const pickCand =
+        (candActive && !prevActive) ||
+        (candActive === prevActive && Boolean(candidate.terminalHandle) && !prev.terminalHandle) ||
+        (candActive === prevActive && candidate.updatedAt >= prev.updatedAt)
+      const winner = pickCand ? candidate : prev
+      const other = pickCand ? prev : candidate
+      projectSnapshotsBySessionId[sessionId] = {
+        ...other,
+        ...winner,
+        terminalHandle: winner.terminalHandle || other.terminalHandle,
+        hasActiveChildWorker: Boolean(prev.hasActiveChildWorker || candidate.hasActiveChildWorker),
+        parentPaneKey:
+          prev.parentPaneKey === null || candidate.parentPaneKey === null
+            ? null
+            : winner.parentPaneKey
+      }
+    }
+  }
+
+  return { worktrees, runtimeByChatId, projectSnapshotsBySessionId }
+}
+
+/**
+ * Merges `orca agent list --json` and `orca worktree ps --json` into deduplicated local
+ * project sessions (`wt.botHome !== true` && `!isPairedServer`) covering both `chat` and `terminal`
+ * surfaces, annotating `isChildWorker = Boolean(parentPaneKey)` and sorted by `updatedAt` desc.
+ */
+export function parseProjectSessions(
+  agentListParsed: unknown,
+  worktreePsParsed: unknown
+): ProjectSessionInfo[] {
+  const psSnap = parseWorktreePsSnapshot(worktreePsParsed)
+  const worktreeById = new Map<string, ActiveWorktreeInfo>()
+  for (const wt of psSnap.worktrees) {
+    worktreeById.set(wt.worktreeId, wt)
+  }
+
+  const root =
+    agentListParsed && typeof agentListParsed === 'object'
+      ? (agentListParsed as {
+          result?: { agents?: Array<Record<string, unknown>> }
+          agents?: Array<Record<string, unknown>>
+        })
+      : null
+  const rawAgents = Array.isArray(root?.result?.agents)
+    ? root!.result!.agents
+    : Array.isArray(root?.agents)
+      ? root!.agents
+      : []
+
+  const bySessionId = new Map<string, ProjectSessionInfo>()
+
+  const upsert = (entry: ProjectSessionInfo) => {
+    const prev = bySessionId.get(entry.sessionId)
+    if (!prev) {
+      bySessionId.set(entry.sessionId, entry)
+      return
+    }
+    const prevActive = isActiveAgentState(prev.state)
+    const nextActive = isActiveAgentState(entry.state)
+    const preferNext =
+      (nextActive && !prevActive) ||
+      (nextActive === prevActive && Boolean(entry.terminalHandle) && !prev.terminalHandle) ||
+      (nextActive === prevActive && entry.updatedAt >= prev.updatedAt)
+    const winner = preferNext ? entry : prev
+    const other = preferNext ? prev : entry
+    bySessionId.set(entry.sessionId, {
+      ...other,
+      ...winner,
+      terminalHandle: winner.terminalHandle || other.terminalHandle,
+      surface:
+        winner.surface === 'terminal' || other.surface === 'terminal' || Boolean(winner.terminalHandle || other.terminalHandle)
+          ? 'terminal'
+          : 'chat',
+      lastAsked: winner.lastAsked || other.lastAsked,
+      lastSaid: winner.lastSaid || other.lastSaid,
+      isChildWorker: prev.isChildWorker && entry.isChildWorker,
+      parentPaneKey: prev.isChildWorker && entry.isChildWorker ? winner.parentPaneKey : null,
+      updatedAt: Math.max(prev.updatedAt, entry.updatedAt)
+    })
+  }
+
+  for (const item of rawAgents) {
+    if (!item || typeof item !== 'object') continue
+    const raw = item as Record<string, unknown>
+    const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+    if (rawKind && rawKind !== 'chat' && rawKind !== 'terminal') continue
+
+    const sessionId = extractSessionIdFromAgentRecord(raw)
+    if (!sessionId) continue
+
+    const hostId = pickNonEmptyString(raw.hostId, raw.executionHostId)
+    const envId =
+      typeof raw.environmentId === 'string'
+        ? raw.environmentId
+        : raw.environment && typeof raw.environment === 'object'
+          ? pickNonEmptyString((raw.environment as Record<string, unknown>).id)
+          : undefined
+    if (isPairedServerWorktree({ hostId, environmentId: envId })) continue
+
+    const worktreeId = pickNonEmptyString(raw.worktreeId)
+    const psAgent = psSnap.projectSnapshotsBySessionId[sessionId]
+    const resolvedWorktreeId = worktreeId || psAgent?.worktreeId || ''
+    const wt = resolvedWorktreeId ? worktreeById.get(resolvedWorktreeId) : undefined
+
+    if (wt) {
+      if (wt.botHome === true || wt.isPairedServer || wt.isArchived) continue
+    } else if (raw.botHome === true) {
+      continue
+    }
+
+    if (!resolvedWorktreeId) continue
+
+    const terminalHandle = extractTerminalHandle(raw) || psAgent?.terminalHandle
+    const surface = inferProjectSurface(raw, terminalHandle) === 'terminal' || psAgent?.surface === 'terminal'
+      ? 'terminal'
+      : 'chat'
+    const parentPaneKey =
+      typeof raw.parentPaneKey === 'string' && raw.parentPaneKey.trim()
+        ? raw.parentPaneKey.trim()
+        : psAgent?.parentPaneKey ?? null
+    const isChildWorker = Boolean(parentPaneKey)
+    const repoName = pickNonEmptyString(raw.repo, raw.repoName, wt?.repoName, psAgent?.repoName)
+    const workspaceName = pickNonEmptyString(
+      raw.workspace,
+      raw.workspaceName,
+      wt?.displayName,
+      psAgent?.workspaceName
+    )
+    const agentType = pickNonEmptyString(raw.agent, raw.agentType, psAgent?.agentType)
+    const state =
+      pickNonEmptyString(raw.state, raw.mainAgentState, psAgent?.state) ?? 'done'
+    const title =
+      pickNonEmptyString(raw.title, raw.conversationName, psAgent?.title, workspaceName, repoName) ??
+      '未命名项目会话'
+    const lastAsked = pickNonEmptyString(psAgent?.lastAsked, raw.prompt, raw.lastAsked)
+    const lastSaid = pickNonEmptyString(raw.lastAssistantMessage, psAgent?.lastSaid, raw.lastSaid)
+    const updatedAt = pickPositiveTimestamp(raw.updatedAt, psAgent?.updatedAt)
+    const sleeping =
+      raw.sleeping === true ||
+      raw.asleep === true ||
+      psAgent?.sleeping === true ||
+      state.toLowerCase() === 'sleeping'
+    const paneKey = pickNonEmptyString(raw.paneKey, psAgent?.paneKey)
+
+    upsert({
+      sessionId,
+      title,
+      state,
+      surface,
+      ...(agentType ? { agentType } : {}),
+      worktreeId: resolvedWorktreeId,
+      worktreeSelector: formatWorktreeSelector(resolvedWorktreeId),
+      ...(repoName ? { repoName } : {}),
+      ...(workspaceName ? { workspaceName } : {}),
+      ...(hostId || wt?.hostId ? { hostId: hostId || wt?.hostId } : {}),
+      ...(terminalHandle ? { terminalHandle } : {}),
+      ...(paneKey ? { paneKey } : {}),
+      parentPaneKey,
+      isChildWorker,
+      ...(lastAsked ? { lastAsked } : {}),
+      ...(lastSaid ? { lastSaid } : {}),
+      updatedAt,
+      ...(sleeping ? { sleeping: true } : {})
+    })
+  }
+
+  // Also include any valid non-Bot-Home local sessions present in worktree ps that weren't in agent list
+  for (const snap of Object.values(psSnap.projectSnapshotsBySessionId)) {
+    if (bySessionId.has(snap.sessionId) || !snap.worktreeId) continue
+    upsert({
+      sessionId: snap.sessionId,
+      title: snap.title || snap.workspaceName || snap.repoName || '未命名项目会话',
+      state: snap.state || 'done',
+      surface: snap.surface ?? (snap.terminalHandle ? 'terminal' : 'chat'),
+      ...(snap.agentType ? { agentType: snap.agentType } : {}),
+      worktreeId: snap.worktreeId,
+      worktreeSelector: snap.worktreeSelector || formatWorktreeSelector(snap.worktreeId),
+      ...(snap.repoName ? { repoName: snap.repoName } : {}),
+      ...(snap.workspaceName ? { workspaceName: snap.workspaceName } : {}),
+      ...(snap.hostId ? { hostId: snap.hostId } : {}),
+      ...(snap.terminalHandle ? { terminalHandle: snap.terminalHandle } : {}),
+      ...(snap.paneKey ? { paneKey: snap.paneKey } : {}),
+      parentPaneKey: snap.parentPaneKey ?? null,
+      isChildWorker: Boolean(snap.parentPaneKey),
+      ...(snap.lastAsked ? { lastAsked: snap.lastAsked } : {}),
+      ...(snap.lastSaid ? { lastSaid: snap.lastSaid } : {}),
+      updatedAt: snap.updatedAt,
+      ...(snap.sleeping ? { sleeping: true } : {})
+    })
+  }
+
+  return Array.from(bySessionId.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+function parseSingleAgentPlace(raw: Record<string, unknown>): AgentSessionPlace {
+  const terminalHandle = extractTerminalHandle(raw)
+  const rawState = pickNonEmptyString(raw.state, raw.mainAgentState)
+  const sleeping =
+    raw.sleeping === true ||
+    raw.asleep === true ||
+    raw.closed === true ||
+    rawState?.toLowerCase() === 'sleeping' ||
+    rawState?.toLowerCase() === 'closed'
+  return {
+    orcaSessionId: extractSessionIdFromAgentRecord(raw),
+    kind: pickNonEmptyString(raw.kind),
+    agent: pickNonEmptyString(raw.agent, raw.agentType),
+    state: rawState,
+    mainAgentState: pickNonEmptyString(raw.mainAgentState),
+    worktreeId: pickNonEmptyString(raw.worktreeId),
+    workspace: pickNonEmptyString(raw.workspace, raw.workspaceName),
+    repo: pickNonEmptyString(raw.repo, raw.repoName),
+    hostId: pickNonEmptyString(raw.hostId, raw.executionHostId),
+    paneKey: pickNonEmptyString(raw.paneKey),
+    title: pickNonEmptyString(raw.title, raw.conversationName),
+    lastAssistantMessage:
+      typeof raw.lastAssistantMessage === 'string'
+        ? raw.lastAssistantMessage
+        : typeof raw.lastSaid === 'string'
+          ? raw.lastSaid
+          : null,
+    updatedAt: pickPositiveTimestamp(raw.updatedAt) || undefined,
+    ...(terminalHandle ? { terminalHandle } : {}),
+    ...(sleeping ? { sleeping: true } : {})
+  }
+}
+
+export function parseAgentShowOutput(sessionId: string, parsed: unknown): AgentSessionInspection {
+  const cleanId = normalizeChatId(sessionId)
+  if (!parsed || typeof parsed !== 'object') {
+    return { found: false, sessionId: cleanId, places: [], activePlaces: [] }
+  }
+  const root = parsed as Record<string, unknown>
+  if (root.ok === false) {
+    return { found: false, sessionId: cleanId, places: [], activePlaces: [] }
+  }
+  const result =
+    root.result && typeof root.result === 'object' ? (root.result as Record<string, unknown>) : root
+
+  const rawPlaces = Array.isArray(result.places)
+    ? result.places.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+    : result.worktreeId || result.paneKey || extractTerminalHandle(result)
+      ? [result]
+      : []
+
+  const places = rawPlaces.map(parseSingleAgentPlace)
+  const activePlaces = places.filter((p) => p.sleeping !== true)
+
+  const sortedActive = [...activePlaces].sort((a, b) => {
+    const aLiveTerm = a.terminalHandle ? 1 : 0
+    const bLiveTerm = b.terminalHandle ? 1 : 0
+    if (aLiveTerm !== bLiveTerm) return bLiveTerm - aLiveTerm
+    const aWork = isActiveAgentState(a.state) ? 1 : 0
+    const bWork = isActiveAgentState(b.state) ? 1 : 0
+    if (aWork !== bWork) return bWork - aWork
+    return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+  })
+  const primary = sortedActive[0] ?? places[0]
+  const topHandle = extractTerminalHandle(result)
+  const liveHandle =
+    sortedActive.find((p) => Boolean(p.terminalHandle))?.terminalHandle ??
+    (activePlaces.length > 0 ? topHandle : undefined)
+  const rawKind = pickNonEmptyString(result.kind, primary?.kind)?.toLowerCase()
+  const kind: ProjectSessionSurface | undefined =
+    rawKind === 'terminal' || Boolean(liveHandle) || Boolean(primary?.terminalHandle)
+      ? 'terminal'
+      : rawKind === 'chat'
+        ? 'chat'
+        : undefined
+  const sleeping =
+    places.length > 0 && activePlaces.length === 0 && places.some((p) => p.sleeping === true)
+
+  return {
+    found: true,
+    sessionId: extractSessionIdFromAgentRecord(result) ?? cleanId,
+    ...(kind ? { kind } : {}),
+    places,
+    activePlaces,
+    ...(liveHandle ? { terminalHandle: liveHandle } : {}),
+    ...(primary?.state ? { state: primary.state } : {}),
+    ...(primary?.title ? { title: primary.title } : {}),
+    ...(typeof primary?.lastAssistantMessage === 'string' && primary.lastAssistantMessage.trim()
+      ? { lastSaid: primary.lastAssistantMessage.trim() }
+      : {}),
+    ...(primary?.updatedAt ? { updatedAt: primary.updatedAt } : {}),
+    ...(primary?.worktreeId ? { worktreeId: primary.worktreeId } : {}),
+    ...(primary?.repo ? { repoName: primary.repo } : {}),
+    ...(primary?.workspace ? { workspaceName: primary.workspace } : {}),
+    ...(primary?.agent ? { agentType: primary.agent } : {}),
+    ...(primary?.hostId ? { hostId: primary.hostId } : {}),
+    ...(sleeping ? { sleeping: true } : {})
+  }
+}
+
 export { sanitizeChatHistoryMessage }
 
 function parseJsonSafe(stdout: string): unknown {
@@ -887,28 +1502,113 @@ export function createOrcaCli(options?: {
     return chats.sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }
 
-  async function listChatRuntimeStates(): Promise<Record<string, ChatRuntimeState>> {
-    const parsed = (await callOrcaJson(['worktree', 'ps', '--json'])) as {
-      result?: { worktrees?: Array<{ agents?: Array<Record<string, unknown>> }> }
-    } | null
-    const worktrees = parsed?.result?.worktrees ?? []
-    const agents: WorktreeAgentInfo[] = []
-    for (const wt of worktrees) {
-      if (!Array.isArray(wt?.agents)) continue
-      for (const raw of wt.agents) {
-        if (!raw || typeof raw !== 'object') continue
-        const sessionId = typeof raw.orcaSessionId === 'string' ? raw.orcaSessionId.trim() : ''
-        const paneKey = typeof raw.paneKey === 'string' ? raw.paneKey.trim() : ''
-        if (!sessionId && !paneKey) continue
-        agents.push({
-          orcaSessionId: sessionId,
-          paneKey,
-          parentPaneKey: typeof raw.parentPaneKey === 'string' ? raw.parentPaneKey : null,
-          state: typeof raw.state === 'string' ? raw.state : ''
-        })
-      }
+  async function listWorktreeRuntimeSnapshot(): Promise<{
+    runtimeByChatId: Record<string, ChatRuntimeState>
+    projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
+  }> {
+    const parsed = await callOrcaJson(['worktree', 'ps', '--json'])
+    const snap = parseWorktreePsSnapshot(parsed)
+    return {
+      runtimeByChatId: snap.runtimeByChatId,
+      projectSnapshotsBySessionId: snap.projectSnapshotsBySessionId
     }
-    return computeChatRuntimeMap(agents)
+  }
+
+  async function listChatRuntimeStates(): Promise<Record<string, ChatRuntimeState>> {
+    const snap = await listWorktreeRuntimeSnapshot()
+    return snap.runtimeByChatId
+  }
+
+  async function listProjectSessions(): Promise<ProjectSessionInfo[]> {
+    const [agentListParsed, worktreePsParsed] = await Promise.all([
+      callOrcaJson(['agent', 'list', '--json']),
+      callOrcaJson(['worktree', 'ps', '--json'])
+    ])
+    return parseProjectSessions(agentListParsed, worktreePsParsed)
+  }
+
+  const AGENT_UNKNOWN_ERR_RE = /\bagent_unknown\b|\bno agent\b|\bunknown agent\b|\bnot found\b/i
+
+  async function inspectAgentSession(sessionId: string): Promise<AgentSessionInspection> {
+    if (!isValidChatId(sessionId)) {
+      return { found: false, sessionId: String(sessionId ?? '').trim(), places: [], activePlaces: [] }
+    }
+    const cleanId = normalizeChatId(sessionId)
+    try {
+      const parsed = await callOrcaJson([
+        'agent',
+        'show',
+        `orca_session_id:${cleanId}`,
+        '--json'
+      ])
+      return parseAgentShowOutput(cleanId, parsed)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (AGENT_UNKNOWN_ERR_RE.test(msg)) {
+        return { found: false, sessionId: cleanId, places: [], activePlaces: [] }
+      }
+      throw err
+    }
+  }
+
+  async function sendToProjectSession(
+    sessionId: string,
+    subject: string,
+    body: string,
+    opts?: { terminalHandle?: string }
+  ): Promise<{ raw: unknown; recipient: string }> {
+    if (!isValidChatId(sessionId)) {
+      throw new Error(`无效的项目会话 ID（${sessionId}），无法投递消息。`)
+    }
+    const cleanId = normalizeChatId(sessionId)
+    const cleanSubject = sanitizeSubject(subject)
+    const cleanTerminal = pickValidTerminalHandle(opts?.terminalHandle, false)
+    const recipient = cleanTerminal || `orca_session_id:${cleanId}`
+
+    const raw = await withTempBodyFile(body, async (bodyFile) =>
+      callOrcaJson([
+        'orchestration',
+        'send',
+        '--from',
+        senderHandle,
+        '--to',
+        recipient,
+        '--type',
+        'handoff',
+        '--subject',
+        cleanSubject,
+        '--body-file',
+        bodyFile,
+        '--json',
+        '--full'
+      ])
+    )
+    return { raw, recipient }
+  }
+
+  async function switchTerminal(terminalHandle: string): Promise<{ navigated: boolean }> {
+    const cleanHandle = pickValidTerminalHandle(terminalHandle, false)
+    if (!cleanHandle) return { navigated: false }
+    const parsed = (await callOrcaJson([
+      'terminal',
+      'switch',
+      '--terminal',
+      cleanHandle,
+      '--json'
+    ])) as {
+      result?: {
+        focus?: { navigated?: unknown }
+        navigated?: unknown
+      }
+    } | null
+    const focusNavigated = parsed?.result?.focus?.navigated
+    if (typeof focusNavigated === 'boolean') {
+      return { navigated: focusNavigated }
+    }
+    if (typeof parsed?.result?.navigated === 'boolean') {
+      return { navigated: parsed.result.navigated }
+    }
+    return { navigated: true }
   }
 
   async function listAutomations(): Promise<ChatAutomationInfo[]> {
@@ -1261,47 +1961,6 @@ export function createOrcaCli(options?: {
     }
   }
 
-  function parseWorktreeRow(row: Record<string, unknown>): ActiveWorktreeInfo | null {
-    if (typeof row.worktreeId !== 'string') return null
-    const worktreeId = row.worktreeId.trim()
-    if (!worktreeId) return null
-
-    const envObj =
-      row.environment && typeof row.environment === 'object'
-        ? (row.environment as Record<string, unknown>)
-        : null
-    const addrObj =
-      row.address && typeof row.address === 'object'
-        ? (row.address as Record<string, unknown>)
-        : null
-
-    const hostId =
-      typeof row.hostId === 'string' && row.hostId.trim() ? row.hostId.trim() : undefined
-    const addressEnvironment =
-      typeof addrObj?.environment === 'string' && addrObj.environment.trim()
-        ? addrObj.environment.trim()
-        : undefined
-    const environmentId =
-      typeof envObj?.id === 'string' && envObj.id.trim() ? envObj.id.trim() : addressEnvironment
-    const environmentName =
-      typeof envObj?.name === 'string' && envObj.name.trim() ? envObj.name.trim() : environmentId
-    const botName = typeof row.bot === 'string' && row.bot.trim() ? row.bot.trim() : undefined
-
-    return {
-      worktreeId,
-      selector: formatWorktreeSelector(worktreeId),
-      displayName: typeof row.displayName === 'string' ? row.displayName : undefined,
-      workspaceKind: typeof row.workspaceKind === 'string' ? row.workspaceKind : undefined,
-      ...(botName ? { botName } : {}),
-      ...(hostId ? { hostId } : {}),
-      ...(environmentId ? { environmentId } : {}),
-      ...(environmentName ? { environmentName } : {}),
-      isActive: row.isActive === true,
-      isArchived: row.isArchived === true,
-      isPairedServer: isPairedServerWorktree({ hostId, environmentId, addressEnvironment })
-    }
-  }
-
   async function listWorktrees(options?: { environment?: string }): Promise<ActiveWorktreeInfo[]> {
     try {
       const args = ['worktree', 'ps']
@@ -1508,6 +2167,11 @@ export function createOrcaCli(options?: {
     listBots,
     listChats,
     listChatRuntimeStates,
+    listWorktreeRuntimeSnapshot,
+    listProjectSessions,
+    inspectAgentSession,
+    sendToProjectSession,
+    switchTerminal,
     listAutomations,
     listWaitingBotItems,
     readChatHistory,

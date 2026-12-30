@@ -6,6 +6,7 @@ import {
   buildDispatchReferenceTreeRows,
   buildDispatchRequestPayload,
   createDispatchModalElements,
+  findOccupiedProjectSessionsInTree,
   isNonCliReferenceBotAgent,
   MAX_DISPATCH_REF_SESSIONS,
   resolveDispatchTarget,
@@ -821,6 +822,136 @@ describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展�
     } finally {
       await server.close()
     }
+  })
+
+  test('Issue #4 大视图前端：项目会话参考树按 repo/workspace/agent 搜索与徽章展示、同树占用检测、项目节点派发/续派请求体与锁态渲染', () => {
+    let tree = createTree({
+      title: '项目会话双轨脉络',
+      rootBotName: '',
+      rootSessionKind: 'project',
+      rootProjectSession: {
+        worktreeId: 'repo-1::/ws/orca-mindtree/feat-project-session',
+        repoName: 'orca-mindtree',
+        workspaceName: 'feat-project-session',
+        agentType: 'claude',
+        surface: 'chat'
+      },
+      rootChatId: '10101010-1010-4010-8010-101010101010',
+      rootChatTitle: '主开发会话',
+      now: 1_000
+    })
+
+    const projBranch = addChildNode(tree, tree.rootId, {
+      id: 'n_proj_branch',
+      role: 'implement',
+      title: '前端大视图改造',
+      now: 1_100
+    })
+    tree = markNodeDispatched(projBranch.tree, 'n_proj_branch', {
+      sessionKind: 'project',
+      projectSession: {
+        worktreeId: 'repo-2::/ws/matebridge/ui-branch',
+        repoName: 'matebridge',
+        workspaceName: 'ui-branch',
+        agentType: 'codex',
+        surface: 'terminal',
+        terminalHandle: 'term_ui_1'
+      },
+      chatId: '20202020-2020-4020-8020-202020202020',
+      chatTitle: 'Codex UI 终端',
+      dispatchedAt: 2_000
+    })
+
+    const todoBranch = addChildNode(tree, tree.rootId, {
+      id: 'n_todo_branch',
+      role: 'explore',
+      title: '待派发调研叉',
+      now: 1_200
+    })
+    tree = todoBranch.tree
+
+    // 1. Occupied session detection catches both root and branch project sessions while excluding self
+    const occupiedForTodo = findOccupiedProjectSessionsInTree(tree, ['n_todo_branch'])
+    assert.equal(occupiedForTodo.get('10101010-1010-4010-8010-101010101010')?.nodeId, tree.rootId)
+    assert.equal(occupiedForTodo.get('20202020-2020-4020-8020-202020202020')?.title, '前端大视图改造')
+    const occupiedForProjBranch = findOccupiedProjectSessionsInTree(tree, ['n_proj_branch'])
+    assert.equal(occupiedForProjBranch.has('20202020-2020-4020-8020-202020202020'), false)
+
+    // 2. Reference tree searches project nodes by repoName, workspaceName, and agentType & renders project badges
+    const byAgent = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_todo_branch'],
+      query: 'codex'
+    })
+    assert.equal(byAgent.rows.some((r) => r.node.id === 'n_proj_branch'), true)
+    const projRow = byAgent.rows.find((r) => r.node.id === 'n_proj_branch')!
+    assert.equal(projRow.sessionKind, 'project')
+    assert.equal(projRow.projectLabel, 'matebridge/ui-branch')
+    assert.equal(projRow.agentType, 'codex')
+    assert.equal(projRow.selectable, true)
+
+    const byRepo = buildDispatchReferenceTreeRows(tree, {
+      targetNodeIds: ['n_todo_branch'],
+      query: 'orca-mindtree'
+    })
+    assert.equal(byRepo.rows.some((r) => r.node.id === tree.rootId && r.selectable), true)
+
+    // 3. Initial dispatch payload with explicit project target
+    const initialProjPayload = buildDispatchRequestPayload(
+      tree,
+      'n_todo_branch',
+      '',
+      [tree.rootId, 'n_proj_branch'],
+      {
+        target: {
+          kind: 'project',
+          sessionId: '30303030-3030-4030-8030-303030303030',
+          projectSession: {
+            worktreeId: 'repo-3::/ws/docs/main',
+            repoName: 'docs',
+            workspaceName: 'main',
+            agentType: 'claude',
+            surface: 'chat'
+          },
+          chatTitle: '文档调研会话'
+        }
+      }
+    )
+    assert.equal(initialProjPayload.ok, true)
+    if (!initialProjPayload.ok) return
+    assert.equal(initialProjPayload.body.targetBotName, '')
+    assert.equal(initialProjPayload.body.target?.kind, 'project')
+    assert.deepEqual(initialProjPayload.body.referenceNodeIds, [tree.rootId, 'n_proj_branch'])
+
+    // 4. Follow-up on bound project node locks to project session with empty targetBotName and renders locked project UI
+    const projResolved = resolveDispatchTarget(tree, 'n_proj_branch')
+    assert.equal(projResolved.ok, true)
+    if (projResolved.ok) {
+      assert.equal(projResolved.mode, 'followup')
+      assert.equal(projResolved.sessionKind, 'project')
+      assert.equal(projResolved.defaultBotName, '')
+    }
+    const followUpProjPayload = buildDispatchRequestPayload(
+      tree,
+      'n_proj_branch',
+      '尝试切换Bot',
+      [tree.rootId],
+      { followUpInstruction: '补齐样式细节' }
+    )
+    assert.equal(followUpProjPayload.ok, true)
+    if (followUpProjPayload.ok) {
+      assert.equal(followUpProjPayload.body.targetBotName, '')
+      assert.equal(followUpProjPayload.body.followUpInstruction, '补齐样式细节')
+    }
+
+    const doc = createFakeDocument()
+    const projModal = createDispatchModalElements(doc, tree, [tree.nodes['n_proj_branch']], '', {
+      mode: 'followup'
+    })
+    assert.equal(projModal.primarySessionKind, 'project')
+    const modalText = serializeTreeText(projModal.wrap as FakeElement)
+    assert.ok(modalText.includes('原项目会话（已锁定，继续在原会话执行）'))
+    assert.ok(modalText.includes('💻 matebridge/ui-branch（codex）'))
+    assert.ok(modalText.includes('💻 orca-mindtree/feat-project-session · claude'))
   })
 })
 
