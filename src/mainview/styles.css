@@ -3699,24 +3699,45 @@ html.dark .mv-outline-row.is-drop-valid {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
-.mv-plan-sug-tag {
-  display: inline-flex;
+.mv-plan-sug-source-wrap {
+  display: flex;
   align-items: center;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
-.mv-plan-sug-tag.is-add {
+.mv-plan-sug-source {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mv-plan-sug-source.is-node {
   background: var(--mv-decided-bg);
   color: var(--mv-decided);
   border: 1px solid var(--mv-decided);
 }
-.mv-plan-sug-tag.is-revise {
+.mv-plan-sug-source.is-external {
   background: var(--mv-waiting-bg);
   color: var(--mv-waiting);
   border: 1px solid var(--mv-waiting);
+}
+.mv-plan-sug-fallback {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--mv-muted);
+  border: 1px solid var(--mv-border-strong);
+  background: var(--mv-surface);
 }
 .mv-plan-sug-pick {
   display: inline-flex;
@@ -3725,6 +3746,7 @@ html.dark .mv-outline-row.is-drop-valid {
   font-size: 11.5px;
   color: var(--mv-fg);
   cursor: pointer;
+  flex-shrink: 0;
 }
 .mv-plan-sug-pick input { margin: 0; accent-color: var(--mv-selected); }
 .mv-plan-sug-field { display: flex; flex-direction: column; gap: 3px; }
@@ -3738,6 +3760,11 @@ html.dark .mv-outline-row.is-drop-valid {
 }
 .mv-plan-suggestion .mv-input,
 .mv-plan-suggestion .mv-textarea { font-size: 12px; font-weight: 400; color: var(--mv-fg); }
+.mv-plan-suggestion .mv-plan-sug-textarea {
+  line-height: 1.65;
+  min-height: 106px;
+  resize: vertical;
+}
 .mv-plan-empty-card {
   border: 1px dashed var(--mv-border-strong);
   border-radius: 8px;

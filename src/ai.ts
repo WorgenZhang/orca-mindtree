@@ -35,7 +35,16 @@ import {
   extractSplitCandidatesHeuristic,
   extractSubtreeHeuristicEntryMap
 } from './core/heuristics.ts'
-import { buildPlanSuggestionsPrompt, extractMainPlanSummary, parsePlanSuggestions, type PlanSuggestion } from './core/mainPlan.ts'
+import {
+  alignPlanSuggestionsToSources,
+  buildLocalBranchSummary,
+  buildPlanBranchSummaryPrompt,
+  buildPlanSuggestionsPrompt,
+  extractMainPlanSummary,
+  parsePlanSuggestions,
+  type PlanBranchSourceItem,
+  type PlanSuggestion
+} from './core/mainPlan.ts'
 import {
   normalizeBranchRole,
   type ChatHistoryMessage,
@@ -76,7 +85,12 @@ export interface DistillConclusionInput {
 }
 
 export interface AiAssist {
-  generateMainPlanSuggestions?(params: { body: string; sourceText: string; enableAi: boolean }): Promise<{ suggestions: PlanSuggestion[]; source: 'ai' | 'heuristic'; warning?: string }>
+  generateMainPlanSuggestions?(params: {
+    body: string
+    sourceText: string
+    branchSources?: readonly PlanBranchSourceItem[]
+    enableAi: boolean
+  }): Promise<{ suggestions: PlanSuggestion[]; source: 'ai' | 'heuristic'; warning?: string }>
   summarizeMainPlan?(params: { body: string; enableAi: boolean }): Promise<{ summary: string; source: 'ai' | 'heuristic'; warning?: string }>
   splitFirstLevel(params: {
     rootTitle: string
@@ -1477,10 +1491,16 @@ export function createAiAssist(options?: {
   }
 
   return {
-    async generateMainPlanSuggestions({ body, sourceText, enableAi }) {
-      let warning = '后台 AI 未启用，已改为直接按所选素材整理建议。'
+    async generateMainPlanSuggestions({ body, sourceText, branchSources, enableAi }) {
+      const hasBranchSources = Boolean(branchSources && branchSources.length > 0)
+      const fallbackSuffix = hasBranchSources
+        ? '已改为按所选分支的本地素材逐个整理总结。'
+        : '已改为直接按所选素材整理建议。'
+      let warning = `后台 AI 未启用，${fallbackSuffix}`
       if (enableAi) {
-        const prompt = buildPlanSuggestionsPrompt(body, sourceText)
+        const prompt = hasBranchSources
+          ? buildPlanBranchSummaryPrompt(body, branchSources!).prompt
+          : buildPlanSuggestionsPrompt(body, sourceText)
         const extraLengthMs =
           prompt.length > 8_000 ? Math.ceil((prompt.length - 8_000) / 6_000) * 5_000 : 0
         const effectiveTimeoutMs =
@@ -1490,17 +1510,42 @@ export function createAiAssist(options?: {
         try {
           const modelRes = await invokeModelDetailed(prompt, effectiveTimeoutMs)
           if (modelRes.text) {
-            return { suggestions: parsePlanSuggestions(modelRes.text), source: 'ai' }
+            const parsed = parsePlanSuggestions(modelRes.text)
+            if (hasBranchSources) {
+              const aligned = alignPlanSuggestionsToSources(parsed, branchSources!)
+              if (aligned.matchedCount === 0) {
+                return {
+                  suggestions: aligned.suggestions,
+                  source: 'heuristic',
+                  warning: '后台 AI 返回结果未能对应所选分支，已改为按各分支本地素材逐个整理总结。'
+                }
+              }
+              if (aligned.missingLabels.length > 0) {
+                return {
+                  suggestions: aligned.suggestions,
+                  source: 'ai',
+                  warning: `AI 漏掉了「${aligned.missingLabels.join('、')}」，已用本地素材自动补齐，其余分支保留 AI 总结。`
+                }
+              }
+              return { suggestions: aligned.suggestions, source: 'ai' }
+            }
+            return { suggestions: parsed, source: 'ai' }
           }
           const detail = modelRes.failureReason?.trim()
           warning = detail
-            ? `后台 AI 暂不可用（${detail}），已改为直接按所选素材整理建议。`
-            : '后台 AI 未返回结果（不可用或超时），已改为直接按所选素材整理建议。'
+            ? `后台 AI 暂不可用（${detail}），${fallbackSuffix}`
+            : `后台 AI 未返回结果（不可用或超时），${fallbackSuffix}`
         } catch (error) {
-          warning = `后台 AI 生成失败（${error instanceof Error ? error.message : String(error)}），已改为直接按所选素材整理建议。`
+          warning = `后台 AI 生成失败（${error instanceof Error ? error.message : String(error)}），${fallbackSuffix}`
         }
       }
-      return { suggestions: [], source: 'heuristic', warning }
+      return {
+        suggestions: hasBranchSources
+          ? branchSources!.map((item, index) => buildLocalBranchSummary(item, index))
+          : [],
+        source: 'heuristic',
+        warning
+      }
     },
     async summarizeMainPlan({ body, enableAi }) {
       let reason = ''

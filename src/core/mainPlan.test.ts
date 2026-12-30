@@ -3,8 +3,10 @@ import { addChildNode, createTree, decideNode, deleteNodeSubtree, rejectNode, up
 import { buildDispatchPayload } from './prompts.ts'
 import { resolveDispatchTarget } from '../mainview/app.js'
 import {
-  adoptPlanSuggestions, buildMainExecutionPayload, extractMainPlanSummary, getMainNodeDisplayConclusion,
-  hasMainPlan, mainPlanRevision, MainPlanConflict, normalizePlanChatReferences, parsePlanSuggestions, saveMainPlan
+  adoptPlanSuggestions, alignPlanSuggestionsToSources, buildLocalBranchSummary, buildMainExecutionPayload,
+  buildPlanBranchSummaryPrompt, extractMainPlanSummary, getMainNodeDisplayConclusion,
+  hasMainPlan, mainPlanRevision, MainPlanConflict, normalizePlanChatReferences, parsePlanSuggestions, saveMainPlan,
+  type PlanBranchSourceItem
 } from './mainPlan.ts'
 import { getMainPlanDisplayConclusion, hasMainPlanContent, renderMainPlanMarkdown } from '../mainview/mainPlan.js'
 
@@ -81,12 +83,118 @@ describe('主线可选方案：兼容、无损采纳与执行边界', () => {
     assert.equal([...saveMainPlan(tree, { body: '', summary: '🌱'.repeat(120), expectedRevision: 0 }).mainPlan!.summary].length, 120)
     assert.equal(extractMainPlanSummary('# 标题\n\n- **采用 SSE**，保留手工验证。后面一句。'), '采用 SSE，保留手工验证。')
   })
-  test('结构化增量解析支持 fenced JSON；只接受新增/修订类型和有效条目', () => {
+  test('结构化增量解析支持 fenced JSON、sourceKey 默认 add 及包装对象；拒绝非法类型', () => {
     const suggestions = parsePlanSuggestions('```json\n[{"type":"add","heading":"## 验证","content":"增加单测"},{"type":"revise","heading":"认证","content":"补充边界"}]\n```')
     assert.equal(suggestions.length, 2)
     assert.equal(suggestions[0].heading, '验证')
     assert.equal(suggestions[1].id, 'suggestion-2')
+
+    const branchScoped = parsePlanSuggestions('{"summaries":[{"sourceKey":"node:a","heading":"认证方案","content":"我们拍板采用短效令牌，并配合刷新机制降低泄露风险。"}]}')
+    assert.equal(branchScoped.length, 1)
+    assert.equal(branchScoped[0].type, 'add')
+    assert.equal(branchScoped[0].sourceKey, 'node:a')
+
     for (const raw of ['not json', '[{}]', '[{"type":"delete","heading":"A","content":"B"}]', '[{"type":"add","heading":4,"content":"B"}]']) assert.throws(() => parsePlanSuggestions(raw))
+  })
+  test('按勾选分支严格 1 对 1 对齐：保留已生成分支、自动兜底漏项、过滤陌生多余条目', () => {
+    const items: PlanBranchSourceItem[] = [
+      {
+        sourceKey: 'node:a',
+        sourceKind: 'node',
+        sourceLabel: '分支 · 认证方案',
+        defaultHeading: '认证方案',
+        status: 'decided',
+        prompt: '对比长短效令牌和刷新机制',
+        conclusion: '采用短效令牌配合静默刷新，撤销即时生效。'
+      },
+      {
+        sourceKey: 'node:b',
+        sourceKind: 'node',
+        sourceLabel: '分支 · 灰度发布',
+        defaultHeading: '灰度发布',
+        status: 'open',
+        prompt: '确定首批灰度比例和回滚条件',
+        conclusion: '建议先放 10% 流量观察两小时。',
+        childConclusions: [{ title: '监控指标', status: 'decided', conclusion: '重点盯 5xx 与登录耗时。' }]
+      },
+      {
+        sourceKey: 'chat:ext-1',
+        sourceKind: 'external_chat',
+        sourceLabel: '树外聊窗 · 性能排查',
+        defaultHeading: '性能排查',
+        status: 'external',
+        chatExcerpt: 'user: 登录接口慢怎么优化？\nassistant: 先把令牌验签公钥做本地内存缓存，并把会话校验放到网关层统一完成，压测 P99 从 180ms 降到 28ms。'
+      }
+    ]
+
+    // AI returns node:a + chat:ext-1 + an unrelated stray item, omitting node:b
+    const raw = parsePlanSuggestions(JSON.stringify([
+      {
+        sourceKey: 'node:a',
+        heading: '认证方案',
+        content: '这个分支定了用短效令牌配合静默刷新来做登录鉴权。核心拍板是缩短单次令牌有效期，这样账号异常时能立刻踢下线。落地时要注意客户端自动续期别把正在提交的表单打断。'
+      },
+      {
+        sourceKey: 'node:stray',
+        heading: '凭空冒出来的抽象建议',
+        content: '不该保留的条目。'
+      },
+      {
+        sourceKey: 'chat:ext-1',
+        heading: '性能排查',
+        content: '这段树外排查确认了登录慢的瓶颈在重复拉取验签公钥。后续会把公钥缓存在本地内存，并把校验前移到网关统一处理，压测显示 P99 能降到 28ms。'
+      }
+    ]))
+
+    const aligned = alignPlanSuggestionsToSources(raw, items)
+    assert.equal(aligned.suggestions.length, 3)
+    assert.equal(aligned.matchedCount, 2)
+    assert.deepEqual(aligned.missingLabels, ['灰度发布'])
+    assert.equal(aligned.droppedCount, 1)
+    assert.deepEqual(aligned.suggestions.map((entry) => entry.sourceKey), ['node:a', 'node:b', 'chat:ext-1'])
+    assert.equal(aligned.suggestions[0].sourceLabel, '分支 · 认证方案')
+    assert.equal(aligned.suggestions[0].fallback, undefined)
+    assert.ok(aligned.suggestions[0].content.includes('短效令牌配合静默刷新'))
+    // Omitted branch backfilled with rich local summary (prompt + conclusion + child conclusion)
+    assert.equal(aligned.suggestions[1].fallback, true)
+    assert.equal(aligned.suggestions[1].sourceLabel, '分支 · 灰度发布')
+    assert.ok(aligned.suggestions[1].content.includes('尚未最终定案'))
+    assert.ok(aligned.suggestions[1].content.includes('10% 流量'))
+    assert.ok(aligned.suggestions[1].content.includes('监控指标'))
+    // External chat matched 1-to-1
+    assert.equal(aligned.suggestions[2].sourceKind, 'external_chat')
+    assert.equal(aligned.suggestions[2].sourceLabel, '树外聊窗 · 性能排查')
+    assert.equal(aligned.suggestions[2].fallback, undefined)
+
+    // Local fallback for external chat extracts readable multi-sentence takeaway
+    const localExt = buildLocalBranchSummary(items[2], 2)
+    assert.equal(localExt.sourceKey, 'chat:ext-1')
+    assert.ok(localExt.content.includes('本地内存缓存'))
+    assert.ok(!localExt.content.includes('assistant:'))
+
+    // Prompt builder carries all sourceKeys and respects total budget
+    const built = buildPlanBranchSummaryPrompt('# 已有方案', items)
+    assert.ok(built.prompt.includes('sourceKey: node:a'))
+    assert.ok(built.prompt.includes('sourceKey: node:b'))
+    assert.ok(built.prompt.includes('sourceKey: chat:ext-1'))
+    assert.ok(built.prompt.includes('严格 1 对 1'))
+  })
+  test('多句大白话分支总结无损写入左边主线方案，以二级标题组织且不覆盖手写内容', () => {
+    const body = '# 项目主线\n\n## 背景说明\n这是主人自己写的背景段落，必须逐字保留。'
+    const branchSummaries = parsePlanSuggestions(JSON.stringify([
+      {
+        sourceKey: 'node:a',
+        sourceKind: 'node',
+        sourceLabel: '分支 · 认证方案',
+        heading: '认证方案',
+        content: '我们决定改用短效令牌加静默刷新方案，避免长效凭证泄露带来的风险。\n\n拍板的关键点是服务端保留即时吊销名单，前端请求遇到过期自动续签一次，不打断用户当前页面操作。'
+      }
+    ]))
+    const out = adoptPlanSuggestions(body, branchSummaries, ['suggestion-1'])
+    assert.ok(out.includes('这是主人自己写的背景段落，必须逐字保留。'))
+    assert.ok(out.includes('## 认证方案\n\n我们决定改用短效令牌加静默刷新方案'))
+    assert.ok(out.includes('不打断用户当前页面操作。'))
+    assert.ok(!out.includes('**修订补充**'))
   })
   test('部分采纳按二级标题局部插入，新标题末尾追加，未选中建议不写入', () => {
     const body = '# 主线\n\n## 认证\n手写段落 A，不能覆盖。\n\n## 验证\n手写段落 B，不能覆盖。'

@@ -209,6 +209,8 @@ export interface MergeRecord {
   targetLabel?: string
 }
 
+export type PlanSuggestionSourceKind = 'node' | 'external_chat'
+
 export interface MainPlan {
   body: string
   summary: string

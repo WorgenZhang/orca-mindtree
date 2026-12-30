@@ -22,7 +22,10 @@ function initialProjectTree() {
   tree = updateNode(tree, tree.rootId, { chatId: 'project-root', botName: undefined, sessionKind: 'project', projectSession })
   return updateNode(tree, 'choice', { chatId: 'project-choice', botName: undefined, sessionKind: 'project', projectSession })
 }
-async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?: boolean; failSend?: boolean; sleeping?: boolean } = {}) {
+async function fixture(
+  tree = initialTree(),
+  options: { ai?: boolean; failRead?: boolean; failSend?: boolean; sleeping?: boolean; invokeModel?: (prompt: string) => Promise<string> } = {}
+) {
   const calls = { read: [] as Array<{ chatId: string; limit?: number; maxChars?: number }>, new: [] as Array<{ botName: string; body: string }>, existing: [] as Array<{ botName: string; chatId: string; body: string }>, project: [] as Array<{ chatId: string; body: string; terminalHandle?: string }>, ai: [] as string[], lists: [] as string[] }
   const cli: OrcaCli = {
     async listBots() { calls.lists.push('bots'); return [{ id: 'bot', name: '主线Bot' }, { id: 'other', name: '其他Bot' }] },
@@ -39,10 +42,32 @@ async function fixture(tree = initialTree(), options: { ai?: boolean; failRead?:
   }
   const host = mockHost({ settings: { enableLocalAiAssist: options.ai === true, closeChildChatOnDecide: false }, storage: { 'mindtree.state.v1': JSON.parse(JSON.stringify({ version: 1, trees: [tree], prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false } })) as JsonValue } })
   let handle: RegisteredWorkerHandle | undefined, server: MainViewServer | undefined
+  const defaultInvokeModel = async (prompt: string) => {
+    calls.ai.push(prompt)
+    if (prompt.includes('JSON 数组')) {
+      const blocks = [...prompt.matchAll(/sourceKey:\s*([^\n]+)\n来源:\s*([^\n]+)\n默认小标题:\s*([^\n]+)/g)]
+      if (blocks.length > 0) {
+        return JSON.stringify(
+          blocks.map((match) => ({
+            sourceKey: match[1].trim(),
+            heading: match[3].trim(),
+            content: `这个分支（${match[3].trim()}）定了采用标准方案并做完整边界检查。拍板要点是先保证主链路稳定，上线前补齐关键约束与回归验证。`
+          }))
+        )
+      }
+      return '[{"type":"add","heading":"验证","content":"增加边界验证。"}]'
+    }
+    return '采用短效令牌并完成边界验证。'
+  }
   const worker = await mountWorker({
     default(orca: OrcaWorkerApi) {
       handle = registerWorkerHandlers(orca, {
-        cli, ai: createAiAssist({ invokeModel: async (prompt) => { calls.ai.push(prompt); return prompt.includes('JSON 数组') ? '[{"type":"add","heading":"验证","content":"增加边界验证。"}]' : '采用短效令牌并完成边界验证。' } }),
+        cli,
+        ai: createAiAssist({
+          invokeModel: options.invokeModel
+            ? async (prompt) => { calls.ai.push(prompt); return options.invokeModel!(prompt) }
+            : defaultInvokeModel
+        }),
         backgroundSync: { enabled: false }, autoDistill: { enabled: false },
         startServer: async (backend) => { server = await startMainViewServer(backend); return server }
       })
@@ -155,15 +180,34 @@ describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
       assert.equal(latest.data.trees[0].mainPlan.revision, 1)
     } finally { await f.worker.deactivate() }
   })
-  test('素材生成只读勾选会话、按 60 条与双预算清洗，AI 只调用单次后台通道', async () => {
-    const f = await fixture(initialTree(), { ai: true })
+  test('素材生成按勾选分支+树外聊窗严格 1 对 1 总结，汇聚任务说明/子孙定论/近期对话并只调单次后台 AI', async () => {
+    let richTree = initialTree()
+    richTree = updateNode(richTree, 'choice', { prompt: '评估短效令牌与刷新机制的安全边界' }, 1450)
+    richTree = addChildNode(richTree, 'choice', { id: 'sub-choice', title: '刷新失败兜底', role: 'explore', now: 1460 }).tree
+    richTree = decideNode(richTree, 'sub-choice', '静默刷新失败时平滑跳转重新登录，不丢草稿。', 1470)
+    const f = await fixture(richTree, { ai: true })
     try {
-      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '手写方案原文', sources: [{ nodeId: 'choice', readChat: true }], externalChats: [{ chatId: 'orca_session_id:choice-chat' }, { chatId: 'outside-chat' }] })
+      const result = await f.api('/api/main-plan/suggestions', {
+        treeId: 'plan-integration',
+        body: '手写方案原文',
+        sources: [{ nodeId: 'choice', readChat: true }],
+        externalChats: [{ chatId: 'orca_session_id:choice-chat' }, { chatId: 'outside-chat', title: '外部性能排查' }]
+      })
       assert.equal(result.status, 200)
       assert.equal(result.data.source, 'ai')
-      assert.equal(result.data.suggestions.length, 1)
+      // choice-chat duplicates node:choice so strictly 2 unique 1-to-1 summaries: node:choice + chat:outside-chat
+      assert.equal(result.data.suggestions.length, 2)
+      assert.deepEqual(
+        result.data.suggestions.map((entry: { sourceKey: string }) => entry.sourceKey),
+        ['node:choice', 'chat:outside-chat']
+      )
+      assert.equal(result.data.suggestions[0].sourceLabel, '分支 · 认证定案')
+      assert.equal(result.data.suggestions[1].sourceKind, 'external_chat')
+      assert.equal(result.data.suggestions[1].sourceLabel, '树外聊窗 · 外部性能排查')
       assert.equal(f.calls.ai.length, 1)
       assert.ok(f.calls.ai[0].includes('手写方案原文'))
+      assert.ok(f.calls.ai[0].includes('评估短效令牌与刷新机制的安全边界'))
+      assert.ok(f.calls.ai[0].includes('刷新失败兜底'))
       assert.equal(f.calls.read.length, 2)
       assert.ok(f.calls.read.every((call) => call.limit === 60 && call.maxChars === 6000))
       assert.ok(result.data.historyChars <= 12000)
@@ -175,12 +219,46 @@ describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
       assert.equal(f.calls.ai.length, 2)
     } finally { await f.worker.deactivate() }
   })
+  test('AI 漏掉某个勾选分支时，端到端仅用本地素材补齐漏项并保留其他分支的 AI 总结', async () => {
+    let twoBranchTree = initialTree()
+    twoBranchTree = addChildNode(twoBranchTree, twoBranchTree.rootId, { id: 'rollout', title: '灰度节奏', role: 'decision', now: 1500 }).tree
+    twoBranchTree = decideNode(twoBranchTree, 'rollout', '首批 10% 灰度观察两小时无异常再全量。', 1550)
+    const f = await fixture(twoBranchTree, {
+      ai: true,
+      invokeModel: async () => JSON.stringify([
+        {
+          sourceKey: 'node:choice',
+          heading: '认证定案',
+          content: '认证分支定了用短效令牌并保留随时撤销能力，兼顾安全性与账号风控。'
+        }
+      ])
+    })
+    try {
+      const result = await f.api('/api/main-plan/suggestions', {
+        treeId: 'plan-integration',
+        body: '',
+        sources: [{ nodeId: 'choice', readChat: false }, { nodeId: 'rollout', readChat: false }],
+        externalChats: []
+      })
+      assert.equal(result.status, 200)
+      assert.equal(result.data.source, 'ai')
+      assert.equal(result.data.suggestions.length, 2)
+      assert.equal(result.data.suggestions[0].sourceKey, 'node:choice')
+      assert.equal(result.data.suggestions[0].fallback, undefined)
+      assert.ok(result.data.suggestions[0].content.includes('兼顾安全性'))
+      assert.equal(result.data.suggestions[1].sourceKey, 'node:rollout')
+      assert.equal(result.data.suggestions[1].fallback, true)
+      assert.ok(result.data.suggestions[1].content.includes('10% 灰度'))
+      assert.ok(result.data.warnings.some((warning: string) => warning.includes('灰度节奏')))
+    } finally { await f.worker.deactivate() }
+  })
   test('AI 禁用或会话不可读时清晰提示并本地降级，不建临时 Bot 聊窗', async () => {
     const f = await fixture(initialTree(), { failRead: true })
     try {
       const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [{ nodeId: 'choice', readChat: true }], externalChats: [] })
       assert.equal(result.status, 200)
       assert.equal(result.data.source, 'heuristic')
+      assert.equal(result.data.suggestions[0].sourceKey, 'node:choice')
       assert.equal(result.data.suggestions[0].content, '采用短效令牌并保留撤销能力。')
       assert.ok(result.data.warnings.some((warning: string) => warning.includes('模拟会话不可读')))
       assert.equal(f.calls.ai.length, 0)
@@ -192,7 +270,7 @@ describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
       assert.equal((await f.api('/api/state')).data.trees[0].mainPlan, undefined, '采纳仅更新草稿，不隐式保存')
     } finally { await f.worker.deactivate() }
   })
-  test('会话总预算最多 24k，树外列表调用官方封装并过滤当前树、按近期排序', async () => {
+  test('会话总预算最多 24k 且按会话均分，树外列表调用官方封装并过滤当前树、按近期排序', async () => {
     const f = await fixture(initialTree(), { ai: true })
     try {
       const list = await f.api('/api/main-plan/external-chats?treeId=plan-integration&botName=主线Bot')
@@ -200,10 +278,11 @@ describe('主线方案 HTTP × 真 Worker × 模拟官方 CLI 集成', () => {
       assert.deepEqual(list.data.chats.map((chat: { id: string }) => chat.id), ['outside-chat'])
       assert.ok(!('lastSaid' in list.data.chats[0]))
       assert.equal((await f.api('/api/main-plan/external-chats')).data.bots.length, 2)
-      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [], externalChats: Array.from({ length: 8 }, (_, i) => ({ chatId: `outside-${i}` })) })
+      const result = await f.api('/api/main-plan/suggestions', { treeId: 'plan-integration', body: '', sources: [], externalChats: Array.from({ length: 8 }, (_, i) => ({ chatId: `outside-${i}`, title: `外部会话${i}` })) })
       assert.equal(result.status, 200)
+      assert.equal(result.data.suggestions.length, 8)
       assert.ok(result.data.historyChars <= 24000)
-      assert.ok(f.calls.read.length <= 4)
+      assert.equal(f.calls.read.length, 8)
       assert.ok(result.data.warnings.some((warning: string) => warning.includes('总字符预算')))
     } finally { await f.worker.deactivate() }
   })

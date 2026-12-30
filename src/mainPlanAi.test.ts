@@ -1,6 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
 import { buildLocalAiEnv, classifyLocalClaudeFailure, createAiAssist, mergeNoProxyValue, parseDarwinScutilProxy } from './ai.ts'
-import { parsePlanSuggestions } from './core/mainPlan.ts'
+import { parsePlanSuggestions, type PlanBranchSourceItem } from './core/mainPlan.ts'
 
 describe('主线方案只复用后台单次 AI 通道', () => {
   test('增量建议严格解析结构化输出且单次调用，默认超时 45s 并按长度动态放宽至 60s', async () => {
@@ -71,6 +71,72 @@ describe('主线方案只复用后台单次 AI 通道', () => {
     const suggestions = await ai.generateMainPlanSuggestions!({ body: '手写', sourceText: '资料', enableAi: false })
     assert.equal(suggestions.source, 'heuristic')
     assert.equal(count, 1)
+  })
+
+  test('传入 branchSources 时按勾选分支严格 1 对 1 总结，AI 漏项仅补齐漏掉的分支并保留其余 AI 总结', async () => {
+    const branchSources: PlanBranchSourceItem[] = [
+      {
+        sourceKey: 'node:auth',
+        sourceKind: 'node',
+        sourceLabel: '分支 · 认证方案',
+        defaultHeading: '认证方案',
+        status: 'decided',
+        prompt: '确定登录鉴权方式',
+        conclusion: '采用短效令牌加静默刷新。'
+      },
+      {
+        sourceKey: 'node:rollout',
+        sourceKind: 'node',
+        sourceLabel: '分支 · 灰度策略',
+        defaultHeading: '灰度策略',
+        status: 'open',
+        prompt: '讨论灰度切流节奏',
+        conclusion: '先放 10% 观察两小时再全量。'
+      }
+    ]
+    const prompts: string[] = []
+    const aiPartial = createAiAssist({
+      invokeModel: async (prompt) => {
+        prompts.push(prompt)
+        return JSON.stringify([
+          {
+            sourceKey: 'node:auth',
+            heading: '认证方案',
+            content: '这个分支定了用短效令牌配合静默刷新，既安全又不打断日常使用。拍板要点是支持服务端随时吊销，上线前要补齐自动续签失败的重登引导。'
+          }
+        ])
+      }
+    })
+    const partial = await aiPartial.generateMainPlanSuggestions!({
+      body: '# 主线方案',
+      sourceText: '',
+      branchSources,
+      enableAi: true
+    })
+    assert.equal(partial.source, 'ai')
+    assert.equal(prompts.length, 1)
+    assert.ok(prompts[0].includes('sourceKey: node:auth'))
+    assert.ok(prompts[0].includes('sourceKey: node:rollout'))
+    assert.equal(partial.suggestions.length, 2)
+    assert.equal(partial.suggestions[0].sourceKey, 'node:auth')
+    assert.equal(partial.suggestions[0].fallback, undefined)
+    assert.ok(partial.suggestions[0].content.includes('静默刷新'))
+    assert.equal(partial.suggestions[1].sourceKey, 'node:rollout')
+    assert.equal(partial.suggestions[1].fallback, true)
+    assert.ok(partial.suggestions[1].content.includes('10%'))
+    assert.ok(partial.warning?.includes('灰度策略'))
+
+    // When AI is disabled, every branchSource gets its own 1-to-1 local summary
+    const disabled = await aiPartial.generateMainPlanSuggestions!({
+      body: '# 主线方案',
+      sourceText: '',
+      branchSources,
+      enableAi: false
+    })
+    assert.equal(disabled.source, 'heuristic')
+    assert.equal(disabled.suggestions.length, 2)
+    assert.deepEqual(disabled.suggestions.map((entry) => entry.sourceKey), ['node:auth', 'node:rollout'])
+    assert.ok(disabled.suggestions.every((entry) => entry.fallback === true))
   })
 
   test('parseDarwinScutilProxy 能解析 macOS 系统代理、SOCKS 与 ExceptionsList 供插件 worker 子进程复用', () => {

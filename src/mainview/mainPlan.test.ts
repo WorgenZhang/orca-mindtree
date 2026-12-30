@@ -65,7 +65,27 @@ function harness(treeId: string, project = false) {
     if (path === '/api/main-plan/adopt') return { body: adoptPlanSuggestions(body.body, parsePlanSuggestions(JSON.stringify(body.suggestions)), body.selectedIds) }
     if (path === '/api/main-plan/execution/send') return { tree, chatId: 'root-chat', botName: tree.rootBotName, state: { trees: [tree] } }
     if (path === '/api/main-plan/summary') return { summary: '一句话摘要', source: 'ai' }
-    if (path === '/api/main-plan/suggestions') return { source: 'ai', suggestions: parsePlanSuggestions('[{"type":"add","heading":"认证","content":"新增 A"},{"type":"revise","heading":"验证","content":"新增 B"}]') }
+    if (path === '/api/main-plan/suggestions') {
+      return {
+        source: 'ai',
+        suggestions: parsePlanSuggestions(JSON.stringify([
+          {
+            sourceKey: 'node:choice',
+            sourceKind: 'node',
+            sourceLabel: '分支 · 认证方案',
+            heading: '认证方案',
+            content: '这个分支确定用短效令牌搭配静默刷新，既安全又不会频繁踢用户下线。上线前记得补上异常撤销的回归用例。'
+          },
+          {
+            sourceKey: 'node:extra',
+            sourceKind: 'node',
+            sourceLabel: '分支 · 灰度监控',
+            heading: '灰度监控',
+            content: '目前暂定先切 10% 流量观察两小时，重点盯住登录成功率和接口耗时。等指标平稳再逐步放大到全量。'
+          }
+        ]))
+      }
+    }
     return { bots: [], chats: [] }
   }
   const host = {
@@ -123,7 +143,7 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.ok(body.value.includes('<img'))
   })
 
-  test('右栏 Step 1 默认全不勾选、紧凑单行配内联聊天芯片，点生成自动整栏切到 Step 2 且报错绝不污染左栏', async () => {
+  test('右栏 Step 1 默认全不勾选、有会话节点勾选默认带聊天记录且可切换，Step 2 按来源分支 1 对 1 展示并无损放入左边方案', async () => {
     const h = harness('ui-wizard'); h.openEditor()
     const cols = h.all().filter((entry) => entry.className.includes('mv-plan-column'))
     const leftCol = cols[0], rightCol = cols[1]
@@ -133,7 +153,7 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.equal(checkboxes.length, 2)
     assert.ok(checkboxes.every((cb) => cb.checked === false), '打开弹窗默认必须全不勾选')
     assert.equal(h.allIn(rightCol).filter((entry) => entry.className.includes('mv-plan-scope')).length, 0, '严禁出现占一整行的旧下拉框')
-    assert.equal(h.find('✨ 让 AI 整理补充建议').disabled, true)
+    assert.equal(h.find('✨ 让 AI 逐个总结所选分支').disabled, true)
 
     // Search filters rows cleanly
     const search = h.input('搜索分支')
@@ -143,34 +163,66 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.equal(treeRows[1].hidden, true)
     search.value = ''; await search.fire('input')
 
-    // Clicking inline "含聊天记录" chip auto-checks the branch and enables generate
+    // Checking a node with a bound chat automatically lights up "含聊天记录" (readChat=true), and user can manually toggle it off/on
     const chatChip = h.allIn(rightCol).find((entry) => entry.className.includes('mv-plan-chat-chip'))!
+    assert.equal(chatChip.attributes['aria-pressed'], 'false')
+    checkboxes[0].checked = true
+    await checkboxes[0].fire('change')
+    assert.equal(chatChip.attributes['aria-pressed'], 'true', '有绑定会话的节点被勾选时必须默认开启含聊天记录')
+    assert.equal(h.find('已选 1 项').textContent, '已选 1 项')
+    assert.equal(h.find('✨ 让 AI 逐个总结所选分支').disabled, false)
+
+    // User can manually turn off "含聊天记录" while keeping branch checked, then turn it back on
     await chatChip.fire('click')
     assert.equal(checkboxes[0].checked, true)
+    assert.equal(chatChip.attributes['aria-pressed'], 'false')
+    await chatChip.fire('click')
     assert.equal(chatChip.attributes['aria-pressed'], 'true')
-    assert.equal(h.find('已选 1 项').textContent, '已选 1 项')
-    assert.equal(h.find('✨ 让 AI 整理补充建议').disabled, false)
+
+    // Also check second branch (no bound chat)
+    checkboxes[1].checked = true
+    await checkboxes[1].fire('change')
+    assert.equal(h.find('已选 2 项').textContent, '已选 2 项')
 
     // AI warning renders in Step 2 (right column), never in left column
     h.setApi(async (path, body) => {
       if (path === '/api/main-plan/suggestions') {
         return {
           source: 'heuristic',
-          warnings: ['后台 AI 暂不可用（测试超时），已改为直接按所选素材整理建议。'],
-          suggestions: parsePlanSuggestions('[{"type":"add","heading":"认证","content":"新增 A"},{"type":"revise","heading":"验证","content":"新增 B"}]')
+          warnings: ['后台 AI 暂不可用（测试超时），已改为按所选分支的本地素材逐个整理总结。'],
+          suggestions: parsePlanSuggestions(JSON.stringify([
+            {
+              sourceKey: 'node:choice',
+              sourceKind: 'node',
+              sourceLabel: '分支 · 认证方案',
+              heading: '认证方案',
+              content: '这个分支拍板采用短效令牌配合静默刷新，既控住泄露风险又不打断操作。上线前要补齐令牌撤销测试。',
+              fallback: true
+            },
+            {
+              sourceKey: 'node:extra',
+              sourceKind: 'node',
+              sourceLabel: '分支 · 灰度监控',
+              heading: '灰度监控',
+              content: '目前建议先切 10% 流量灰度观察两小时，确认错误率和延迟平稳后再推进全量。',
+              fallback: true
+            }
+          ]))
         }
       }
       if (path === '/api/main-plan/adopt') return { body: adoptPlanSuggestions(body.body, parsePlanSuggestions(JSON.stringify(body.suggestions)), body.selectedIds) }
       return {}
     })
 
-    const body = h.input('主线方案正文'); body.value = '## 认证\n主人手写'; await body.fire('input')
-    await h.find('✨ 让 AI 整理补充建议').fire()
+    const body = h.input('主线方案正文'); body.value = '## 现有章节\n主人手写原文'; await body.fire('input')
+    await h.find('✨ 让 AI 逐个总结所选分支').fire()
 
     const sugReq = h.requests.find((r) => r.path === '/api/main-plan/suggestions')!
-    assert.equal(sugReq.body.sources.length, 1)
+    assert.equal(sugReq.body.sources.length, 2)
     assert.equal(sugReq.body.sources[0].nodeId, 'choice')
     assert.equal(sugReq.body.sources[0].readChat, true)
+    assert.equal(sugReq.body.sources[1].nodeId, 'extra')
+    assert.equal(sugReq.body.sources[1].readChat, false)
 
     // Step 1 hidden, Step 2 visible
     const stepPanes = h.allIn(rightCol).filter((entry) => entry.className === 'mv-plan-step')
@@ -183,31 +235,33 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.ok(!leftText.includes('测试超时'), '左侧方案区严禁显示右侧 AI 生成提示或报错')
     assert.ok(rightText.includes('测试超时'), '右侧 Step 2 顶部应就地展示具体降级原因')
 
-    // Step 2 cards have explicit 小标题 & 补充内容 labels and 新增/补充 badges
-    assert.ok(h.find('← 返回重选素材'))
-    assert.ok(h.find('新增'))
-    assert.ok(h.find('补充'))
+    // Step 2 cards show prominent source branch names (no confusing 新增/补充 tags) and comfortable multi-line editor
+    assert.ok(h.find('← 返回重选分支'))
+    assert.ok(h.find('分支 · 认证方案'))
+    assert.ok(h.find('分支 · 灰度监控'))
+    assert.equal(h.allIn(rightCol).filter((entry) => entry.className.includes('mv-plan-sug-tag')).length, 0)
     const headingInputs = h.allIn(rightCol).filter((entry) => entry.attributes['aria-label'] === '小标题')
-    const contentInputs = h.allIn(rightCol).filter((entry) => entry.attributes['aria-label'] === '补充内容')
+    const contentInputs = h.allIn(rightCol).filter((entry) => entry.attributes['aria-label'] === '分支总结')
     assert.equal(headingInputs.length, 2)
     assert.equal(contentInputs.length, 2)
+    assert.equal(contentInputs[0].rows, 5)
 
-    // Uncheck second suggestion, edit its content, adopt only first
+    // Uncheck second branch, edit its summary, adopt only first
     const cards = h.allIn(rightCol).filter((entry) => entry.className === 'mv-plan-suggestion')
     const secondPick = h.allIn(cards[1]).find((entry) => entry.tagName === 'input' && entry.type === 'checkbox')!
     secondPick.checked = false
     await secondPick.fire('change')
-    contentInputs[1].value = '未采纳但已编辑 B'
+    contentInputs[1].value = '未采纳但已微调的灰度总结'
 
-    const adoptBtn = h.find('✓ 把勾中的 1 条插入左边方案')
+    const adoptBtn = h.find('✓ 把勾中的 1 个分支总结放进左边方案')
     assert.ok(adoptBtn)
     await adoptBtn.fire('click')
 
-    assert.ok(body.value.includes('主人手写'))
-    assert.ok(body.value.includes('新增 A'))
-    assert.ok(!body.value.includes('新增 B'))
-    assert.equal(h.input('补充内容').value, '未采纳但已编辑 B')
-    assert.equal(h.getTree().mainPlan, undefined, '插入正文仅更新草稿，不隐式保存')
+    assert.ok(body.value.includes('主人手写原文'))
+    assert.ok(body.value.includes('## 认证方案\n\n这个分支拍板采用短效令牌配合静默刷新'))
+    assert.ok(!body.value.includes('10% 流量'))
+    assert.equal(h.input('分支总结').value, '未采纳但已微调的灰度总结')
+    assert.equal(h.getTree().mainPlan, undefined, '放入正文仅更新草稿，点保存方案才落盘')
   })
 
   test('保存冲突保留打字，用户明确覆盖时先读最新 revision 再提交', async () => {

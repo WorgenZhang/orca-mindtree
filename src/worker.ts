@@ -35,10 +35,30 @@ import {
   OPTION_EXTRACT_MESSAGE_MAX_CHARS
 } from './core/distill.ts'
 import {
-  buildMainExecutionPayload, extractMainPlanSummary, MainPlanInputError,
-  MAX_MAIN_PLAN_CHARS, MAIN_PLAN_CHAT_CHARS, MAIN_PLAN_HISTORY_CHARS, MAIN_PLAN_SOURCE_CHARS,
-  normalizePlanChatReferences, saveMainPlan,
-  type MainExecutionInput, type MainPlanSaveInput, type PlanChatReference, type PlanSourceSelection, type PlanSuggestion
+  alignPlanSuggestionsToSources,
+  buildLocalBranchSummary,
+  buildMainExecutionPayload,
+  buildPlanBranchSummaryPrompt,
+  extractMainPlanSummary,
+  MainPlanInputError,
+  MAX_MAIN_PLAN_BRANCH_SOURCES,
+  MAX_MAIN_PLAN_CHARS,
+  MAX_MAIN_PLAN_SESSIONS,
+  MAIN_PLAN_BRANCH_CHILDREN_CHARS,
+  MAIN_PLAN_BRANCH_CONCLUSION_CHARS,
+  MAIN_PLAN_BRANCH_PROMPT_CHARS,
+  MAIN_PLAN_CHAT_CHARS,
+  MAIN_PLAN_HISTORY_CHARS,
+  MAIN_PLAN_SOURCE_CHARS,
+  normalizePlanChatReferences,
+  saveMainPlan,
+  type MainExecutionInput,
+  type MainPlanSaveInput,
+  type PlanBranchChildConclusion,
+  type PlanBranchSourceItem,
+  type PlanChatReference,
+  type PlanSourceSelection,
+  type PlanSuggestion
 } from './core/mainPlan.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
 import {
@@ -73,6 +93,7 @@ import {
   type ChatRuntimeState,
   type DispatchTarget,
   type ExtractParentOptionsResult,
+  type MindNode,
   type MindTree,
   type MindTreeSettings,
   type NodeDistillMeta,
@@ -3697,58 +3718,263 @@ export function registerWorkerHandlers(
     })
   }
 
+  function buildBranchPathLabel(tree: MindTree, nodeId: string): string {
+    const chain: string[] = []
+    const seen = new Set<string>()
+    let cursor: string | null = nodeId
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      const entry: MindNode | undefined = tree.nodes[cursor]
+      if (!entry) break
+      chain.unshift(entry.title.trim() || entry.id)
+      cursor = entry.parentId
+    }
+    return chain.join(' > ')
+  }
+
+  function collectBranchChildConclusions(
+    tree: MindTree,
+    nodeId: string,
+    selectedNodeIds: ReadonlySet<string>,
+    includeSelectedDescendants: boolean
+  ): PlanBranchChildConclusion[] {
+    const node = tree.nodes[nodeId]
+    if (!node || !node.childrenOrder.length) return []
+    const queue = [...node.childrenOrder]
+    const seen = new Set<string>([nodeId])
+    const candidates: PlanBranchChildConclusion[] = []
+    while (queue.length) {
+      const id = queue.shift()!
+      if (seen.has(id)) continue
+      seen.add(id)
+      const child = tree.nodes[id]
+      if (!child || child.status === 'rejected') continue
+      for (const grandChildId of child.childrenOrder) queue.push(grandChildId)
+      if (!includeSelectedDescendants && selectedNodeIds.has(child.id)) continue
+      const conclusion = child.conclusion.trim()
+      if (!conclusion) continue
+      candidates.push({
+        title: child.title.trim() || child.id,
+        status: child.status === 'decided' ? 'decided' : 'open',
+        conclusion: conclusion.slice(0, 240)
+      })
+    }
+    const ordered = [
+      ...candidates.filter((entry) => entry.status === 'decided'),
+      ...candidates.filter((entry) => entry.status !== 'decided')
+    ]
+    const picked: PlanBranchChildConclusion[] = []
+    let usedChars = 0
+    for (const entry of ordered) {
+      if (picked.length >= 8) break
+      const cost = entry.title.length + entry.conclusion.length + 12
+      if (picked.length > 0 && usedChars + cost > MAIN_PLAN_BRANCH_CHILDREN_CHARS) break
+      picked.push(entry)
+      usedChars += cost
+    }
+    return picked
+  }
+
   async function generateMainPlanSuggestions(input: { treeId: string; body: string; sources: PlanSourceSelection[]; externalChats: PlanChatReference[] }) {
     const current = await loadFullState()
     const tree = current.trees.find((entry) => entry.id === input.treeId)
     if (!tree) throw new MainPlanInputError('找不到对应的决策树。')
     if (input.body.length > MAX_MAIN_PLAN_CHARS) throw new MainPlanInputError('方案正文超过 60,000 字符。')
-    const pieces: string[] = [], warnings: string[] = [], localSuggestions: PlanSuggestion[] = []
-    const refs: PlanChatReference[] = []
-    let sourceChars = 0
-    const appendSource = (text: string) => {
-      const separatorChars = pieces.length ? 2 : 0
-      const remaining = MAIN_PLAN_SOURCE_CHARS - sourceChars - separatorChars
-      if (remaining <= 0) { warnings.push('素材超过总预算，后续素材未读取；可减少勾选后重试。'); return }
-      const clipped = text.slice(0, remaining)
-      if (clipped.length < text.length) warnings.push('部分素材已按总字符预算截取。')
-      sourceChars += clipped.length + separatorChars
-      pieces.push(clipped)
-    }
-    for (const source of new Map(input.sources.map((entry) => [entry.nodeId, entry])).values()) {
+
+    const warnings: string[] = []
+    const uniqueSources = [...new Map(input.sources.map((entry) => [entry.nodeId, entry])).values()]
+    const selectedNodes: Array<{ source: PlanSourceSelection; node: MindNode }> = []
+    for (const source of uniqueSources) {
       const node = tree.nodes[source.nodeId]
       if (!node) throw new MainPlanInputError('所选素材节点不存在。')
       if (node.status === 'rejected') continue
-      const conclusion = node.conclusion.trim()
-      if (conclusion) {
-        appendSource(`节点：${node.title}（${node.status === 'decided' ? '已定案' : '未定案，仅供参考'}）\n${conclusion}`)
-        if (localSuggestions.length < 20) localSuggestions.push({ id: `suggestion-${localSuggestions.length + 1}`, type: 'add', heading: node.title.slice(0, 120), content: `${node.status === 'decided' ? '' : '**未定案参考**\n\n'}${conclusion.slice(0, 4000)}` })
-      }
-      const chatId = node.id === tree.rootId ? tree.rootChatId || node.chatId : node.chatId
-      if (source.readChat && chatId) refs.push({ chatId, botName: node.botName, title: node.title })
+      selectedNodes.push({ source, node })
     }
-    refs.push(...input.externalChats)
-    const normalized = normalizePlanChatReferences(refs)
-    if (normalized.omitted) warnings.push(`会话上限为 8 个，已忽略 ${normalized.omitted} 个额外会话。`)
+    const selectedNodeIds = new Set(selectedNodes.map((entry) => entry.node.id))
+
+    const branchSources: PlanBranchSourceItem[] = []
+    const chatReadRefs: PlanChatReference[] = []
+    const chatItemsById = new Map<string, PlanBranchSourceItem[]>()
+    const selectedNodeChatIds = new Set<string>()
+
+    const registerChatItem = (rawChatId: string, item: PlanBranchSourceItem, ref: PlanChatReference) => {
+      const cleanId = normalizeChatId(rawChatId)
+      chatReadRefs.push(ref)
+      const list = chatItemsById.get(cleanId) ?? []
+      list.push(item)
+      chatItemsById.set(cleanId, list)
+    }
+
+    for (const { source, node } of selectedNodes) {
+      const rawChatId = node.id === tree.rootId ? tree.rootChatId || node.chatId : node.chatId
+      const wantsChat = Boolean(source.readChat && rawChatId)
+      const prompt = (node.prompt?.trim() ?? '').slice(0, MAIN_PLAN_BRANCH_PROMPT_CHARS)
+      const conclusion = node.conclusion.trim().slice(0, MAIN_PLAN_BRANCH_CONCLUSION_CHARS)
+      const childConclusions = collectBranchChildConclusions(
+        tree,
+        node.id,
+        selectedNodeIds,
+        !prompt && !conclusion && !wantsChat
+      )
+      const item: PlanBranchSourceItem = {
+        sourceKey: `node:${node.id}`,
+        sourceKind: 'node',
+        sourceLabel: `分支 · ${node.title}`,
+        defaultHeading: node.title.replace(/^#{1,6}\s*/, '').replace(/[\r\n]/g, ' ').trim().slice(0, 120) || '未命名分支',
+        status: node.status === 'decided' ? 'decided' : 'open',
+        pathLabel: buildBranchPathLabel(tree, node.id),
+        ...(prompt ? { prompt } : {}),
+        ...(conclusion ? { conclusion } : {}),
+        ...(childConclusions.length ? { childConclusions } : {})
+      }
+      branchSources.push(item)
+      if (wantsChat && rawChatId) {
+        const cleanId = normalizeChatId(rawChatId)
+        selectedNodeChatIds.add(cleanId)
+        registerChatItem(rawChatId, item, { chatId: rawChatId, botName: node.botName, title: node.title })
+      }
+    }
+
+    const validatedExternal = normalizePlanChatReferences(input.externalChats)
+    for (const ref of validatedExternal.chats) {
+      if (selectedNodeChatIds.has(ref.chatId)) continue
+      const title = (ref.title?.trim() || ref.chatId).replace(/[\r\n]/g, ' ').slice(0, 120)
+      const item: PlanBranchSourceItem = {
+        sourceKey: `chat:${ref.chatId}`,
+        sourceKind: 'external_chat',
+        sourceLabel: `树外聊窗 · ${title}`,
+        defaultHeading: title,
+        status: 'external'
+      }
+      branchSources.push(item)
+      registerChatItem(ref.chatId, item, ref)
+    }
+
+    if (branchSources.length > MAX_MAIN_PLAN_BRANCH_SOURCES) {
+      throw new MainPlanInputError(`单次最多勾选 ${MAX_MAIN_PLAN_BRANCH_SOURCES} 个分支/聊窗进行总结，请减少勾选后分批整理。`)
+    }
+
+    const normalizedChats = normalizePlanChatReferences(chatReadRefs)
+    const omittedChats = normalizedChats.omitted + validatedExternal.omitted
+    if (omittedChats > 0) {
+      warnings.push(`会话读取上限为 ${MAX_MAIN_PLAN_SESSIONS} 个，已跳过 ${omittedChats} 个额外会话的聊天记录。`)
+    }
+
+    const allowedChatIds = new Set(normalizedChats.chats.map((ref) => ref.chatId))
+    for (const [chatId, items] of chatItemsById.entries()) {
+      if (!allowedChatIds.has(chatId)) {
+        for (const item of items) {
+          item.readError = `超过单次 ${MAX_MAIN_PLAN_SESSIONS} 个会话读取上限，未读取聊天记录`
+        }
+      }
+    }
+
     let historyChars = 0
-    for (const ref of normalized.chats) {
-      const budget = Math.min(MAIN_PLAN_CHAT_CHARS, MAIN_PLAN_HISTORY_CHARS - historyChars, MAIN_PLAN_SOURCE_CHARS - sourceChars)
-      if (budget <= 0) { warnings.push('近期会话达到总字符预算，剩余会话未读取。'); break }
-      if (!cli.readChatHistory) { warnings.push('当前 CLI 不支持读取近期会话，已仅使用定论。'); break }
+    const sessionCount = normalizedChats.chats.length
+    const fairPerChatBudget =
+      sessionCount > 0
+        ? Math.min(MAIN_PLAN_CHAT_CHARS, Math.floor(MAIN_PLAN_HISTORY_CHARS / sessionCount))
+        : 0
+    let emittedFairBudgetWarning = false
+
+    for (const ref of normalizedChats.chats) {
+      const budget = Math.min(fairPerChatBudget, MAIN_PLAN_HISTORY_CHARS - historyChars)
+      if (budget <= 0) {
+        warnings.push('近期会话达到总字符预算，剩余会话未读取。')
+        break
+      }
+      if (!cli.readChatHistory) {
+        warnings.push('当前 CLI 不支持读取近期会话，已仅使用分支定论与说明。')
+        break
+      }
       try {
         const history = await cli.readChatHistory(ref.chatId, { limit: 60, maxChars: MAIN_PLAN_CHAT_CHARS })
         const messages = filterDistillMessages(history.messages, MAIN_PLAN_CHAT_CHARS)
         const rawText = messages.map((message) => `${message.role}: ${message.text}`).join('\n')
         const text = rawText.slice(-budget)
         historyChars += text.length
-        appendSource(`近期会话：${ref.title || ref.chatId}\n${text}`)
-        if (history.limited || rawText.length > budget) warnings.push(`「${ref.title || ref.chatId}」仅读取预算内近期对话。`)
-      } catch (error) { warnings.push(`读取「${ref.title || ref.chatId}」失败：${error instanceof Error ? error.message : String(error)}`) }
+        for (const item of chatItemsById.get(ref.chatId) ?? []) {
+          if (text.trim()) item.chatExcerpt = text
+        }
+        if (rawText.length > budget && fairPerChatBudget < MAIN_PLAN_CHAT_CHARS && !emittedFairBudgetWarning) {
+          emittedFairBudgetWarning = true
+          warnings.push(
+            `所选 ${sessionCount} 个会话内容较长，已按总字符预算（${MAIN_PLAN_HISTORY_CHARS.toLocaleString()} 字）为每个会话截取最近 ${fairPerChatBudget.toLocaleString()} 字对话。`
+          )
+        } else if (history.limited || rawText.length > budget) {
+          warnings.push(`「${ref.title || ref.chatId}」仅读取预算内近期对话。`)
+        }
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error)
+        warnings.push(`读取「${ref.title || ref.chatId}」失败：${errMsg}`)
+        for (const item of chatItemsById.get(ref.chatId) ?? []) {
+          item.readError = errMsg
+        }
+      }
     }
-    if (!pieces.length) throw new MainPlanInputError(`所选素材没有可读取内容。${warnings.join(' ')}`)
+
+    const hasReadableContent = branchSources.some((item) =>
+      Boolean(item.prompt || item.conclusion || item.childConclusions?.length || item.chatExcerpt)
+    )
+    if (!branchSources.length || !hasReadableContent) {
+      throw new MainPlanInputError(`所选素材没有可读取内容。${warnings.join(' ')}`)
+    }
+
+    const built = buildPlanBranchSummaryPrompt(input.body, branchSources, MAIN_PLAN_SOURCE_CHARS)
+    const sourceChars = built.sourceText.length
+    if (built.truncatedLabels.length > 0) {
+      warnings.push(
+        `部分分支素材较长，已按总字符预算（${MAIN_PLAN_SOURCE_CHARS.toLocaleString()} 字）精简「${built.truncatedLabels.join('、')}」的辅助上下文。`
+      )
+    }
+
+    const localSuggestions = branchSources.map((item, index) => buildLocalBranchSummary(item, index))
     const result = ai.generateMainPlanSuggestions
-      ? await ai.generateMainPlanSuggestions({ body: input.body, sourceText: pieces.join('\n\n'), enableAi: current.settings.enableLocalAiAssist })
-      : { suggestions: [] as PlanSuggestion[], source: 'heuristic' as const, warning: '后台 AI 不可用，使用本地素材补充建议。' }
-    return { ...result, suggestions: result.source === 'heuristic' ? localSuggestions : result.suggestions, warnings: [...warnings, ...(result.warning ? [result.warning] : [])], sourceChars, historyChars }
+      ? await ai.generateMainPlanSuggestions({
+          body: input.body,
+          sourceText: built.sourceText,
+          branchSources,
+          enableAi: current.settings.enableLocalAiAssist
+        })
+      : {
+          suggestions: localSuggestions,
+          source: 'heuristic' as const,
+          warning: '后台 AI 不可用，已按所选分支的本地素材逐个整理总结。'
+        }
+
+    let finalSuggestions: PlanSuggestion[]
+    let finalSource: 'ai' | 'heuristic' = result.source
+    const extraWarnings: string[] = []
+    if (result.source === 'heuristic') {
+      finalSuggestions = result.suggestions.length === branchSources.length
+        ? result.suggestions
+        : localSuggestions
+    } else {
+      const alreadyAligned =
+        result.suggestions.length === branchSources.length &&
+        result.suggestions.every((entry, idx) => entry.sourceKey === branchSources[idx].sourceKey)
+      if (alreadyAligned) {
+        finalSuggestions = result.suggestions
+      } else {
+        const aligned = alignPlanSuggestionsToSources(result.suggestions, branchSources)
+        finalSuggestions = aligned.suggestions
+        if (aligned.matchedCount === 0) {
+          finalSource = 'heuristic'
+          extraWarnings.push('后台 AI 返回结果未能对应所选分支，已改为按各分支本地素材逐个整理总结。')
+        } else if (aligned.missingLabels.length > 0) {
+          extraWarnings.push(`AI 漏掉了「${aligned.missingLabels.join('、')}」，已用本地素材自动补齐，其余分支保留 AI 总结。`)
+        }
+      }
+    }
+
+    return {
+      ...result,
+      source: finalSource,
+      suggestions: finalSuggestions,
+      warnings: [...warnings, ...(result.warning ? [result.warning] : []), ...extraWarnings],
+      sourceChars,
+      historyChars
+    }
   }
 
   async function summarizeMainPlan(body: string) {

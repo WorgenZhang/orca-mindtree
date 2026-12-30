@@ -129,7 +129,7 @@ function treeSelection(doc, tree, mode, onChange) {
       chip.type = 'button'
       chip.setAttribute('aria-pressed', 'false')
       chip.setAttribute('aria-label', `${node.title}附带读取近期聊天记录`)
-      chip.title = '默认只读定论；点亮后同时读取近期聊天记录'
+      chip.title = '勾选此分支时默认附带读取近期聊天记录；点一下可切换为仅看定论'
       const syncChip = () => {
         chip.className = entry.readChat ? 'mv-plan-chat-chip is-active' : 'mv-plan-chat-chip'
         chip.setAttribute('aria-pressed', entry.readChat ? 'true' : 'false')
@@ -141,10 +141,8 @@ function treeSelection(doc, tree, mode, onChange) {
         onChange()
       })
       checkbox.addEventListener('change', () => {
-        if (!checkbox.checked && entry.readChat) {
-          entry.readChat = false
-          syncChip()
-        }
+        entry.readChat = checkbox.checked
+        syncChip()
         onChange()
       })
       entry.chatChip = chip
@@ -303,7 +301,7 @@ export function openMainPlanEditor(tree, host) {
   const count = el(doc, 'span', 'mv-muted')
   const body = el(doc, 'textarea', 'mv-textarea mv-plan-body')
   body.setAttribute('aria-label', '主线方案正文')
-  body.placeholder = '# 主线目标\n\n## 执行方案\n在这里编写或调整主线方案；右侧勾选分支可以让 AI 帮你整理补充要点。'
+  body.placeholder = '# 主线目标\n\n## 执行方案\n在这里编写或调整主线方案；右侧勾选分支，让 AI 逐个帮你写成大白话总结。'
   body.value = draft.body
 
   const preview = el(doc, 'div', 'mv-plan-markdown')
@@ -401,17 +399,17 @@ export function openMainPlanEditor(tree, host) {
 
   // ===== Right Column: Clear Two-Step Wizard =====
   const stepper = el(doc, 'div', 'mv-plan-stepper')
-  const step1Tab = el(doc, 'button', 'mv-plan-step-pill is-active', '① 挑素材')
+  const step1Tab = el(doc, 'button', 'mv-plan-step-pill is-active', '① 挑分支素材')
   step1Tab.type = 'button'
   const stepArrow = el(doc, 'span', 'mv-plan-step-arrow', '→')
-  const step2Tab = el(doc, 'button', 'mv-plan-step-pill', '② 审建议并插入')
+  const step2Tab = el(doc, 'button', 'mv-plan-step-pill', '② 看总结并放入')
   step2Tab.type = 'button'
   step2Tab.disabled = true
   stepper.append(step1Tab, stepArrow, step2Tab)
 
   // --- Step 1: Pick Materials ---
   const step1Pane = el(doc, 'div', 'mv-plan-step')
-  const step1Hint = el(doc, 'p', 'mv-plan-step-hint', '勾几个真正有用的分支，让 AI 帮你在左边补充要点')
+  const step1Hint = el(doc, 'p', 'mv-plan-step-hint', '勾几个想沉淀的分支，让 AI 逐个帮你总结成大白话')
 
   const filterBar = el(doc, 'div', 'mv-plan-filter-bar')
   const searchInput = el(doc, 'input', 'mv-input mv-plan-search')
@@ -453,10 +451,10 @@ export function openMainPlanEditor(tree, host) {
   const step1EmptyTip = el(doc, 'div', 'mv-plan-foot-tip', '先在上方勾 1 个以上分支或聊窗')
   const step1Actions = el(doc, 'div', 'mv-plan-foot-actions')
 
-  const viewExistingBtn = button(doc, '查看已生成建议 →', () => setStep(2))
+  const viewExistingBtn = button(doc, '查看已生成总结 →', () => setStep(2))
   viewExistingBtn.hidden = true
 
-  const generateBtn = button(doc, '✨ 让 AI 整理补充建议', async () => {
+  const generateBtn = button(doc, '✨ 让 AI 逐个总结所选分支', async () => {
     if (busy || generating) return
     const sources = materials.sources()
     const externalChats = external.refs()
@@ -467,8 +465,8 @@ export function openMainPlanEditor(tree, host) {
     const seq = ++generation
     generating = true
     generateBtn.disabled = true
-    generateBtn.textContent = '⏳ 正在整理补充建议…'
-    setStep1Notice('正在后台整理补充要点，不会新建任何聊窗…', 'info')
+    generateBtn.textContent = '⏳ 正在逐个总结所选分支…'
+    setStep1Notice('正在后台逐个总结所选分支，不会新建任何聊窗…', 'info')
     try {
       const result = await host.api('/api/main-plan/suggestions', {
         body: { treeId: tree.id, body: body.value, sources, externalChats }
@@ -481,9 +479,9 @@ export function openMainPlanEditor(tree, host) {
       if (warnings.length) {
         setStep2Notice(warnings.join(' '), 'warn')
       } else if (suggestions.length) {
-        setStep2Notice(`已整理 ${suggestions.length} 条补充建议，可直接修改后插入左边方案。`, 'ok')
+        setStep2Notice(`已为 ${suggestions.length} 个勾选分支各生成 1 份大白话总结，可随手微调后放进左边方案。`, 'ok')
       } else {
-        setStep2Notice('所选素材的要点已基本覆盖在左边方案中，暂无新增建议。', 'info')
+        setStep2Notice('暂未生成可放入的分支总结，请返回重新勾选分支。', 'info')
       }
       setStep(2)
     } catch (error) {
@@ -493,7 +491,7 @@ export function openMainPlanEditor(tree, host) {
     } finally {
       if (seq === generation) {
         generating = false
-        generateBtn.textContent = '✨ 让 AI 整理补充建议'
+        generateBtn.textContent = '✨ 让 AI 逐个总结所选分支'
         syncSelectionState()
       }
     }
@@ -504,13 +502,13 @@ export function openMainPlanEditor(tree, host) {
   step1Foot.append(step1Notice, step1EmptyTip, step1Actions)
   step1Pane.append(step1Hint, filterBar, step1Scroll, step1Foot)
 
-  // --- Step 2: Review & Insert Suggestions ---
+  // --- Step 2: Review & Insert Branch Summaries ---
   const step2Pane = el(doc, 'div', 'mv-plan-step')
   step2Pane.hidden = true
 
   const step2Head = el(doc, 'div', 'mv-plan-step2-head')
-  const backToStep1Btn = button(doc, '← 返回重选素材', () => setStep(1), false, 'mv-btn-xs')
-  const step2Count = el(doc, 'span', 'mv-plan-step2-count', '共 0 条 · 已勾 0 条')
+  const backToStep1Btn = button(doc, '← 返回重选分支', () => setStep(1), false, 'mv-btn-xs')
+  const step2Count = el(doc, 'span', 'mv-plan-step2-count', '共 0 个分支 · 已勾 0 个')
   const toggleAllBtn = button(doc, '全不选', () => {
     if (!suggestionInputs.length) return
     const allChecked = suggestionInputs.every((entry) => entry.selected.checked)
@@ -539,7 +537,7 @@ export function openMainPlanEditor(tree, host) {
   step2Scroll.append(suggestionsBox)
 
   const step2Foot = el(doc, 'div', 'mv-plan-sticky-foot')
-  const adoptBtn = button(doc, '✓ 把勾中的 0 条插入左边方案', async () => {
+  const adoptBtn = button(doc, '✓ 把勾中的 0 个分支总结放进左边方案', async () => {
     const selectedEntries = suggestionInputs.filter((entry) => entry.selected.checked)
     if (!selectedEntries.length) return
     const originalBody = body.value
@@ -556,7 +554,7 @@ export function openMainPlanEditor(tree, host) {
       })
       if (!active) return
       if (body.value !== originalBody) {
-        setStep2Notice('左边正文在插入期间刚被改动，已中止以避免覆盖；请再点一次插入。', 'warn')
+        setStep2Notice('左边正文在放入期间刚被改动，已中止以避免覆盖；请再点一次放入。', 'warn')
         return
       }
       body.value = result.body
@@ -572,9 +570,9 @@ export function openMainPlanEditor(tree, host) {
           id: `suggestion-${index + 1}`
         }))
       renderSuggestions()
-      setStep2Notice(`已插入 ${selectedIds.length} 条到左边方案；确认无误后记得点左下角「保存方案」。`, 'ok')
+      setStep2Notice(`已把 ${selectedIds.length} 个分支总结放进左边方案；确认无误后点左下角「保存方案」即可保存。`, 'ok')
     } catch (error) {
-      if (active) setStep2Notice(error.message || '插入失败，请检查内容后重试。', 'error')
+      if (active) setStep2Notice(error.message || '放入失败，请检查内容后重试。', 'error')
     } finally {
       syncStep2State()
     }
@@ -591,7 +589,7 @@ export function openMainPlanEditor(tree, host) {
     if (!generating) generateBtn.disabled = total === 0
     viewExistingBtn.hidden = suggestions.length === 0
     if (suggestions.length > 0) {
-      viewExistingBtn.textContent = `查看已生成建议 (${suggestions.length}) →`
+      viewExistingBtn.textContent = `查看已生成总结 (${suggestions.length}) →`
     }
     step2Tab.disabled = suggestions.length === 0 && currentStep !== 2
   }
@@ -599,10 +597,10 @@ export function openMainPlanEditor(tree, host) {
   function syncStep2State() {
     const total = suggestionInputs.length
     const checked = suggestionInputs.filter((entry) => entry.selected.checked).length
-    step2Count.textContent = `共 ${total} 条 · 已勾 ${checked} 条`
+    step2Count.textContent = `共 ${total} 个分支 · 已勾 ${checked} 个`
     toggleAllBtn.disabled = total === 0
     toggleAllBtn.textContent = total > 0 && checked === total ? '全不选' : '全选'
-    adoptBtn.textContent = `✓ 把勾中的 ${checked} 条插入左边方案`
+    adoptBtn.textContent = `✓ 把勾中的 ${checked} 个分支总结放进左边方案`
     adoptBtn.disabled = checked === 0
     syncSelectionState()
   }
@@ -613,8 +611,8 @@ export function openMainPlanEditor(tree, host) {
     if (!suggestions.length) {
       const emptyCard = el(doc, 'div', 'mv-plan-empty-card')
       emptyCard.append(
-        el(doc, 'p', '', '当前没有待插入的建议。'),
-        button(doc, '← 返回继续挑素材', () => setStep(1))
+        el(doc, 'p', '', '所选分支总结都已放进左边方案，点左下角「保存方案」即可保存。'),
+        button(doc, '← 返回继续挑分支', () => setStep(1))
       )
       suggestionsBox.append(emptyCard)
       syncStep2State()
@@ -623,32 +621,41 @@ export function openMainPlanEditor(tree, host) {
     for (const suggestion of suggestions) {
       const card = el(doc, 'div', 'mv-plan-suggestion')
       const head = el(doc, 'div', 'mv-plan-suggestion-head')
-      const isRevise = suggestion.type === 'revise'
-      const tag = el(doc, 'span', `mv-plan-sug-tag ${isRevise ? 'is-revise' : 'is-add'}`, isRevise ? '补充' : '新增')
+      const isExternal = suggestion.sourceKind === 'external_chat'
+      const sourceText = suggestion.sourceLabel || (isExternal ? `树外聊窗 · ${suggestion.heading}` : `分支 · ${suggestion.heading}`)
+      const sourceWrap = el(doc, 'div', 'mv-plan-sug-source-wrap')
+      const sourceBadge = el(doc, 'span', `mv-plan-sug-source ${isExternal ? 'is-external' : 'is-node'}`, sourceText)
+      sourceBadge.title = sourceText
+      sourceWrap.append(sourceBadge)
+      if (suggestion.fallback) {
+        const fallbackBadge = el(doc, 'span', 'mv-plan-sug-fallback', '本地整理')
+        fallbackBadge.title = '由该分支本地素材自动整理，可直接微调'
+        sourceWrap.append(fallbackBadge)
+      }
       const pickLabel = el(doc, 'label', 'mv-plan-sug-pick')
       const pickInput = el(doc, 'input')
       pickInput.type = 'checkbox'
       pickInput.checked = suggestion.selected !== false
       pickInput.addEventListener('change', syncStep2State)
       pickLabel.append(pickInput, el(doc, 'span', '', '采纳'))
-      head.append(tag, pickLabel)
+      head.append(sourceWrap, pickLabel)
 
       const headingWrap = el(doc, 'div', 'mv-plan-sug-field')
       const headingLabel = el(doc, 'label', 'mv-plan-sug-label', '小标题')
       const heading = el(doc, 'input', 'mv-input')
       heading.value = suggestion.heading
-      heading.placeholder = '输入归属的二级小标题'
+      heading.placeholder = '写入左边方案时的二级标题（## 小标题）'
       heading.setAttribute('aria-label', '小标题')
       headingLabel.append(heading)
       headingWrap.append(headingLabel)
 
       const contentWrap = el(doc, 'div', 'mv-plan-sug-field')
-      const contentLabel = el(doc, 'label', 'mv-plan-sug-label', '补充内容')
-      const content = el(doc, 'textarea', 'mv-textarea')
-      content.rows = 3
+      const contentLabel = el(doc, 'label', 'mv-plan-sug-label', '分支总结（大白话，可随手微调）')
+      const content = el(doc, 'textarea', 'mv-textarea mv-plan-sug-textarea')
+      content.rows = 5
       content.value = suggestion.content
-      content.placeholder = '可直接修改要插入左边方案的要点内容'
-      content.setAttribute('aria-label', '补充内容')
+      content.placeholder = '可直接微调这段大白话总结，采纳后会无损写入左边主线方案'
+      content.setAttribute('aria-label', '分支总结')
       contentLabel.append(content)
       contentWrap.append(contentLabel)
 
