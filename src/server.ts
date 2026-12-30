@@ -1213,7 +1213,9 @@ export async function startMainViewServer(
           const alreadySynced =
             existingNode.conclusion.trim() === cleanConclusion &&
             existingNode.distillMeta?.lastAutoText?.trim() === cleanConclusion &&
-            !existingNode.distillMeta?.pendingAutoConclusion
+            !existingNode.distillMeta?.pendingAutoConclusion &&
+            existingNode.distillMeta?.status !== 'error' &&
+            existingNode.distillMeta?.status !== 'distilling'
           if (cleanConclusion && !alreadySynced) {
             const nextTrees = [...current.trees]
             nextTrees[idx] = applyManualDistillResult(current.trees[idx], nodeId, {

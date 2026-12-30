@@ -1384,6 +1384,21 @@ export function applyChatStatusRefresh(
     let nextDistillMeta = node.distillMeta
     let distillMetaChanged = false
 
+    // When a node resumes active execution (`chatting` / `queued`), clear stale prior-round error/distilling badges
+    if (
+      (nextStatus === 'chatting' || nextStatus === 'queued') &&
+      (node.distillMeta?.status === 'error' || node.distillMeta?.status === 'distilling')
+    ) {
+      const cleanedMeta: NodeDistillMeta = {
+        ...node.distillMeta,
+        status: 'idle',
+        updatedAt: now
+      }
+      delete cleanedMeta.errorMessage
+      nextDistillMeta = cleanedMeta
+      distillMetaChanged = true
+    }
+
     // Evaluate auto-distill trigger & cold-start baseline seeding for active `waiting` branches
     // Strictly excludes `queued` nodes and avoids false auto-distill on timeout fallback without a fresh reply
     if (isManagedBranch && nextStatus === 'waiting' && !isBusy) {

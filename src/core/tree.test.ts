@@ -1979,4 +1979,61 @@ describe('MindTree 核心树模型与布局', () => {
     assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.length, 15)
     assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.[14].instruction, '第22轮追加')
   })
+
+  test('applyChatStatusRefresh 在节点重新进入 chatting/queued 时自动清除残留的自动提炼 error 标志', () => {
+    let tree = createTree({
+      id: 'tree_clear_err',
+      title: '清除残留错误状态测试',
+      rootBotName: '技术主管',
+      rootChatId: '00000000-0000-4000-8000-000000000001',
+      now: 1_000
+    })
+    const leaf = addChildNode(tree, tree.rootId, {
+      id: 'n_err_leaf',
+      role: 'implement',
+      title: '续聊节点',
+      now: 1_100
+    })
+    tree = markNodeDispatched(leaf.tree, 'n_err_leaf', {
+      botName: '技术主管',
+      chatId: 'bbbb1111-1111-4111-8111-111111111111',
+      dispatchedAt: 1_200
+    })
+    tree = updateNode(
+      tree,
+      'n_err_leaf',
+      {
+        status: 'waiting',
+        lastSaid: '上一轮回复',
+        lastActivityAt: 2_000,
+        conclusion: '上一轮定论',
+        distillMeta: {
+          sourceVersion: 'v1:2000:5:abcd',
+          lastAutoText: '上一轮定论',
+          status: 'error',
+          errorMessage: '本机静默 AI 提炼超时或不可用',
+          updatedAt: 2_500
+        }
+      },
+      2_500
+    )
+
+    // User sends a follow-up directly in the native chat -> runtime flips back to active (`chatting`)
+    const activeChat = {
+      id: 'bbbb1111-1111-4111-8111-111111111111',
+      title: '续聊节点',
+      lastActivityAt: 3_000,
+      lastSaid: '上一轮回复',
+      lastTurn: { state: 'open', at: 3_000 },
+      closed: false
+    }
+    const res = applyChatStatusRefresh(tree, { 技术主管: [activeChat] }, 3_100, {
+      'bbbb1111-1111-4111-8111-111111111111': { agentActive: true, hasActiveChildWorker: false }
+    })
+    const updated = res.tree.nodes['n_err_leaf']
+    assert.equal(updated.status, 'chatting')
+    assert.equal(updated.distillMeta?.status, 'idle')
+    assert.equal(updated.distillMeta?.errorMessage, undefined)
+    assert.equal(updated.conclusion, '上一轮定论', '清除错误标志绝不能影响已有定论')
+  })
 })

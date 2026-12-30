@@ -55,6 +55,8 @@ export interface AiDistillResult {
   conclusion: string
   source: 'ai' | 'heuristic'
   aiFailed?: boolean
+  aiUnavailable?: boolean
+  skippedNoContent?: boolean
   error?: string
 }
 
@@ -88,6 +90,24 @@ export interface AiAssist {
 
 export type StatelessTextModelFn = (prompt: string, timeoutMs: number) => Promise<string | null>
 
+export type LocalClaudeFailureKind =
+  | 'missing_binary'
+  | 'unauthenticated'
+  | 'timeout'
+  | 'runtime_error'
+
+export interface LocalClaudeRunResult {
+  text: string | null
+  unsupportedFlag?: boolean
+  failureKind?: LocalClaudeFailureKind
+  failureReason?: string
+}
+
+export type StatelessTextModelDetailedFn = (
+  prompt: string,
+  timeoutMs: number
+) => Promise<LocalClaudeRunResult>
+
 const BASE_CLAUDE_ARGS = [
   '--print',
   '--no-session-persistence',
@@ -103,7 +123,62 @@ const FAST_CLAUDE_EXTRA_ARGS = ['--strict-mcp-config', '--effort', 'low'] as con
 const UNSUPPORTED_FLAG_RE =
   /unknown option|unrecognized option|unexpected argument|unknown argument|invalid option/i
 
+const UNAUTHENTICATED_CLAUDE_RE =
+  /not logged in|please run \/login|invalid api key|missing api key|authentication_error|unauthorized|no api key/i
+
+const LOCAL_CLAUDE_UNAVAILABLE_TTL_MS = 5 * 60 * 1000
+
 let supportsFastClaudeFlags = true
+let cachedLocalClaudeUnavailable: {
+  kind: 'missing_binary' | 'unauthenticated'
+  reason: string
+  expiresAt: number
+} | null = null
+
+export function resetLocalClaudeProbeCache(): void {
+  cachedLocalClaudeUnavailable = null
+  supportsFastClaudeFlags = true
+}
+
+export function classifyLocalClaudeFailure(params: {
+  code: number | null
+  stdout: string
+  stderr: string
+  timedOut?: boolean
+  timeoutMs?: number
+}): { failureKind: LocalClaudeFailureKind; failureReason: string } {
+  if (params.timedOut) {
+    const secs = params.timeoutMs ? Math.max(1, Math.round(params.timeoutMs / 1000)) : undefined
+    return {
+      failureKind: 'timeout',
+      failureReason: secs ? `本机静默 AI 提炼超时（超过 ${secs}s）` : '本机静默 AI 提炼超时'
+    }
+  }
+  const combined = `${params.stdout}\n${params.stderr}`.trim()
+  if (UNAUTHENTICATED_CLAUDE_RE.test(combined)) {
+    return {
+      failureKind: 'unauthenticated',
+      failureReason: '本机 Claude CLI 未登录，已自动切换本地结构化抽取'
+    }
+  }
+  const firstLine = combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith('[claude-code:unrecognized_model]'))
+  if (firstLine) {
+    return {
+      failureKind: 'runtime_error',
+      failureReason: `本机静默 AI 调用失败：${firstLine.slice(0, 120)}`
+    }
+  }
+  return {
+    failureKind: 'runtime_error',
+    failureReason:
+      params.code !== null && params.code !== 0
+        ? `本机静默 AI 异常退出（code ${params.code}）`
+        : '本机静默 AI 提炼超时或不可用'
+  }
+}
 
 function resolveClaudeBinary(): string | null {
   const candidates = [
@@ -127,7 +202,7 @@ function spawnClaudeOnce(
   args: readonly string[],
   prompt: string,
   timeoutMs: number
-): Promise<{ text: string | null; unsupportedFlag: boolean }> {
+): Promise<LocalClaudeRunResult> {
   return new Promise((resolve) => {
     const env = buildAugmentedEnv()
     delete env.CLAUDECODE
@@ -141,7 +216,7 @@ function spawnClaudeOnce(
     let stdout = ''
     let stderr = ''
     let settled = false
-    const finish = (value: { text: string | null; unsupportedFlag: boolean }): void => {
+    const finish = (value: LocalClaudeRunResult): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -154,7 +229,14 @@ function spawnClaudeOnce(
       } catch {
         // ignore
       }
-      finish({ text: null, unsupportedFlag: false })
+      const classified = classifyLocalClaudeFailure({
+        code: null,
+        stdout,
+        stderr,
+        timedOut: true,
+        timeoutMs
+      })
+      finish({ text: null, unsupportedFlag: false, ...classified })
     }, timeoutMs)
 
     child.stdout.setEncoding('utf8')
@@ -165,14 +247,24 @@ function spawnClaudeOnce(
     child.stderr.on('data', (chunk: string) => {
       if (stderr.length < 4096) stderr += chunk
     })
-    child.on('error', () => finish({ text: null, unsupportedFlag: false }))
+    child.on('error', (err) =>
+      finish({
+        text: null,
+        unsupportedFlag: false,
+        failureKind: 'runtime_error',
+        failureReason: `本机静默 AI 启动失败：${err instanceof Error ? err.message : String(err)}`
+      })
+    )
     child.on('close', (code) => {
       if (code === 0 && stdout.trim()) {
         finish({ text: stdout.trim(), unsupportedFlag: false })
       } else {
+        const unsupportedFlag = code !== 0 && UNSUPPORTED_FLAG_RE.test(stderr)
+        const classified = classifyLocalClaudeFailure({ code, stdout, stderr })
         finish({
           text: null,
-          unsupportedFlag: code !== 0 && UNSUPPORTED_FLAG_RE.test(stderr)
+          unsupportedFlag,
+          ...classified
         })
       }
     })
@@ -180,8 +272,13 @@ function spawnClaudeOnce(
     try {
       child.stdin.write(prompt)
       child.stdin.end()
-    } catch {
-      finish({ text: null, unsupportedFlag: false })
+    } catch (err) {
+      finish({
+        text: null,
+        unsupportedFlag: false,
+        failureKind: 'runtime_error',
+        failureReason: `本机静默 AI 写入提示词失败：${err instanceof Error ? err.message : String(err)}`
+      })
     }
   })
 }
@@ -190,26 +287,61 @@ function spawnClaudeOnce(
  * Runs a completely stateless, single-shot, zero-tool local CLI inference with a strict timeout.
  * Uses `--strict-mcp-config --effort low` when supported for lower latency, and gracefully
  * degrades to base flags if an older local CLI rejects those flags.
+ * Caches deterministic host-level unavailability (`missing_binary` / `unauthenticated`) for a short
+ * TTL so background auto-distill does not repeatedly spawn failing CLI subprocesses.
  * Never persists a session and never touches any Orca Bot chat.
  */
-async function runSilentLocalClaude(prompt: string, timeoutMs: number): Promise<string | null> {
+async function runSilentLocalClaudeDetailed(
+  prompt: string,
+  timeoutMs: number
+): Promise<LocalClaudeRunResult> {
+  const now = Date.now()
+  if (cachedLocalClaudeUnavailable && now < cachedLocalClaudeUnavailable.expiresAt) {
+    return {
+      text: null,
+      failureKind: cachedLocalClaudeUnavailable.kind,
+      failureReason: cachedLocalClaudeUnavailable.reason
+    }
+  }
+  if (cachedLocalClaudeUnavailable && now >= cachedLocalClaudeUnavailable.expiresAt) {
+    cachedLocalClaudeUnavailable = null
+  }
+
   const binary = resolveClaudeBinary()
-  if (!binary) return null
+  if (!binary) {
+    const reason = '未检测到本机 Claude CLI，已自动切换本地结构化抽取'
+    cachedLocalClaudeUnavailable = {
+      kind: 'missing_binary',
+      reason,
+      expiresAt: now + LOCAL_CLAUDE_UNAVAILABLE_TTL_MS
+    }
+    return { text: null, failureKind: 'missing_binary', failureReason: reason }
+  }
 
   const primaryArgs = supportsFastClaudeFlags
     ? [...BASE_CLAUDE_ARGS, ...FAST_CLAUDE_EXTRA_ARGS]
     : [...BASE_CLAUDE_ARGS]
 
   const first = await spawnClaudeOnce(binary, primaryArgs, prompt, timeoutMs)
-  if (first.text !== null) return first.text
+  if (first.text !== null) return first
 
+  let finalResult = first
   if (supportsFastClaudeFlags && first.unsupportedFlag) {
     supportsFastClaudeFlags = false
     const fallback = await spawnClaudeOnce(binary, BASE_CLAUDE_ARGS, prompt, timeoutMs)
-    return fallback.text
+    if (fallback.text !== null) return fallback
+    finalResult = fallback
   }
 
-  return null
+  if (finalResult.failureKind === 'unauthenticated') {
+    cachedLocalClaudeUnavailable = {
+      kind: 'unauthenticated',
+      reason: finalResult.failureReason || '本机 Claude CLI 未登录，已自动切换本地结构化抽取',
+      expiresAt: Date.now() + LOCAL_CLAUDE_UNAVAILABLE_TTL_MS
+    }
+  }
+
+  return finalResult
 }
 
 function parseSplitJson(raw: string): SplitCandidate[] | null {
@@ -537,10 +669,18 @@ export function normalizeDistilledBullets(raw: string): string {
 
 export function createAiAssist(options?: {
   invokeModel?: StatelessTextModelFn
+  invokeModelDetailed?: StatelessTextModelDetailedFn
   timeoutMs?: number
   distillTimeoutMs?: number
 }): AiAssist {
-  const invokeModel = options?.invokeModel ?? runSilentLocalClaude
+  const invokeModelDetailed: StatelessTextModelDetailedFn = options?.invokeModelDetailed
+    ? options.invokeModelDetailed
+    : options?.invokeModel
+      ? async (prompt, ms) => ({ text: await options.invokeModel!(prompt, ms) })
+      : runSilentLocalClaudeDetailed
+  const invokeModel: StatelessTextModelFn = options?.invokeModel
+    ? options.invokeModel
+    : async (prompt, ms) => (await invokeModelDetailed(prompt, ms)).text
   const timeoutMs = options?.timeoutMs ?? 14_000
   const hasExplicitDistillTimeout = options?.distillTimeoutMs !== undefined
   const distillTimeoutMs = options?.distillTimeoutMs ?? options?.timeoutMs ?? 25_000
@@ -644,6 +784,7 @@ export function createAiAssist(options?: {
     )
     const hasInput = hasOwnInput || hasSubtreeInput
     let aiFailureReason: string | undefined
+    let aiUnavailable = false
 
     if (params.enableAi && hasInput) {
       const prompt = buildDistillPrompt({
@@ -658,11 +799,17 @@ export function createAiAssist(options?: {
 
       try {
         const descendantCount = params.lineage?.descendants.length ?? 0
+        const extraLengthMs =
+          prompt.length > 6_000 ? Math.ceil((prompt.length - 6_000) / 6_000) * 5_000 : 0
         const effectiveDistillTimeoutMs =
           !hasExplicitDistillTimeout && (descendantCount >= 8 || prompt.length > 6000)
-            ? Math.min(60_000, Math.max(distillTimeoutMs, 30_000 + descendantCount * 1_000))
+            ? Math.min(
+                60_000,
+                Math.max(distillTimeoutMs, 30_000 + descendantCount * 1_000 + extraLengthMs)
+              )
             : distillTimeoutMs
-        const raw = await invokeModel(prompt, effectiveDistillTimeoutMs)
+        const modelRes = await invokeModelDetailed(prompt, effectiveDistillTimeoutMs)
+        const raw = modelRes.text
         if (raw) {
           if (hasSubtreeInput && params.lineage) {
             // Parent node with effective bottom-most subtree leaves:
@@ -745,7 +892,9 @@ export function createAiAssist(options?: {
             aiFailureReason = '本机 AI 返回内容为空或不含有效结论'
           }
         } else {
-          aiFailureReason = '本机静默 AI 提炼超时或不可用'
+          aiUnavailable =
+            modelRes.failureKind === 'missing_binary' || modelRes.failureKind === 'unauthenticated'
+          aiFailureReason = modelRes.failureReason || '本机静默 AI 提炼超时或不可用'
         }
       } catch (err) {
         aiFailureReason = err instanceof Error ? err.message : String(err)
@@ -753,10 +902,21 @@ export function createAiAssist(options?: {
     } else if (!params.enableAi) {
       aiFailureReason = '未启用本机静默 AI 提炼'
     } else if (!hasSubstantiveAssistant && !hasSubtreeInput) {
+      if (!allowFallback) {
+        return {
+          conclusion: '',
+          source: 'heuristic',
+          skippedNoContent: true
+        }
+      }
       aiFailureReason = '当前对话暂无有效结论（仅有过程播报）'
     }
 
-    if (!allowFallback) {
+    // When local Claude CLI is deterministically unconfigured on this host (not installed or not
+    // logged in), automatically switch to unified local structured extraction as promised by the
+    // `enableLocalAiAssist` setting instead of surfacing false "自动提炼失败" errors; downstream
+    // `applyAutoDistillResult` still protects hand-edited conclusions via `pendingAutoConclusion`.
+    if (!allowFallback && !aiUnavailable) {
       return {
         conclusion: '',
         source: 'heuristic',
@@ -774,6 +934,7 @@ export function createAiAssist(options?: {
         params.previousConclusion
       ),
       source: 'heuristic',
+      ...(aiUnavailable ? { aiUnavailable: true } : {}),
       ...(aiFailureReason ? { aiFailed: true, error: aiFailureReason } : {})
     }
   }

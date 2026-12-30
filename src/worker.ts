@@ -440,9 +440,7 @@ export function registerWorkerHandlers(
       const hasExistingConclusion = currentConclusion.length > 0
       const isUserEdited = hasExistingConclusion && currentConclusion !== lastAuto
       const allowHeuristicFallback =
-        task.trigger === 'cascade'
-          ? !hasExistingConclusion || !settings.enableLocalAiAssist || !isUserEdited
-          : !hasExistingConclusion || !settings.enableLocalAiAssist
+        !hasExistingConclusion || !settings.enableLocalAiAssist || !isUserEdited
 
       const distilled = await runUnifiedDistill({
         tree,
@@ -548,7 +546,28 @@ export function registerWorkerHandlers(
 
         const cleanConclusion = distilled.conclusion.trim()
         if (!cleanConclusion) {
-          // AI unavailable/timed out while node already has content: NEVER overwrite old conclusion
+          if (distilled.skippedNoContent) {
+            // Pure process-receipt turn with no substantive reply yet: keep existing conclusion & settle cleanly
+            failedDistillVersions.delete(key)
+            const settledMeta: NodeDistillMeta = {
+              ...(latestNode.distillMeta ?? {}),
+              ...(task.chatSourceVersion ? { sourceVersion: task.chatSourceVersion } : {}),
+              ...(liveSubtreeVersion ? { subtreeSourceVersion: liveSubtreeVersion } : {}),
+              status: 'idle',
+              updatedAt: now
+            }
+            delete settledMeta.errorMessage
+            const nextTrees = [...latestState.trees]
+            nextTrees[latestIdx] = updateNode(
+              latestTree,
+              task.nodeId,
+              { distillMeta: settledMeta },
+              now
+            )
+            await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+            return
+          }
+          // AI unavailable/timed out while node already has hand-edited content: NEVER overwrite old conclusion
           failedDistillVersions.set(key, task.combinedVersion)
           const reason = distilled.error || '自动提炼暂不可用，已保留原核心记录'
           orca.log(`分叉「${latestNode.title}」自动提炼跳过覆盖：${reason}`)

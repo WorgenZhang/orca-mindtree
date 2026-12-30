@@ -2,6 +2,7 @@ import { assert, describe, test } from 'orca/testing'
 import {
   buildDistillPrompt,
   buildExtractParentOptionsPrompt,
+  classifyLocalClaudeFailure,
   createAiAssist,
   normalizeDistilledBullets,
   normalizeDistilledConclusion
@@ -1140,5 +1141,104 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     assert.equal(freshEmpty.source, 'heuristic')
     assertSingleNodePlainLine(freshEmpty.conclusion, 100)
     assert.match(freshEmpty.conclusion, /灰度开关/)
+  })
+
+  test('本机 Claude CLI 失败分类与降级策略：未登录自动切本地增量抽取、真实超时在受保护态如实报错、长对话动态放宽超时、纯过程播报不误报', async () => {
+    // 1. classifyLocalClaudeFailure accurately distinguishes unauthenticated (stdout), timeout, and exit error
+    const unauth = classifyLocalClaudeFailure({
+      code: 1,
+      stdout: 'Not logged in · Please run /login\n',
+      stderr: ''
+    })
+    assert.equal(unauth.failureKind, 'unauthenticated')
+    assert.match(unauth.failureReason, /未登录/)
+
+    const timedOut = classifyLocalClaudeFailure({
+      code: null,
+      stdout: '',
+      stderr: '',
+      timedOut: true,
+      timeoutMs: 45_000
+    })
+    assert.equal(timedOut.failureKind, 'timeout')
+    assert.match(timedOut.failureReason, /45s/)
+
+    const runtimeErr = classifyLocalClaudeFailure({
+      code: 2,
+      stdout: '',
+      stderr: 'Error: gateway 503 service unavailable\nstack...'
+    })
+    assert.equal(runtimeErr.failureKind, 'runtime_error')
+    assert.match(runtimeErr.failureReason, /gateway 503/)
+
+    // 2. Host without Claude CLI login (`unauthenticated`) cleanly switches to unified local heuristic
+    //    even when `allowHeuristicFallback: false`, preserving incremental merge rules
+    const aiUnauth = createAiAssist({
+      invokeModelDetailed: async () => ({
+        text: null,
+        failureKind: 'unauthenticated',
+        failureReason: '本机 Claude CLI 未登录，已自动切换本地结构化抽取'
+      })
+    })
+    const unauthRes = await aiUnauth.distillConclusion({
+      nodeTitle: 'PR 评估',
+      lastSaid: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。',
+      messages: [
+        { role: 'assistant', text: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。' }
+      ],
+      previousConclusion: '需要评估社区 PR #3 是否合入。',
+      enableAi: true,
+      allowHeuristicFallback: false
+    })
+    assert.equal(unauthRes.source, 'heuristic')
+    assert.equal(unauthRes.aiUnavailable, true)
+    assertSingleNodePlainLine(unauthRes.conclusion, 140)
+    assert.match(unauthRes.conclusion, /关闭 PR #3/)
+
+    // 3. Genuine runtime timeout on hand-edited protected node (`allowHeuristicFallback: false`)
+    //    must NOT silently fall back and must surface clear timeout reason
+    let capturedTimeoutMs = 0
+    const aiTimeout = createAiAssist({
+      invokeModelDetailed: async (_prompt, ms) => {
+        capturedTimeoutMs = ms
+        return {
+          text: null,
+          failureKind: 'timeout',
+          failureReason: `本机静默 AI 提炼超时（超过 ${Math.round(ms / 1000)}s）`
+        }
+      }
+    })
+    const longText = `核心方案是${'采用本地轻量防覆盖保护并同步状态校验'.repeat(500)}。`
+    const timeoutRes = await aiTimeout.distillConclusion({
+      nodeTitle: '长对话节点',
+      lastSaid: longText,
+      messages: [{ role: 'assistant', text: longText }],
+      previousConclusion: '主人手写历史定论。',
+      enableAi: true,
+      allowHeuristicFallback: false
+    })
+    assert.ok(capturedTimeoutMs >= 35_000 && capturedTimeoutMs <= 60_000, `长对话应按 prompt 长度放宽超时，实际 ${capturedTimeoutMs}ms`)
+    assert.equal(timeoutRes.conclusion, '')
+    assert.equal(timeoutRes.aiFailed, true)
+    assert.match(timeoutRes.error ?? '', /超时/)
+
+    // 4. Process-receipt-only turn on protected node returns `skippedNoContent: true` instead of `aiFailed`
+    const noiseOnlyProtected = await aiTimeout.distillConclusion({
+      nodeTitle: '推进中节点',
+      lastSaid: '🚀 **已派出**：按你拍板的方案在独立分支开发并补齐测试，完成后回来汇报。',
+      messages: [
+        { role: 'user', text: '开始改吧' },
+        {
+          role: 'assistant',
+          text: '🚀 **已派出**：按你拍板的方案在独立分支开发并补齐测试，完成后回来汇报。'
+        }
+      ],
+      previousConclusion: '主人手写历史定论。',
+      enableAi: true,
+      allowHeuristicFallback: false
+    })
+    assert.equal(noiseOnlyProtected.conclusion, '')
+    assert.equal(noiseOnlyProtected.skippedNoContent, true)
+    assert.equal(noiseOnlyProtected.aiFailed, undefined)
   })
 })

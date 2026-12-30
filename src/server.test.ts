@@ -1862,4 +1862,47 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
       await server.close()
     }
   })
+
+  test('POST /api/distill 在手动重试返回同文本时仍清除残留的 distillMeta.status=error', async () => {
+    const demo = buildDemoTrees(1000)[0]
+    const targetId = 'demo_n_storage'
+    demo.nodes[targetId].conclusion = '优先采用轻量本地存储方案。'
+    demo.nodes[targetId].distillMeta = {
+      sourceVersion: 'v1:1000',
+      lastAutoText: '优先采用轻量本地存储方案。',
+      status: 'error',
+      errorMessage: '本机静默 AI 提炼超时（超过 30s）',
+      updatedAt: 1000
+    }
+    const { backend } = createInMemoryBackend([demo])
+    backend.distillConclusion = async () => ({
+      conclusion: '优先采用轻量本地存储方案。',
+      source: 'heuristic',
+      lastSaid: '优先采用轻量本地存储方案。'
+    })
+
+    const server = await startMainViewServer(backend)
+    const headers = {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json'
+    }
+
+    try {
+      const res = await fetch(`${server.baseUrl}/api/distill`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ treeId: demo.id, nodeId: targetId })
+      })
+      assert.equal(res.status, 200)
+      const json = (await res.json()) as {
+        state: { trees: MindTree[] }
+      }
+      const updated = json.state.trees[0].nodes[targetId]
+      assert.equal(updated.conclusion, '优先采用轻量本地存储方案。')
+      assert.equal(updated.distillMeta?.status, 'idle')
+      assert.equal(updated.distillMeta?.errorMessage, undefined)
+    } finally {
+      await server.close()
+    }
+  })
 })

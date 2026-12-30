@@ -4562,4 +4562,241 @@ describe('MindTree Worker 端到端请求协议', () => {
       await worker.deactivate()
     }
   })
+
+  test('回归修复：未手改多轮续聊 AI 不可用自动走统一本地增量兜底不报失败；手改节点区分未登录(暂存待确认)/纯过程播报(静默收口)/真超时(如实报错)', async () => {
+    let round = 1
+    let aiMode: 'timeout' | 'unauthenticated' = 'timeout'
+
+    const cli = createMockCli()
+    cli.listChats = async () => {
+      if (round === 1) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 10_000,
+            lastSaid: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。',
+            lastTurn: { state: 'settled', at: 10_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 2) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 20_000,
+            lastSaid: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。',
+            lastTurn: { state: 'settled', at: 20_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 3) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 30_000,
+            lastSaid: '补充敲定：同步关闭关联的 Issue #2，把零侵入长方案纳入下个小版本。',
+            lastTurn: { state: 'settled', at: 30_000, outcome: 'success' }
+          }
+        ]
+      }
+      if (round === 4) {
+        return [
+          {
+            id: 'cccc1111-1111-4111-8111-111111111111',
+            title: 'PR 评估追踪',
+            lastActivityAt: 40_000,
+            lastSaid: '🚀 **已派出**：按你拍板的方案在独立分支开发，完成后回来汇报。',
+            lastTurn: { state: 'settled', at: 40_000, outcome: 'success' }
+          }
+        ]
+      }
+      return [
+        {
+          id: 'cccc1111-1111-4111-8111-111111111111',
+          title: 'PR 评估追踪',
+          lastActivityAt: 50_000,
+          lastSaid: '最终确认新增主线多窗口冲突检测，保留自动回滚兜底。',
+          lastTurn: { state: 'settled', at: 50_000, outcome: 'success' }
+        }
+      ]
+    }
+
+    cli.readChatHistory = async () => {
+      if (round === 1) {
+        return {
+          messages: [{ role: 'assistant', text: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。' }],
+          limited: false
+        }
+      }
+      if (round === 2) {
+        return {
+          messages: [
+            { role: 'assistant', text: '初步判断社区 PR #3 体量偏重，建议先礼貌评估差异。' },
+            { role: 'assistant', text: '决定礼貌回复并关闭 PR #3，后续自行轻量开发多窗口防覆盖保护。' }
+          ],
+          limited: false
+        }
+      }
+      if (round === 3) {
+        return {
+          messages: [
+            { role: 'assistant', text: '补充敲定：同步关闭关联的 Issue #2，把零侵入长方案纳入下个小版本。' }
+          ],
+          limited: false
+        }
+      }
+      if (round === 4) {
+        return {
+          messages: [
+            { role: 'user', text: '继续执行吧' },
+            { role: 'assistant', text: '🚀 **已派出**：按你拍板的方案在独立分支开发，完成后回来汇报。' }
+          ],
+          limited: false
+        }
+      }
+      return {
+        messages: [
+          { role: 'assistant', text: '最终确认新增主线多窗口冲突检测，保留自动回滚兜底。' }
+        ],
+        limited: false
+      }
+    }
+
+    const ai = createAiAssist({
+      invokeModelDetailed: async () =>
+        aiMode === 'unauthenticated'
+          ? {
+              text: null,
+              failureKind: 'unauthenticated',
+              failureReason: '本机 Claude CLI 未登录，已自动切换本地结构化抽取'
+            }
+          : {
+              text: null,
+              failureKind: 'timeout',
+              failureReason: '本机静默 AI 提炼超时（超过 30s）'
+            }
+    })
+
+    let tree = createTree({
+      id: 'tree_auto_fix',
+      title: '自动提炼失败根因回归测试',
+      rootBotName: '技术主管',
+      rootChatId: '00000000-0000-4000-8000-000000000001',
+      now: 1_000
+    })
+    const added = addChildNode(tree, tree.rootId, {
+      id: 'n_pr',
+      role: 'decision',
+      title: 'PR 评估追踪',
+      now: 1_100
+    })
+    tree = markNodeDispatched(added.tree, 'n_pr', {
+      botName: '技术主管',
+      chatId: 'cccc1111-1111-4111-8111-111111111111',
+      dispatchedAt: 1_200
+    })
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            ai,
+            now: () => 60_000,
+            backgroundSync: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // Round 1 (empty conclusion, AI fails): falls back to local heuristic -> idle
+      round = 1
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s1 = await worker.request('mindtree.loadState')
+      const n1 = s1.trees[0].nodes['n_pr']
+      assert.equal(n1.distillMeta?.status, 'idle')
+      assert.match(n1.conclusion, /PR #3/)
+      assert.equal(n1.conclusion, n1.distillMeta?.lastAutoText)
+
+      // Round 2 (ORIGINAL BUG REPRO): node already has auto-distilled conclusion (`isUserEdited=false`),
+      // follow-up finishes while AI fails -> MUST fall back to unified incremental heuristic, NOT `status='error'`!
+      round = 2
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s2 = await worker.request('mindtree.loadState')
+      const n2 = s2.trees[0].nodes['n_pr']
+      assert.equal(n2.distillMeta?.status, 'idle', '未手改节点续聊完结时 AI 不可用应走本地增量兜底而非报自动提炼失败')
+      assert.equal(n2.distillMeta?.errorMessage, undefined)
+      assert.match(n2.conclusion, /关闭 PR #3/)
+      assert.equal(n2.conclusion, n2.distillMeta?.lastAutoText)
+
+      // User manually edits conclusion (`isUserEdited=true`)
+      const editedTree = s2.trees[0]
+      editedTree.nodes['n_pr'].conclusion = '主人手写保留：先观察社区反馈再统一收口。'
+      await worker.request('mindtree.saveState', { trees: [editedTree], prefs: s2.prefs })
+
+      // Round 3 (`isUserEdited=true` + host Claude CLI unauthenticated):
+      // switches to local heuristic & stages `pendingAutoConclusion`, NEVER overwriting user text and NOT flashing error
+      round = 3
+      aiMode = 'unauthenticated'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s3 = await worker.request('mindtree.loadState')
+      const n3 = s3.trees[0].nodes['n_pr']
+      assert.equal(n3.conclusion, '主人手写保留：先观察社区反馈再统一收口。', '必须严格保护主人手写结论')
+      assert.equal(n3.distillMeta?.status, 'idle')
+      assert.equal(n3.distillMeta?.errorMessage, undefined)
+      assert.match(n3.distillMeta?.pendingAutoConclusion ?? '', /Issue #2/)
+
+      // Round 4 (`isUserEdited=true` + pure process-receipt turn):
+      // settles cleanly to `idle` without overwriting user text and without flashing error
+      round = 4
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s4 = await worker.request('mindtree.loadState')
+      const n4 = s4.trees[0].nodes['n_pr']
+      assert.equal(n4.conclusion, '主人手写保留：先观察社区反馈再统一收口。')
+      assert.equal(n4.distillMeta?.status, 'idle', '纯过程播报不应误报为自动提炼失败')
+      assert.equal(n4.distillMeta?.errorMessage, undefined)
+
+      // Round 5 (`isUserEdited=true` + genuine runtime AI timeout):
+      // preserves user text AND truthfully surfaces `status='error'` with clear timeout reason
+      round = 5
+      aiMode = 'timeout'
+      await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await handle!.waitForIdleDistills()
+      const s5 = await worker.request('mindtree.loadState')
+      const n5 = s5.trees[0].nodes['n_pr']
+      assert.equal(n5.conclusion, '主人手写保留：先观察社区反馈再统一收口。', 'AI 超时绝不能覆盖主人手写结论')
+      assert.equal(n5.distillMeta?.status, 'error', '手改节点遇到真实 AI 超时仍应如实暴露错误状态')
+      assert.match(n5.distillMeta?.errorMessage ?? '', /超时/)
+    } finally {
+      await worker.deactivate()
+    }
+  })
 })
