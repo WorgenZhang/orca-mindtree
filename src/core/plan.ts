@@ -1,4 +1,8 @@
 import { isInternalOrchestrationUserMessage } from './distill.ts'
+import { ContextError } from './context.ts'
+import { judgeDecision } from './decide.ts'
+import { doubtText, type DraftParagraph, type Reading, type Said } from './paragraphs.ts'
+import { checkList, checkText } from './refs.ts'
 import type { ChatHistoryResult, MindTree } from './types.ts'
 
 export const PLAN_MARKER = 'MINDTREE_PLAN_V1'
@@ -35,7 +39,7 @@ export function planMaterial(
   let excluded = 0
   const evidence: Evidence[] = []
   if (doc.markdown.trim()) {
-    for (const [index, part] of paragraphs(doc.markdown).entries()) {
+    for (const [index, part] of splitParagraphs(doc.markdown).entries()) {
       if (part.end > 6000 || index >= 100) {
         limited = true
         break
@@ -71,7 +75,7 @@ export function planMaterial(
   return { mode: summary ? 'summary' : 'changes', title, limited, excluded, evidence: [...evidence, ...chat] }
 }
 
-function paragraphs(markdown: string) {
+export function splitParagraphs(markdown: string) {
   const parts: { start: number; end: number; text: string }[] = []
   let start = 0
   for (const gap of markdown.matchAll(/\r?\n(?:[ \t]*\r?\n)+|\r?\n$/g)) {
@@ -98,8 +102,17 @@ export function planPrompt(material: Material, request: string): string {
   return PLAN_RULES + '\n' + JSON.stringify({ request, ...material })
 }
 
-export type Change = { target: string; status: string; text: string; ref: string; quote: string; before: string }
-export function parsePlanReply(raw: string, request: string, material: Material, summary = ''): Change[] {
+export type Change = {
+  target: string; status: string; text: string; ref: string; quote: string; before: string
+  // Selected sources only: every message it rests on, and why the category was lowered.
+  refs?: string[]
+  why?: string
+  said?: Said
+  id?: string
+  // A first text, paragraph by paragraph.
+  paragraphs?: DraftParagraph[]
+}
+export function parsePlanReply(raw: string, request: string, material: Material, summary = '', sourced?: Reading): Change[] {
   const invalid = new Error('Bot 输出格式或证据无效，未写入。请核对材料后重试。')
   if (raw.length > 50000) throw invalid
   let result
@@ -123,8 +136,36 @@ export function parsePlanReply(raw: string, request: string, material: Material,
       !evidence.text.includes(row.quote)
     )
       throw invalid
-    const { target, status, ref, quote } = row
+    let { target, status } = row
+    const { ref, quote } = row
+    let refs: string[] | undefined
+    let why: string | undefined
+    let said: Said | undefined
+    if (sourced && material.mode === 'changes') {
+      refs = row.refs === undefined ? [ref] : row.refs
+      if (!Array.isArray(refs) || refs.length > 20 || refs.some((r) => typeof r !== 'string') || !refs.includes(ref))
+        throw new ContextError('Bot 回复的依据列表无效（须为编号列表并包含 ref），未采用。', 'SHAPE')
+      refs = checkList(refs, sourced)
+      // A decision with gaps in its material is refused as before. Otherwise it is lowered.
+      if (status === '决策' && !material.limited && !material.excluded) {
+        const verdict = evidence.role === 'document' ? undefined : judgeDecision(sourced.lines, refs, quote, ref)
+        if (verdict && !verdict.ok) why = verdict.why
+        else if (verdict) said = { ref: verdict.ref, start: verdict.start, length: verdict.length, why: verdict.why }
+      }
+    }
     const text = row.text.trim()
+    if (sourced && refs) {
+      const echo = material.evidence.some((e) => e.role === 'document' && e.text.trim() === text)
+      // The saved text may hold older numbers. A new or replaced paragraph may not reuse them.
+      const { doubtful } = echo ? { doubtful: [] } : checkText(text, sourced, refs, '的一项')
+      if (doubtful.length) why = doubtText(doubtful)
+      if (why && (status === '决策' || doubtful.length)) {
+        if (target !== 'NEW') why += '，因此不替换原段，改为文末新增'
+        status = '待核实'
+        target = 'NEW'
+        said = undefined
+      }
+    }
     let before = ''
     if (material.mode === 'summary') {
       if (
@@ -159,7 +200,7 @@ export function parsePlanReply(raw: string, request: string, material: Material,
       )
         continue
     }
-    if (before !== text) changes.push({ target, status, ref, quote, before, text })
+    if (before !== text) changes.push({ target, status, ref, quote, before, text, ...(refs ? { refs } : {}), ...(why ? { why } : {}), ...(said ? { said } : {}) })
   }
   return changes
 }
@@ -184,7 +225,7 @@ export function applyChanges(doc: PlanDoc, changes: Change[], selected: unknown)
     edits.set(row.index, row.text.trim())
   }
   let { markdown, summary } = doc
-  const parts = paragraphs(markdown)
+  const parts = splitParagraphs(markdown)
   const additions: string[] = []
   const replacements: { start: number; end: number; text: string }[] = []
   changes.forEach(({ target, status, before }, i) => {

@@ -74,8 +74,16 @@ export async function world(bound: boolean, body: (w: any) => Promise<void>) {
   }
   let worker = await mount()
   let revision = 0
-  const plan = async (action: string, extra: object = {}, nodeId = branch) => {
-    const r = (await backend.plan!({ action, treeId: tree.id, rootId: root, nodeId, revision, ...extra })) as any
+  // The choice a page shows when the user starts a run. It goes with every later request of it.
+  const shownBy = new Map<string, object>()
+  const plan = async (action: string, extra: any = {}, nodeId = branch) => {
+    let shown: object = {}
+    if (action === 'prepare' && !('selectionPrint' in extra) && !extra.summaryOnly) {
+      const { selection } = ((await backend.plan!({ action: 'context', treeId: tree.id, rootId: root, nodeId })) as any).context
+      if (selection.sources.length) shown = { selectionRevision: selection.revision, selectionPrint: selection.print }
+    } else if (action === 'send' || action === 'retry') shown = shownBy.get(extra.request) ?? {}
+    const r = (await backend.plan!({ action, treeId: tree.id, rootId: root, nodeId, revision, ...shown, ...extra })) as any
+    if (action === 'prepare') shownBy.set(r.request, shown)
     if (r.doc) revision = r.doc.revision
     return r
   }

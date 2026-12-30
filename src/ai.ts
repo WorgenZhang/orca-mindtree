@@ -54,6 +54,8 @@ export interface AiExtractOptionsResult {
 export interface AiDistillResult {
   conclusion: string
   source: 'ai' | 'heuristic'
+  // `conclusion` is the unchecked JSON answer.
+  structured?: boolean
   aiFailed?: boolean
   error?: string
 }
@@ -71,6 +73,8 @@ export interface DistillConclusionInput {
   allowHeuristicFallback?: boolean
   /** Complete request of a run with selected sources. Nothing is added to it. */
   prompt?: string
+  // The prompt asks for JSON. Such an answer is returned as it is, for the caller to check.
+  structured?: boolean
 }
 
 export interface AiAssist {
@@ -665,6 +669,7 @@ export function createAiAssist(options?: {
             ? Math.min(60_000, Math.max(distillTimeoutMs, 30_000 + descendantCount * 1_000))
             : distillTimeoutMs
         const raw = await invokeModel(prompt, effectiveDistillTimeoutMs)
+        if (raw && params.structured && /^(?:```(?:json)?\s*)?\{/i.test(raw.trim())) return { conclusion: raw.trim(), source: 'ai', structured: true }
         if (raw) {
           if (hasSubtreeInput && params.lineage) {
             // Parent node with effective bottom-most subtree leaves:

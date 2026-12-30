@@ -4,8 +4,11 @@ import { isPlanChat, type BeforeSend, type OrcaCli } from './cli.ts'
 import { isValidChatId, normalizeChatId, type MindNode, type MindTree } from './core/types.ts'
 import { acceptPendingConclusion, clearCandidate, computeChatSourceVersion, getAncestors, stageRunCandidate } from './core/tree.ts'
 import type { DispatchContext } from './core/prompts.ts'
-import { assertRefs, checkCandidate, ContextError, legendFor, refsIn, type CandidateToken, type ContextSelection, type ContextSource } from './core/context.ts'
-import { createContextStore, trackWrites, type TrackedStorage, markOf, publicEvidence, sha, tagNumber, treeDigest, type Evidence, type Run, type ContextStore, type EvidenceWindow, type Frozen } from './context.ts'
+import { checkCandidate, ContextError, legendFor, type CandidateToken, type ContextSelection, type ContextSource } from './core/context.ts'
+import { doubtText, follow, isHeading, lower, markFor, newId, normal, parseParagraphs, settleStatus, shown, textPrint, withMarks, type Cite, type DraftParagraph, type Marked, type ParagraphMark, type Reading } from './core/paragraphs.ts'
+import { checkText, looseIn } from './core/refs.ts'
+import { createContextStore, printOf, publicSources, windowsOf, trackWrites, type TrackedStorage, markOf, publicEvidence, sha, tagNumber, treeDigest, type Evidence, type Run, type ContextStore, type EvidenceWindow, type Frozen } from './context.ts'
+import type { MaterialLine } from './core/context.ts'
 import {
   applyChanges,
   type Change,
@@ -14,6 +17,7 @@ import {
   planMaterial,
   planPrompt,
   parsePlanReply,
+  splitParagraphs,
   type PlanDoc
 } from './core/plan.ts'
 
@@ -22,6 +26,8 @@ import {
   groupNotes,
   firstCandidate,
   parseRebuild,
+  parseSourced,
+  type Note,
   rebuildPrompt,
   sourcedChangesPrompt,
   dispatchContextSection,
@@ -31,7 +37,7 @@ import {
   type Batch
 } from './core/rebuild.ts'
 import type { PlanHistory } from './history.ts'
-type Round = { batches: Batch[]; index: number; notes: string[]; token: string; gaps: string[]; level: number }
+type Round = { batches: Batch[]; index: number; notes: Note[]; done: number; token: string; gaps: string[]; level: number }
 function coverage(h: PlanHistory) {
   const stamp = (at?: number) => (at ? new Date(at).toISOString() : '')
   return {
@@ -48,9 +54,10 @@ function progress(r: Round) {
     : '第 ' + r.level + ' 轮整理 · ' + (r.index + 1) + '/' + r.batches.length
 }
 // Bump when the request format or rules change.
-const PROMPT_VERSION = PLAN_MARKER + '/sources-2'
+const PROMPT_VERSION = PLAN_MARKER + '/sources-4'
 type Kind = Evidence['kind']
-type StoredDoc = PlanDoc & { evidence?: Run[] }
+// `marks` belong to exactly the paragraphs of the text `marked` is the hash of.
+type StoredDoc = PlanDoc & { evidence?: Run[]; marks?: ParagraphMark[]; marked?: string }
 export type DispatchRequest = {
   treeId: string
   nodeId: string
@@ -72,7 +79,7 @@ export type PlanHost = {
   aiEnabled?(): Promise<boolean>
   // The existing distillation backend, given one complete request. Must call the model
   // in the same tick, so nothing can change between the last check and the call.
-  distill?(request: { title: string; prompt: string; reply: string[]; auto: boolean; enableAi: boolean }): Promise<{ conclusion: string; source: 'ai' | 'heuristic'; error?: string }>
+  distill?(request: { title: string; prompt: string; reply: string[]; auto: boolean; enableAi: boolean }): Promise<{ conclusion: string; source: 'ai' | 'heuristic'; structured?: boolean; error?: string }>
   // Persist one tree. Called with the serialize lock held.
   saveTree?(tree: MindTree): Promise<void>
 }
@@ -89,20 +96,57 @@ type Answer = {
   // The message had left before the cancellation. Its reply will not be used.
   cancelled?: boolean
   candidate?: Change[]
-  selection?: ContextSelection
-  sources?: ContextSelection['sources']
+  // Where each number in the candidate points to.
+  cites?: PublicCite[]
+  selection?: PublicSelection
+  sources?: PublicSelection['sources']
+  messages?: Awaited<ReturnType<ContextStore['listMessages']>>
+  message?: Awaited<ReturnType<ContextStore['readMessage']>>
+  // The words behind a decision, read from the chat when asked.
+  quote?: { text: string; sentence: string }
+  paragraphs?: { key: string; state: 'ok' | 'invalid' | 'unreadable' | 'none' | 'unlinked'; loose?: string[]; cites: { run: string; ref: string; state: string; error?: string }[] }[]
   inspection?: Awaited<ReturnType<ContextStore['inspect']>>
   audit?: Awaited<ReturnType<ContextStore['audit']>>
   context?: {
-    selection: ContextSelection
+    selection: PublicSelection
     parent: { title: string; chars: number } | null
     evidence: ReturnType<typeof publicEvidence>[]
-    waiting: (ReturnType<typeof publicEvidence> & { outdated: string }) | null
+    waiting: (ReturnType<typeof publicEvidence> & { outdated: string; paragraphs: PublicParagraph[] }) | null
+    // What each paragraph of the saved text rests on, in order.
+    paragraphs: PublicParagraph[]
     unrecorded: boolean
     earlierUnrecorded: boolean
     modified: boolean
   }
 }
+// `print` stands for exactly this choice. A page sends back the one it shows.
+type PublicSelection = Omit<ContextSelection, 'sources'> & { sources: ReturnType<typeof publicSources>; print: string }
+const publicSelection = (s: ContextSelection): PublicSelection => ({ ...s, sources: publicSources(s.sources), print: printOf(s) })
+type PublicCite = {
+  run: string; ref: string; role: 'user' | 'assistant'; at: number | null; id: string
+  botId: string; botName: string; chatId: string; chatTitle: string; reply: boolean
+}
+type PublicParagraph = {
+  key: string; text: string; cites: PublicCite[]
+  // Numbers in the text that no linked message stands for.
+  loose?: string[]
+  // Called a decision before quotes were checked.
+  old?: boolean
+} & Omit<ParagraphMark, 'cites' | 'print'>
+/** Where a cited message is. Its text is not kept, so it cannot be shown from here. */
+function publicCite(windows: readonly EvidenceWindow[], { run, ref, mark }: Cite): PublicCite {
+  const tag = ref.split('-')[0]
+  const w = windows.find((x) => x.tag === tag)
+  return {
+    run, ref, role: mark[2] === 'U' ? 'user' : 'assistant', at: mark[1], id: mark[0].slice(-8), reply: tag === 'R',
+    botId: w?.botId ?? '', botName: w?.botName ?? '', chatId: w?.chatId ?? '', chatTitle: w?.chatTitle ?? ''
+  }
+}
+const publicParagraphs = (list: readonly Marked[], runs: readonly Run[]): PublicParagraph[] =>
+  list.map((one) => ({ text: one.text, mark: shown(one) })).map(({ text, mark: { cites, print: _, ...mark } }) => ({
+    key: mark.id ?? textPrint(text), text: text.length > 60 ? text.slice(0, 60) + '…' : text, ...mark,
+    cites: (cites ?? []).map((c) => publicCite(windowsOf(runs.find((r) => r.id === c.run) ?? ({ windows: [] } as unknown as Run)), c))
+  }))
 type Snapshot = {
   kind: Kind
   cutoff: number
@@ -131,6 +175,7 @@ type Job = Snapshot & {
   // The current step definitely produced nothing usable, so it may be sent again.
   failed?: boolean
   selectionRevision: number
+  selectionPrint: string
   binding: string
   messageId?: string
   reading?: boolean
@@ -144,7 +189,7 @@ type Input = Record<string, unknown>
 const stale = '正文版本、主线或材料已变化，请重新加载并核对。'
 const keyFor = (tree: MindTree) => 'mindtree.plan.' + treeDigest(tree)
 const rangesOf = (run: Run) => run.windows.flatMap((w) => w.ranges.map((r) => ({ ...w, ...r }) as unknown as ContextSource))
-const clientDoc = ({ evidence: _, ...doc }: StoredDoc): PlanDoc => doc
+const clientDoc = ({ evidence: _, marks: _m, marked: _p, ...doc }: StoredDoc): PlanDoc => doc
 const taskOf = (node: MindNode) => ({ title: node.title, prompt: node.prompt ?? '', role: node.role })
 const isDispatch = (kind: Kind) => kind === 'dispatch' || kind === 'followup'
 function parentText(tree: MindTree, node: MindNode, doc: PlanDoc) {
@@ -161,6 +206,27 @@ function bindingFor(tree: MindTree, node: MindNode, doc: PlanDoc, selection: Con
     selection.includeParent ? sha(parentText(tree, node, doc)) : ''
   ])
 }
+
+/** What the send confirmation says about single messages chosen in a window. */
+function pickText(w: EvidenceWindow): string {
+  const said = w.ranges.flatMap(({ pick }) => (!pick ? [] : [pick.mode === 'only' ? '仅所选' : '已排除 ' + pick.count + ' 条']))
+  return said.length ? '（' + [...new Set(said)].join('，') + '）' : ''
+}
+
+type Adoption = { changes: Change[]; selected: unknown; taken: Map<number, Marked[]> }
+const UNSEEN = '来源选择与你看到的不一致，未发送。请刷新后重新核对。'
+/** The request must name the choice its page shows. A missing one says the page does not know it. */
+function checkShown(selection: ContextSelection, input: Input): void {
+  if (input.selectionRevision === undefined || input.selectionPrint === undefined)
+    throw new ContextError('请求没有说明页面当时显示的来源选择，未发送。请刷新后重试。', 'STALE')
+  if (input.selectionRevision !== selection.revision) throw new ContextError('来源选择已变化，请重新核对。', 'STALE')
+  if (input.selectionPrint !== printOf(selection)) throw new ContextError(UNSEEN, 'STALE')
+}
+/** Paragraphs of a branch result that waits for adoption. */
+const waitingText = (run: Run): Marked[] =>
+  (run.candidate?.paragraphs ?? []).map(({ cites, ...p }) => ({
+    text: p.text, mark: markFor(p, (ref) => ({ run: run.id, ...cites.find((c) => c.ref === ref)! }))
+  }))
 
 export function createPlanService(
   rawStorage: OrcaWorkerApi['storage'] | TrackedStorage,
@@ -218,7 +284,7 @@ export function createPlanService(
       throw new Error('正文存储异常，请先备份。')
     if (
       node.id === tree.rootId &&
-      !['read', 'cancel', 'context', 'sources', 'inspect', 'audit'].includes(String(input.action)) &&
+      !['read', 'cancel', 'context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick'].includes(String(input.action)) &&
       doc.revision !== input.revision
     )
       throw new Error(stale)
@@ -320,10 +386,10 @@ export function createPlanService(
       material,
       signature: '',
       prompt: '',
-      round: { batches, index: 0, notes: [], token: request, gaps, level: 1 },
+      round: { batches, index: 0, notes: [], done: 0, token: request, gaps, level: 1 },
       source:
         '接收方：' + selected.name + (kind === 'followup' ? '（原聊窗）' : '（新聊窗）') +
-        '\n来源：' + frozen.windows.map((w) => w.botName + ' · ' + w.chatId.slice(-8) + ' · ' + w.messages.length + ' 条').join('；') +
+        '\n来源：' + frozen.windows.map((w) => w.botName + ' · ' + w.chatId.slice(-8) + ' · ' + w.messages.length + ' 条' + pickText(w)).join('；') +
         '\n共 ' + frozen.lines.length + ' 条，' +
         (batches.length > 1 ? batches.length + ' 段加汇总，至少发送 ' + sends + ' 次' : '发送 1 次') +
         (kind === 'changes' ? '\n同时发送主线标题和已保存正文' + (cut.some((c) => c.startsWith('已保存')) ? '（仅开头部分）' : '') : '') +
@@ -361,7 +427,7 @@ export function createPlanService(
       const h = await full(origin.id)
       const hash = historyHash(origin, h)
       const batches = splitHistory(h)
-      const round = { batches, index: 0, notes: [], token: request, gaps: h.gaps, level: 1 }
+      const round = { batches, index: 0, notes: [], done: 0, token: request, gaps: h.gaps, level: 1 }
       const signature = crypto
         .createHash('sha256')
         .update(JSON.stringify([origin, tree.title, doc, selected.id, selected.name, selected.agent, hash]))
@@ -505,6 +571,21 @@ export function createPlanService(
     return ''
   }
 
+  /** The saved text of a node, paragraph by paragraph, with what is known about each. */
+  function markedText(tree: MindTree, node: MindNode, doc: StoredDoc, store: Awaited<ReturnType<ContextStore['load']>>): { list: Marked[]; runs: Run[] } {
+    if (node.id === tree.rootId) return { list: withMarks(doc.markdown, doc.marks, doc.marked), runs: doc.evidence ?? [] }
+    const runs = (node.evidenceIds ?? []).flatMap((id) => store.runs[id] ?? [])
+    const latest = runs.at(-1)
+    const texts = splitParagraphs(node.conclusion).map((p) => p.text)
+    // Derived from the adopted record each time, so no way of saving a tree can part text and evidence.
+    if (latest?.paragraphs) {
+      const marks = follow(latest.paragraphs, texts)
+      return { list: texts.map((text, i) => ({ text, mark: marks[i] })), runs }
+    }
+    const batch = Boolean(latest) && latest!.result?.hash === sha(node.conclusion.trim())
+    return { list: texts.map((text) => ({ text, mark: isHeading(text) ? { kind: 'heading' } : { kind: batch ? 'batch' : 'unrecorded' } })), runs }
+  }
+
   /** Metadata only. Opening a node never reads a chat. */
   async function describe({ tree, node, doc, selection }: Awaited<ReturnType<typeof load>>) {
     const store = await context.load(tree)
@@ -515,15 +596,20 @@ export function createPlanService(
     const text = root ? doc.markdown : node.conclusion.trim()
     const latest = runs.filter((r) => r.kind !== 'summary').at(-1)
     const waiting = node.contextRunId ? store.runs[node.contextRunId] : undefined
+    const { list } = markedText(tree, node, doc, store)
     return {
-      selection,
+      selection: publicSelection(selection),
+      paragraphs: publicParagraphs(list, runs),
       parent: node.parentId
         ? { title: tree.nodes[node.parentId]?.title ?? '', chars: parentText(tree, node, doc).length }
         : null,
       evidence: runs.map(publicEvidence),
       // A dispatch without an adopted result is shown, but is not evidence.
       waiting: waiting && !waiting.cancelled && !runs.some((r) => r.run === waiting.id)
-        ? { ...publicEvidence(waiting), outdated: outdated(node, store, waiting) }
+        ? {
+            ...publicEvidence(waiting), outdated: outdated(node, store, waiting),
+            paragraphs: publicParagraphs(waitingText(waiting), [waiting])
+          }
         : null,
       unrecorded: Boolean(text.trim()) && !latest,
       earlierUnrecorded: Boolean(latest) && runs[0].base.hash !== sha(''),
@@ -559,22 +645,52 @@ export function createPlanService(
     const branch = node.id !== tree.rootId
     const action = input.action
     if (action !== 'read' && action !== 'save' && action !== 'cancel' && action !== 'context') requireLocal()
-    if (branch && !['context', 'sources', 'inspect', 'audit', 'prepare', 'send', 'result', 'retry', 'cancel'].includes(String(action)))
+    if (branch && !['context', 'sources', 'inspect', 'audit', 'quote', 'messages', 'message', 'pick', 'prepare', 'send', 'result', 'retry', 'cancel'].includes(String(action)))
       throw new Error('该操作仅用于主线。')
     if (action === 'read') return { doc: clientDoc(doc) }
     if (action === 'context') return { context: await describe(loaded) }
-    if (action === 'sources') {
-      const sources = await context.normalize(input.sources, selection.sources)
+    if (action === 'messages' || action === 'message') {
+      const source = selection.sources.find((s) => s.id === input.sourceId)
+      if (!source) throw new ContextError('这个来源已移除或更换，请刷新。', 'STALE')
+      return action === 'message'
+        ? { message: await context.readMessage(source, input.key) }
+        : { messages: await context.listMessages(source, input) }
+    }
+    if (action === 'sources' || action === 'pick') {
+      if (action === 'pick') {
+        if (input.selectionRevision !== selection.revision) throw new ContextError('来源选择已在别处修改，请刷新后重试。', 'STALE')
+        if (!selection.sources.some((s) => s.id === input.sourceId)) throw new ContextError('这个来源已移除或更换，请刷新。', 'STALE')
+      }
+      const sources = action === 'pick'
+        ? await Promise.all(selection.sources.map((s) => (s.id === input.sourceId ? context.pickMessages(s, input, now()) : s)))
+        : await context.normalize(input.sources, selection.sources)
       await load(input)
-      const saved = await context.save(tree, node.id, input.selectionRevision, sources, branch && input.includeParent === true)
+      const saved = await context.save(tree, node.id, input.selectionRevision, sources, branch && (action === 'pick' ? selection.includeParent : input.includeParent === true))
       // Any running execution, and any candidate, was built from the previous choice.
       jobs.delete(jobKey)
       if (branch) await dropCandidate(tree.id, node.id)
-      return { selection: saved }
+      return { selection: publicSelection(saved) }
     }
     if (action === 'inspect') return { inspection: await context.inspect(selection.sources, now()) }
     if (action === 'audit') {
       const store = await context.load(tree)
+      if (input.paragraphs === true) {
+        const { list: saved, runs } = markedText(tree, node, doc, store)
+        const list = saved.map((one) => ({ text: one.text, mark: shown(one) }))
+        const all = list.flatMap(({ mark }) => mark.cites ?? [])
+        const missing = { windows: [] } as unknown as Run
+        const states = await context.auditCites(all.map((c) => ({ run: runs.find((r) => r.id === c.run) ?? missing, ref: c.ref, mark: c.mark })))
+        let at = 0
+        return {
+          paragraphs: list.map(({ text, mark }) => {
+            const cites = (mark.cites ?? []).map((c) => ({ run: c.run, ref: c.ref, ...states[at++] }))
+            const has = (state: string) => cites.some((c) => c.state === state)
+            // Linked messages can all be there while the text still names others.
+            const state = has('invalid') ? 'invalid' : has('unreadable') ? 'unreadable' : mark.loose ? 'unlinked' : cites.length ? 'ok' : 'none'
+            return { key: mark.id ?? textPrint(text), state, ...(mark.loose ? { loose: mark.loose } : {}), cites }
+          })
+        }
+      }
       if (input.id === undefined) {
         // Without an id: the dispatch still waiting for adoption, if there is one.
         const waiting = node.contextRunId ? store.runs[node.contextRunId] : undefined
@@ -583,6 +699,18 @@ export function createPlanService(
       const run = branch ? store.runs[String(input.id)] : doc.evidence?.find((r) => r.id === input.id)
       if (!run || run.nodeId !== node.id) throw new Error('找不到这次提炼的依据记录。')
       return { audit: await context.audit(run) }
+    }
+    if (action === 'quote') {
+      const store = await context.load(tree)
+      const waiting = node.contextRunId ? store.runs[node.contextRunId] : undefined
+      const { list, runs } = input.waiting === true && waiting
+        ? { list: waitingText(waiting), runs: [waiting] }
+        : markedText(tree, node, doc, store)
+      const mark = list.find(({ mark }) => mark.id === input.paragraph && mark.said)?.mark
+      const cite = mark?.cites?.find((c) => c.ref === mark.said!.ref)
+      const run = runs.find((r) => r.id === cite?.run)
+      if (!mark || !cite || !run) throw new ContextError('这一段没有记录用户原话。', 'STALE')
+      return { quote: await context.readQuote(run, cite.ref, cite.mark, mark.said!) }
     }
     if (action === 'origin') {
       const origin = await original(tree)
@@ -619,8 +747,9 @@ export function createPlanService(
     if (action === 'prepare') {
       const sourced = selection.sources.length > 0 && input.summaryOnly !== true
       if (branch && !sourced) throw new Error('请先添加参考来源。')
-      if (sourced && input.selectionRevision !== undefined && input.selectionRevision !== selection.revision)
-        throw new ContextError('来源选择已变化，请重新核对。', 'STALE')
+      // A page that shows sources must not fall through to the default binding either.
+      const claims = input.summaryOnly !== true && (input.selectionRevision !== undefined || input.selectionPrint !== undefined)
+      if (sourced || claims) checkShown(selection, input)
       if (!sourced && !doc.markdown.trim() && input.summaryOnly !== true && !input.historyHash)
         throw new Error('请先读取并核对主线原窗的历史范围。')
       const request = crypto.randomUUID()
@@ -631,9 +760,13 @@ export function createPlanService(
       if (!sourced && snap.round && input.historyHash !== snap.historyHash)
         throw new Error('历史已变化，请重新读取并核对范围。')
       if (jobs.size >= 32 && !jobs.has(jobKey)) throw new Error('同时提炼过多，请稍后重试。')
-      jobs.set(jobKey, {
-        ...snap, nodeId: node.id, startedAt, sends: 0, chats: [], selectionRevision: selection.revision,
-        binding: loaded.binding, request, expires: now() + 15 * 60_000
+      // Under the lock no choice can be saved between this check and the registered job.
+      await serialize(async () => {
+        if (sourced || claims) checkShown((await load(input)).selection, input)
+        jobs.set(jobKey, {
+          ...snap, nodeId: node.id, startedAt, sends: 0, chats: [], selectionRevision: selection.revision, selectionPrint: printOf(selection),
+          binding: loaded.binding, request, expires: now() + 15 * 60_000
+        })
       })
       return { request, source: snap.source, segments: snap.round?.batches.length ?? 1 }
     }
@@ -642,12 +775,19 @@ export function createPlanService(
     let recheck: (() => Promise<void>) | undefined
     if (action !== 'save') {
       if (!job || job.request !== input.request) throw new Error('候选已失效，请重新提炼。')
+      if (job.frozen && (action === 'send' || action === 'retry'))
+        await serialize(async () => {
+          const current = await load(input)
+          checkShown(current.selection, input)
+          if (job.selectionPrint !== input.selectionPrint) throw new ContextError(UNSEEN, 'STALE')
+        })
       const checkBinding = async () => {
         const current = await load(input)
         if (
           current.jobKey !== jobKey ||
           job.binding !== current.binding ||
           jobs.get(jobKey) !== job ||
+          (job.frozen && printOf(current.selection) !== job.selectionPrint) ||
           revoked.has(job.request) ||
           job.expires <= now()
         )
@@ -840,7 +980,7 @@ export function createPlanService(
         if (job.binding !== loaded.binding) throw new Error(stale)
         if (job.candidate) {
           if (job.frozen) await verify()
-          return { candidate: job.candidate }
+          return { candidate: job.candidate, ...candidateCites(job) }
         }
         if (!job.chatId || !cli.readChatHistory) throw new Error('未确认提炼会话。')
         if (job.reading) return { pending: true }
@@ -867,7 +1007,9 @@ export function createPlanService(
           if (!raw) throw unusable('Bot 未返回可核验的正文，请检查独立聊窗后重新读取。')
           const r = job.round
           const final = !r || r.batches.length === 1
-          let text = ''
+          const lines = job.frozen?.lines ?? []
+          const about = { material: lines.map((l) => l.ref), literal: () => lines.map((l) => l.text), lines }
+          let notes: Note[] = []
           try {
             if (final && job.kind !== 'first')
               job.candidate = parsePlanReply(
@@ -883,33 +1025,29 @@ export function createPlanService(
                       ]
                     }
                   : job.material,
-                doc.summary
+                doc.summary,
+                job.frozen ? { ...about, allowed: batchRefs(r!.batches[0]) } : undefined
               )
             else {
-              text = parseRebuild(raw, r!.token, final)
-              if (job.frozen) assertRefs(text, batchRefs(r!.batches[r!.index]))
-              if (final) job.candidate = [firstCandidate(text, r!.gaps)]
-            }
-            if (job.frozen && job.kind === 'changes' && final) {
-              // Numbers already in the saved text stay valid there. New ones must be in this request.
-              const saved = job.material.evidence.flatMap((e) => refsIn(e.text))
-              const seen = batchRefs(r!.batches[0])
-              for (const row of job.candidate!) {
-                assertRefs(row.ref, seen)
-                assertRefs(row.text, [...seen, ...saved])
-              }
+              const parsed = job.frozen
+                ? parseSourced(raw, r!.token, final, r!.batches[r!.index], about)
+                : { text: parseRebuild(raw, r!.token, final), notes: [] as Note[], paragraphs: undefined }
+              notes = job.frozen ? parsed.notes : [parsed.text]
+              if (final) job.candidate = [{ ...firstCandidate(parsed.text, r!.gaps), ...(parsed.paragraphs ? { paragraphs: parsed.paragraphs.map((p) => ({ ...p, id: newId() })) } : {}) }]
             }
           } catch (error) {
             job.candidate = undefined
             throw unusable(error instanceof Error ? error.message : String(error))
           }
           if (r && !final) {
-            const notes = [...r.notes, text]
-            const next = notes.length === r.batches.length
+            const all = [...r.notes, ...notes]
+            const done = r.done + 1
+            const next = done === r.batches.length
             job.round = {
-              batches: next ? groupNotes(notes) : r.batches,
-              index: next ? 0 : notes.length,
-              notes: next ? [] : notes,
+              batches: next ? groupNotes(all, r.batches.length) : r.batches,
+              index: next ? 0 : done,
+              notes: next ? [] : all,
+              done: next ? 0 : done,
               token: crypto.randomUUID(),
               gaps: r.gaps,
               level: r.level + Number(next)
@@ -918,16 +1056,17 @@ export function createPlanService(
             return { pending: true, ...(await step()) }
           }
           if (jobs.get(jobKey) !== job) throw new Error(stale)
-          return { candidate: job.candidate }
+          return { candidate: job.candidate, ...candidateCites(job) }
         } finally {
           job.reading = false
         }
       }
       if (action !== 'adopt' || !job.candidate) throw new Error('候选校验失败。')
     }
+    const adoption = action === 'adopt' ? readAdoption(job!, input.selected) : undefined
     const { markdown, summary } =
-      action === 'adopt'
-        ? applyChanges(doc, job!.candidate!, input.selected)
+      adoption
+        ? applyChanges(doc, adoption.changes, adoption.selected)
         : { markdown: input.markdown, summary: input.summary ?? doc.summary }
     if (summary !== undefined && (typeof summary !== 'string' || summary.length > 120 || /[\r\n]/.test(summary)))
       throw new Error('卡片摘要须为 120 字以内的单行文本。')
@@ -946,10 +1085,15 @@ export function createPlanService(
       if (action === 'adopt' && job?.frozen) await recheck!()
       if (action === 'adopt' && jobs.get(jobKey) !== job) throw new Error(stale)
       const evidence = [...(current.doc.evidence ?? [])]
-      if (action === 'adopt' && job) {
-        const picked = input.selected as { index: number; text: string }[]
+      const before = withMarks(current.doc.markdown, current.doc.marks, current.doc.marked)
+      const texts = splitParagraphs(markdown).map((p) => p.text)
+      let marks = action === 'adopt' ? undefined : follow(before, texts)
+      if (adoption && job) {
+        const picked = adoption.selected as { index: number; text: string }[]
+        const base = evidenceFor(job, tree, node, doc)
+        marks = marksAfter(job, adoption, base.id, before, texts)
         evidence.push({
-          ...evidenceFor(job, tree, node, doc),
+          ...base,
           adoptedAt: now(),
           result: { revision: doc.revision + 1, hash: sha(markdown) },
           ...(picked.some((row) => row.text.trim() !== job.candidate![row.index].text.trim()) ? { edited: true } : {}),
@@ -962,12 +1106,107 @@ export function createPlanService(
         markdown,
         ...(summary !== undefined ? { summary } : {}),
         ...(action === 'adopt' && job ? { source: job.source.replaceAll('\n', ' · ') + ' · ' + job.chatId } : {}),
-        ...(evidence.length ? { evidence } : {})
+        ...(evidence.length ? { evidence } : {}),
+        ...(texts.length ? { marks, marked: textPrint(markdown) } : {})
       }
       await storage.set(key, JSON.parse(JSON.stringify(next)))
       jobs.delete(jobKey)
       return { doc: clientDoc(next) }
     })
+  }
+
+  /** Messages behind the numbers of a candidate, for the screen it is judged on. */
+  function candidateCites(job: Job): { cites?: PublicCite[] } {
+    if (!job.frozen || !job.candidate) return {}
+    const refs = [...new Set(job.candidate.flatMap((c) => [...(c.refs ?? []), ...(c.paragraphs ?? []).flatMap((p) => p.refs)]))]
+    return { cites: refs.map((ref) => publicCite(job.windows, citeOf(job, '', ref)!)) }
+  }
+  const citeOf = (job: Job, run: string, ref: string): Cite | undefined => {
+    const line = job.frozen!.lines.find((l) => l.ref === ref)
+    return line && { run, ref, mark: markOf(line) }
+  }
+  /**
+   * What the user took. For a first text the page names the paragraphs it kept by id, with new
+   * words where they were changed. Without ids only the text is known, and paragraphs with the
+   * same words cannot be told apart.
+   */
+  function readAdoption(job: Job, selected: unknown): Adoption {
+    const invalid = () => new Error('勾选或候选校验失败，请逐项确认。')
+    const taken = new Map<number, Marked[]>()
+    const mark = (p: DraftParagraph): ParagraphMark => (job.frozen ? markFor(p, (ref) => citeOf(job, '', ref)) : { kind: 'batch' })
+    const changes = [...job.candidate!]
+    if (!Array.isArray(selected)) return { changes, selected, taken }
+    const rows = selected.map((row) => {
+      const change = changes[row?.index]
+      const all = change?.paragraphs
+      if (!change) return row
+      if (all && change.target === 'FIRST') {
+        const drafted = all.map((p): Marked => ({ text: p.text, mark: mark(p) }))
+        const lead = splitParagraphs(change.text).slice(0, -all.length).map((p): Marked => ({ text: p.text, mark: { kind: 'note' } }))
+        // Older pages name positions instead, which is just as definite.
+        const parts = row.parts ?? (row.text === undefined && Array.isArray(row.keep) ? row.keep.map((i: unknown) => ({ id: all[i as number]?.id })) : undefined)
+        if (parts === undefined) {
+          if (typeof row.text !== 'string') return row
+          const texts = splitParagraphs(row.text.trim()).map((p) => p.text)
+          const marks = follow([...lead, ...drafted], texts)
+          taken.set(row.index, texts.map((text, i) => ({ text, mark: marks[i] })))
+          return row
+        }
+        if (row.text !== undefined || !Array.isArray(parts) || !parts.length || new Set(parts.map((p) => p?.id)).size !== parts.length) throw invalid()
+        const kept = parts.map((part) => {
+          const at = all.findIndex((p) => p.id === part?.id)
+          if (at < 0 || (part.text !== undefined && (typeof part.text !== 'string' || !part.text.trim()))) throw invalid()
+          return { at, text: part.text as string | undefined }
+        }).sort((a, b) => a.at - b.at)
+        const own = kept.flatMap(({ at, text }): Marked[] => {
+          if (text === undefined || normal(text) === normal(all[at].text)) return [drafted[at]]
+          // The user's words. The evidence stays for reference, with this paragraph only.
+          const { id: _, ...from } = drafted[at].mark
+          return splitParagraphs(normal(text)).map((p) => ({
+            text: p.text, mark: from.kind === 'cited' ? { ...from, kind: 'edited', id: newId() } : { kind: 'manual' }
+          }))
+        })
+        const list = [...lead, ...own]
+        taken.set(row.index, list)
+        return { index: row.index, confirmed: row.confirmed, text: list.map((m) => m.text).join('\n\n') }
+      }
+      // A new paragraph starts with its category. The user's own words may no longer carry it.
+      if (change.target === 'NEW' && change.status === '决策' && job.frozen && typeof row.text === 'string' && row.text.trim() !== change.text.trim() &&
+          looseIn(row.text, change.refs ?? []).length)
+        changes[row.index] = { ...change, status: '待核实', said: undefined }
+      return row
+    })
+    return { changes, selected: rows, taken }
+  }
+  /** Marks of the text that results from an adoption. Only what was adopted brings evidence. */
+  function marksAfter(job: Job, { changes, selected, taken }: Adoption, run: string, before: Marked[], texts: string[]): ParagraphMark[] {
+    const picked = selected as { index: number; text: string }[]
+    const unfit = () => new Error('段落与依据无法对应，未写入。请放弃本次候选后重试。')
+    if (changes[picked[0].index].target === 'CARD') return before.map((b) => b.mark)
+    // The record of this adoption gets its id now. Until here the evidence had none.
+    const ours = (mark: ParagraphMark): ParagraphMark => ({ ...mark, id: mark.id ?? newId(), ...(mark.cites ? { cites: mark.cites.map((c) => ({ ...c, run })) } : {}) })
+    const mark = (p: DraftParagraph): ParagraphMark => (job.frozen ? markFor(p, (ref) => citeOf(job, run, ref)) : { kind: 'batch' })
+    const first = picked.find((p) => changes[p.index].target === 'FIRST')
+    if (first) {
+      const list = taken.get(first.index)
+      if (!list) return follow(splitParagraphs(changes[first.index].text).map((p) => ({ text: p.text, mark: { kind: 'batch' } })), texts)
+      if (list.length !== texts.length || list.some((m, i) => normal(m.text) !== normal(texts[i]))) throw unfit()
+      return list.map((m) => ours(m.mark))
+    }
+    const next = before.map((b) => b.mark)
+    const added: ParagraphMark[] = []
+    // In the order the text was put together, not the order they were ticked.
+    for (const { index, text } of [...picked].sort((a, b) => a.index - b.index)) {
+      const c = changes[index]
+      const whole = c.target === 'NEW' ? '【' + c.status + '】' + c.text : c.text
+      const own = mark({ text: whole, status: c.status, refs: c.refs ?? [], why: c.why, said: c.said })
+      const made: ParagraphMark = text.trim() === c.text.trim() ? own : job.frozen ? { ...own, kind: 'edited' } : { kind: 'manual' }
+      if (c.target === 'NEW') added.push(ours(made))
+      else next[Number(c.target.slice(1)) - 1] = ours(made)
+    }
+    const all = [...next, ...added]
+    if (all.length !== texts.length) throw unfit()
+    return texts.map((text, i) => (isHeading(text) ? { kind: 'heading', id: all[i].id ?? newId() } : { ...all[i], id: all[i].id ?? newId() }))
   }
 
   /**
@@ -1075,14 +1314,15 @@ export function createPlanService(
     if (!runId) throw new ContextError('该节点已选择参考来源，但还没有按此派发，没有可提炼的回复。', 'NO_RUN')
     if (!host.distill || !host.saveTree) throw new Error('提炼接口不可用。')
     const turn = await context.takeTurn(opened!, nodeId)
-    const { run } = await checkRun(treeId, nodeId, runId, false)
+    const { run, material: before } = await checkRun(treeId, nodeId, runId, false)
     const seen = await context.readReply(run)
     const { botName } = await context.resolve({ botId: run.bot.id, chatId: run.chats.at(-1)! })
     const chat = (await cli.listChats(botName, true)).find((c) => normalizeChatId(c.id) === run.chats.at(-1))
     if (!seen.lines.length) throw new ContextError('本轮还没有可用的文字回复。', 'WAIT')
     if (!seen.closed && chat?.lastTurn?.state === 'open') throw new ContextError('Bot 仍在回复，请稍后再提炼。', 'WAIT')
     const texts = seen.lines.map((l) => l.text)
-    for (const text of texts) assertRefs(text, run.refs ?? [])
+    const literal = () => before.map((l) => l.text)
+    for (const text of texts) checkText(text, { allowed: run.refs ?? [], literal })
     const fit = fitReply(texts)
     const used = seen.lines.slice(fit.dropped)
     const reply = seen.window(used, fit.dropped || fit.cut ? ['本轮回复过长，仅后部参与提炼'] : [])
@@ -1112,20 +1352,32 @@ export function createPlanService(
         sources: legendFor(rangesOf(run), tagNumber(run.windows[0].tag) - 1),
         material: [...last.value.material].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
       },
-      fit.used
+      fit.used,
+      used.map((_, i) => 'R-A' + (i + 1))
     )
     last.confirm()
     const result = await host.distill({ title: run.task!.title, prompt: input.prompt, reply: fit.used, auto, enableAi: last.value.enableAi })
-    const conclusion = result.conclusion.trim()
-    if (!conclusion) throw new Error(result.error || '没有得到可用的结论。')
-    assertRefs(conclusion, run.refs ?? [])
+    if (!result.conclusion.trim()) throw new Error(result.error || '没有得到可用的结论。')
+    const paragraphs = distilled(result, run, fit.used, last.value.material)
+    const conclusion = paragraphs.map((p) => p.text).join('\n\n')
+    // What the numbers stand for, taken from the same reads the request was built on.
+    const marks = new Map(last.value.material.map((l) => [l.ref, markOf(l)]))
+    reply.messages.forEach((m, i) => marks.set('R-A' + (i + 1), m))
+    // The quote itself stays in the chat. Its place there is enough to show it again.
+    const cited = paragraphs.map(({ quote: _, quoteRef: _r, ...p }) => ({
+      ...p, id: newId(), cites: p.refs.map((ref) => {
+        const mark = marks.get(ref)
+        if (!mark) throw new ContextError('段落依据 ' + ref + ' 找不到对应消息，未写入。', 'REFS')
+        return { ref, mark }
+      })
+    }))
     const id = crypto.randomUUID()
     await serialize(async () => {
       const { tree, node, store, run: live, reply: again } = await checkRun(treeId, nodeId, runId)
       context.compareReply(reply, again!)
       context.applyTurn(store, nodeId, turn)
       Object.assign(live, {
-        reply, candidate: { id, hash: sha(conclusion), at: now() },
+        reply, candidate: { id, hash: sha(conclusion), at: now(), paragraphs: cited },
         distill: { engine: result.source, material: input.material && result.source === 'ai' }
       })
       const why = outdated(node, store, live)
@@ -1137,6 +1389,37 @@ export function createPlanService(
       }))
     })
     return { conclusion, source: result.source, reply: used.at(-1)!.text }
+  }
+  /**
+   * Paragraphs of a distilled branch result. They may cite the reply itself (R) and those of the
+   * selected messages the reply cites. What the Bot retells is never the user's own message.
+   */
+  function distilled(result: { conclusion: string; structured?: boolean }, run: Run, used: string[], material: MaterialLine[]): DraftParagraph[] {
+    const sent = run.refs ?? []
+    const literal = () => material.map((l) => l.text)
+    const quoted = [...new Set(used.flatMap((text) => checkText(text, { allowed: sent, literal }).refs))]
+    const own = used.map((_, i) => 'R-A' + (i + 1))
+    const reading: Reading = {
+      allowed: [...own, ...quoted], material: sent, literal, lines: material,
+      explain: (ref) => (/^R-/.test(ref) ? '不存在的回复编号' : sent.includes(ref) ? '本轮回复没有引用过这条消息' : undefined)
+    }
+    if (!result.structured)
+      return splitParagraphs(result.conclusion).map(({ text }) => {
+        // Refused as a whole, like a structured answer. Nothing is dropped on the quiet.
+        const { refs: cited, doubtful } = checkText(text, reading)
+        // A sentence that stands word for word in one reply message comes from there.
+        const at = used.flatMap((t, i) => (t.includes(text) ? [own[i]] : []))
+        const item: DraftParagraph = { text, refs: [...new Set([...(at.length === 1 ? at : []), ...cited])], status: at.length === 1 ? '助手建议' : '待核实' }
+        return doubtful.length ? lower(item, doubtText(doubtful)) : at.length === 1 ? settleStatus(item) : lower(item, '未能对应到回复中的具体消息')
+      })
+    let value
+    try {
+      value = JSON.parse(result.conclusion.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'))
+    } catch {
+      throw new ContextError('提炼结果格式无效，未写入。请重试。', 'SHAPE')
+    }
+    return parseParagraphs(value?.items, reading, { count: 3, text: 120, line: true }).map((p) =>
+      p.why || p.refs.some((ref) => own.includes(ref)) ? p : lower(p, '没有指向本轮回复'))
   }
   /**
    * Adopt the candidate the user looked at, or refuse and keep the text. The request
@@ -1153,21 +1436,27 @@ export function createPlanService(
         throw new ContextError((run && outdated(seen.nodes[nodeId], store, run)) || '当前没有可采纳的候选，内容未变化。', 'NO_CANDIDATE')
       }
       checkCandidate(seen.nodes[nodeId], token)
-      const { tree, node, store, run, reply } = await checkRun(treeId, nodeId, runId)
+      const { tree, node, store, run, reply, material } = await checkRun(treeId, nodeId, runId)
       const meta = node.distillMeta
       const pending = meta?.pendingAutoConclusion?.trim()
       if (!pending || !run.reply || meta?.pendingRunId !== runId || run.candidate?.hash !== sha(pending))
         throw new ContextError('候选不属于本轮派发或已失效，请重新提炼。', 'STALE')
       context.compareReply(run.reply, reply!)
       checkCandidate(node, token)
-      assertRefs(pending, run.refs ?? [])
+      // Again, also for candidates an earlier version let through.
+      for (const p of run.candidate?.paragraphs ?? [{ text: pending, refs: undefined }])
+        checkText(p.text, { allowed: [...(run.refs ?? []), ...run.reply.messages.map((_, i) => 'R-A' + (i + 1))], material: run.refs, literal: () => material.map((l) => l.text) }, p.refs)
       const why = outdated(node, store, run)
       if (why) throw new ContextError(why, 'STALE')
       const at = now()
-      const { reply: recorded, candidate: _, ...rest } = run
+      const { reply: recorded, candidate, ...rest } = run
+      const id = crypto.randomUUID()
       const adopted: Run = {
         ...rest,
-        id: crypto.randomUUID(),
+        id,
+        ...(candidate?.paragraphs
+          ? { paragraphs: candidate.paragraphs.map(({ cites, ...p }) => ({ text: p.text, mark: markFor(p, (ref) => ({ run: id, ...cites.find((c) => c.ref === ref)! })) })) }
+          : {}),
         run: run.id,
         adoptedAt: at,
         base: { hash: sha(node.conclusion.trim()) },

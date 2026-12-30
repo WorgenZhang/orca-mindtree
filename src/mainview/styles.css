@@ -3343,6 +3343,25 @@ html.dark .mv-outline-row.is-drop-valid {
 .ctx-range label { display: grid; gap: 3px; }
 .ctx-warn, .ctx-error { color: var(--mv-danger); }
 .ctx-panel [hidden] { display: none !important; }
+.ctx-modes, .ctx-filter { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.ctx-filter > * { flex: 1 1 110px; }
+.ctx-filter > .mv-btn { flex: 0 0 auto; }
+.ctx-messages { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow: auto; border-block: 1px solid var(--mv-border); }
+.ctx-messages > li { padding: 6px 2px; border-bottom: 1px solid var(--mv-border); min-width: 0; }
+.ctx-messages > li:last-child { border-bottom: 0; }
+.ctx-snippet { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-full { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.ctx-para { border-top: 1px solid var(--mv-border); padding-block: 4px; min-width: 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.ctx-para > summary { cursor: pointer; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ctx-para > summary > .ctx-snippet { flex: 1 1 auto; }
+.ctx-para > summary > .mv-pill { flex: none; }
+.ctx-para > :not(summary) { margin: 4px 0 0 10px; }
+.ctx-cite { border-left: 2px solid var(--mv-border); padding-left: 8px; min-width: 0; }
+.ctx-paras { max-height: 50vh; overflow: auto; }
+.ctx-take { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: start; }
+.ctx-take > input { margin-top: 9px; }
+.ctx-take .mv-textarea { min-height: 0; }
+.ctx-quote { overflow-wrap: anywhere; }
 @media (max-width: 759px) {
   .ctx-panel button { min-height: 32px; }
 }

@@ -7,6 +7,15 @@ import { isPlanChat, type OrcaCli } from './cli.ts'
 import { isValidChatId, normalizeChatId, type MindNode, type MindTree } from './core/types.ts'
 import {
   answeredBetween,
+  inRange,
+  isInternal,
+  isUsable,
+  MAX_PICKS,
+  messageName,
+  scopeOf,
+  withPick,
+  type MessageMark,
+  type PickChoice,
   ContextError,
   legendFor,
   lineKey,
@@ -23,15 +32,17 @@ import {
   type SourceStats
 } from './core/context.ts'
 
-// [host message id or locator hash, UTC ms, role, content hash]
-export type MessageMark = [string, number | null, 'U' | 'A', string]
-export type EvidenceRange = Omit<Partial<SourceStats>, 'updates'> & {
+export type { MessageMark } from './core/context.ts'
+import type { Cite, DraftParagraph, Marked } from './core/paragraphs.ts'
+export type EvidenceRange = Omit<Partial<SourceStats>, 'updates' | 'fresh' | 'excluded'> & {
   // `reply` is the part of an execution chat that answered this run.
   mode: 'all' | 'range' | 'recent' | 'reply'
   start?: number
   end?: number
   zone?: string
   count: number
+  // The choice of single messages. Without `items`, exactly the messages of the window.
+  pick?: { mode: PickChoice['mode']; count: number; items?: MessageMark[] }
 }
 export type EvidenceWindow = {
   tag: string
@@ -66,6 +77,9 @@ export type Evidence = {
   windows: EvidenceWindow[]
   // How the candidate of a dispatch was distilled from its reply.
   distill?: { engine: 'ai' | 'heuristic'; material: boolean }
+  // The text of a branch as adopted, with what each paragraph rests on. Of the main line
+  // this is kept next to its text.
+  paragraphs?: Marked[]
 }
 /** A dispatch in progress. Everything after sending is checked against this record. */
 export type Run = Evidence & {
@@ -77,7 +91,7 @@ export type Run = Evidence & {
   refs?: string[]
   anchor?: { messageId?: string; after?: string; until?: string; prior?: string }
   reply?: EvidenceWindow
-  candidate?: { id?: string; hash: string; at: number }
+  candidate?: { id?: string; hash: string; at: number; paragraphs?: (DraftParagraph & { cites: Omit<Cite, 'run'>[] })[] }
 }
 export const windowsOf = (run: Run) => [...run.windows, ...(run.reply ? [run.reply] : [])]
 export type Frozen = {
@@ -188,6 +202,8 @@ export function createContextStore(
     if (raw.length > MAX_SOURCES) throw new ContextError('最多添加 ' + MAX_SOURCES + ' 个来源。')
     const result: ContextSource[] = []
     for (const item of raw as Raw[]) {
+      // Single messages are chosen by their own action, against the chat itself.
+      if (item && 'pick' in item) throw new ContextError('单条消息只能在已有节点的「选消息」里选择。', 'PICK')
       // An untouched card is kept as stored, even while its chat is unreachable.
       const kept = existing.find((s) => s.id === item?.id)
       if (kept && item.mode === undefined) {
@@ -207,12 +223,136 @@ export function createContextStore(
       }
       const range = item.mode === 'range' ? parseRange(item, zone) : {}
       const names = await resolve({ botId: item.botId, chatId })
-      result.push({
+      const next: ContextSource = {
         id: kept && !result.some((s) => s.id === kept.id) ? kept.id : crypto.randomUUID(),
         botId: item.botId, chatId, ...names, mode: item.mode, ...range, zone
-      })
+      }
+      result.push(kept?.pick ? carryPick(kept, next, item.dropPicks === true) : next)
     }
     return result
+  }
+
+  /** A changed range keeps its picks. Those it no longer covers are for the user to settle. */
+  function carryPick(old: ContextSource, next: ContextSource, drop: boolean): ContextSource {
+    const { mode, items, at } = old.pick!
+    const moved = old.chatId !== next.chatId || old.botId !== next.botId
+    const lost = moved ? items : items.filter((m) => !inRange(next, m[1]))
+    if (lost.length && !drop)
+      throw new ContextError(
+        (moved ? '换了聊窗，原来' : '新的时间范围不包含原来') + (mode === 'only' ? '选中' : '排除') + '的 ' + lost.length + ' 条消息（' +
+          lost.slice(0, 3).map((m) => messageName(m[1], m[2], next.zone)).join('、') + (lost.length > 3 ? ' 等' : '') +
+          '）。请确认移除这些选择，或改回范围。' + (mode === 'except' && !moved && lost.length === items.length ? '移除后没有排除项，将发送新范围内的全部消息。' : '') + '未保存。', 'PICK_RANGE')
+    // Another chat starts with nothing chosen, never with everything.
+    if (moved) return withPick(next, { mode: 'only', items: [], at })
+    return withPick(next, { mode, items: items.filter((m) => !lost.includes(m)), at })
+  }
+
+  /** The messages of one source as they are now, without what can never be material. */
+  function listOf(source: ContextSource, record: ChatRecord) {
+    const lines = record.lines.filter((l) => inRange(source, l.at))
+    const rows = lines.filter(isUsable).map((l) => ({ line: l, mark: markOf({ ...l, key: lineKey(l) }) }))
+    const count = new Map<string, number>()
+    for (const { mark } of rows) count.set(mark[0], (count.get(mark[0]) ?? 0) + 1)
+    return {
+      hidden: lines.filter((l) => isInternal(l) || l.unreadable).length,
+      rows: rows.map((r) => ({
+        ...r,
+        why: count.get(r.mark[0])! > 1 ? '没有唯一编号，无法单独选择' : r.line.partial ? '尚未写完' : ''
+      }))
+    }
+  }
+  type Rows = ReturnType<typeof listOf>['rows']
+  const SHORT = 16
+  // Time and role are part of what the page showed, not only the words.
+  const token = (m: MessageMark): [string, string] => [m[0], sha([m[1], m[2], m[3]]).slice(0, SHORT)]
+  const troubles = (source: ContextSource, rows: Rows) => {
+    const now = new Map(rows.map((r) => [r.mark[0], r]))
+    return (source.pick?.items ?? []).flatMap((m) => {
+      const row = now.get(m[0])
+      const why = !row ? '已删除、清空或不可见' : row.why || (row.mark.join() !== m.join() ? '内容或时间已变化' : '')
+      return why ? [{ key: m[0], at: m[1], role: m[2], why }] : []
+    })
+  }
+  /**
+   * One page of a source, read when the user asks. The cursor names the last message seen and
+   * a print of everything up to it, so a page never repeats or skips a message unnoticed.
+   */
+  async function listMessages(source: ContextSource, input: Raw) {
+    await resolve(source)
+    const { rows, hidden } = listOf(source, await readRecord(source.chatId))
+    if (input.order === 'desc') rows.reverse()
+    const words = typeof input.q === 'string' ? input.q.trim().slice(0, 200).toLowerCase() : ''
+    const role = input.role === 'user' || input.role === 'assistant' ? input.role : ''
+    const hit = ({ line }: Rows[number]) => (!role || line.role === role) && (!words || line.text.toLowerCase().includes(words))
+    if (input.all === 'filter' || input.all === 'range') {
+      const chosen = input.all === 'range' ? rows : rows.filter(hit)
+      return { keys: chosen.filter((r) => !r.why).map((r) => token(r.mark)), skipped: chosen.filter((r) => r.why).length }
+    }
+    const upTo = (end: number) => sha(rows.slice(0, end).map((r) => r.mark))
+    const cursor = input.cursor as { key?: unknown; print?: unknown } | undefined
+    let start = 0
+    let moved = false
+    if (cursor) {
+      start = rows.findIndex((r) => r.mark[0] === cursor.key) + 1
+      if (!start) throw new ContextError('翻页位置的消息已不在，请重新加载列表。已选的内容不受影响。', 'RELOAD')
+      moved = upTo(start) !== cursor.print
+    }
+    const limit = Math.min(200, Math.max(1, Number(input.limit) || 50))
+    const page: Rows = []
+    let end = start
+    for (; end < rows.length && page.length < limit; end++) if (hit(rows[end])) page.push(rows[end])
+    const more = rows.slice(end).some(hit)
+    return {
+      total: rows.length, matched: rows.filter(hit).length, matchedSelectable: rows.filter((r) => !r.why && hit(r)).length, selectable: rows.filter((r) => !r.why).length, hidden, moved,
+      items: page.map(({ line, mark, why }) => {
+        const at = words ? Math.max(0, line.text.toLowerCase().indexOf(words) - 20) : 0
+        const text = line.text.slice(at, at + 80).replace(/\s+/g, ' ')
+        return {
+          key: mark[0], hash: token(mark)[1], at: line.at ?? null, role: line.role, why,
+          text: (at ? '…' : '') + text + (at + 80 < line.text.length ? '…' : ''),
+          length: line.text.length, nontext: line.nontext, truncated: Boolean(line.truncated)
+        }
+      }),
+      next: more ? { key: rows[end - 1].mark[0], print: upTo(end) } : null,
+      ...(cursor ? {} : { picked: source.pick?.items.map(token) ?? [], lost: troubles(source, rows) })
+    }
+  }
+  async function readMessage(source: ContextSource, key: unknown) {
+    await resolve(source)
+    const found = listOf(source, await readRecord(source.chatId)).rows.filter((r) => r.mark[0] === key)
+    if (found.length !== 1) throw new ContextError('这条消息已不在或无法唯一定位，请重新加载列表。', 'RELOAD')
+    const { line } = found[0]
+    return { text: line.text, at: line.at ?? null, role: line.role, nontext: line.nontext, truncated: Boolean(line.truncated) }
+  }
+  /** Turn what the user ticked into a stored choice. Every item must still be what was shown. */
+  async function pickMessages(source: ContextSource, input: Raw, at: number): Promise<ContextSource> {
+    if (input.mode === 'all') return withPick(source, undefined)
+    if (input.mode !== 'only' && input.mode !== 'except') throw new ContextError('请选择发送范围内全部、仅所选，或排除所选。', 'PICK')
+    const wanted = input.items
+    if (!Array.isArray(wanted) || wanted.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || typeof w[1] !== 'string' || w[1].length !== SHORT))
+      throw new ContextError('所选消息格式无效，未保存。', 'PICK')
+    if (wanted.length > MAX_PICKS) throw new ContextError('单个来源最多逐条选择 ' + MAX_PICKS + ' 条，请缩小范围或改用排除。', 'PICK')
+    if (new Set(wanted.map((w) => w[0])).size !== wanted.length) throw new ContextError('所选消息有重复，未保存。', 'PICK')
+    if (input.mode === 'except' && !wanted.length)
+      throw new ContextError('没有排除任何消息。要发送范围内全部，请改选「范围内全部」。', 'PICK')
+    if (!wanted.length) return withPick(source, { mode: 'only', items: [], at })
+    await resolve(source)
+    const { rows } = listOf(source, await readRecord(source.chatId))
+    const now = new Map(rows.map((r) => [r.mark[0], r]))
+    const old = new Map(source.pick?.items.map((m) => [m[0], m]))
+    const items = wanted.map(([key, hash]: [string, string]) => {
+      const row = now.get(key)
+      const known = row?.mark ?? old.get(key)
+      const name = known ? messageName(known[1], known[2], source.zone) : '一条所选消息'
+      if (!row) throw new ContextError(name + '已删除、清空或不在范围内，未保存。请重新加载列表。', 'PICK')
+      if (row.why) throw new ContextError(name + row.why + '，未保存。', 'PICK')
+      if (token(row.mark)[1] !== hash) throw new ContextError(name + '在你查看之后已变化，未保存。请重新加载列表。', 'PICK')
+      return row.mark
+    })
+    // Kept in chat order, so the same choice is always stored the same way.
+    const order = new Map(rows.map((r, i) => [r.mark[0], i]))
+    items.sort((a, b) => order.get(a[0])! - order.get(b[0])!)
+    return withPick(source, { mode: input.mode, items, at })
   }
 
   function save(tree: MindTree, nodeId: string, revision: unknown, sources: ContextSource[], includeParent: boolean) {
@@ -237,20 +377,20 @@ export function createContextStore(
     const records = new Map<string, ChatRecord>()
     const cards: (
       | ({ id: string; ok: true; botName: string; chatTitle: string } & SourceStats)
-      | { id: string; ok: false; error: string }
+      | { id: string; ok: false; error: string; code?: string }
     )[] = []
     for (const source of sources) {
       try {
         const names = await resolve(source)
         if (!records.has(source.chatId)) records.set(source.chatId, await readRecord(source.chatId))
-        cards.push({ id: source.id, ok: true as const, ...names, ...selectMaterial([source], records, cutoff).stats[0] })
+        cards.push({ id: source.id, ok: true as const, ...names, ...selectMaterial([source], records, cutoff, 0, markOf).stats[0] })
       } catch (error) {
         records.delete(source.chatId)
-        cards.push({ id: source.id, ok: false as const, error: reason(error) })
+        cards.push({ id: source.id, ok: false as const, error: reason(error), code: (error as { code?: string }).code })
       }
     }
     const usable = sources.filter((_, i) => cards[i].ok)
-    return { cards, total: usable.length ? selectMaterial(usable, records, cutoff).lines.length : 0 }
+    return { cards, total: usable.length ? selectMaterial(usable, records, cutoff, 0, markOf).lines.length : 0 }
   }
 
   async function freeze(sources: ContextSource[], cutoff: number, usedTags = 0): Promise<Frozen> {
@@ -260,18 +400,22 @@ export function createContextStore(
       named.push({ ...source, ...(await resolve(source)) })
       if (!records.has(source.chatId)) records.set(source.chatId, await readRecord(source.chatId))
     }
-    const { lines, stats } = selectMaterial(named, records, cutoff, usedTags)
+    const { lines, stats } = selectMaterial(named, records, cutoff, usedTags, markOf)
     const legend = legendFor(named, usedTags)
     const windows = legend.map(({ tag }) => {
       const chatId = [...records.keys()][tagNumber(tag) - usedTags - 1]
       const own = named.flatMap((s, i) => (s.chatId === chatId ? [{ s, stat: stats[i] }] : []))
       const { botId, botName, chatTitle } = own[0].s
+      const messages = lines.filter((l) => l.tag === tag).map(markOf)
       return {
         tag, botId, botName, chatId, chatTitle,
-        ranges: own.map(({ s, stat: { updates: _, ...stat } }) => ({
-          mode: s.mode, start: s.start, end: s.end, zone: s.zone, ...stat
+        ranges: own.map(({ s, stat: { updates: _, fresh: _f, excluded: _e, ...stat } }) => ({
+          ...scopeOf(s), zone: s.zone, ...stat,
+          ...(s.pick
+            ? { pick: { mode: s.pick.mode, count: s.pick.items.length, ...(s.pick.mode === 'only' && own.length === 1 ? {} : { items: s.pick.items }) } }
+            : {})
         })),
-        messages: lines.filter((l) => l.tag === tag).map(markOf)
+        messages
       }
     })
     const gaps = legend.flatMap(({ tag }) => [
@@ -303,8 +447,11 @@ export function createContextStore(
   function compareWindow(window: EvidenceWindow, record: ChatRecord, cutoff: number): { updates: number; lines: MaterialLine[] } {
     if (window.ranges.some((r) => r.mode === 'recent'))
       throw new ContextError('近期消息没有稳定编号，无法逐条核验。', 'UNCERTAIN')
-    const sources = window.ranges.map((r, i) => ({ ...window, ...r, id: String(i) }) as ContextSource)
-    const { lines, stats } = selectMaterial(sources, new Map([[window.chatId, record]]), cutoff, tagNumber(window.tag) - 1)
+    const sources = window.ranges.map(({ pick, ...r }, i) => {
+      const source = { ...window, ...r, id: String(i) } as ContextSource
+      return pick ? withPick(source, { mode: pick.mode, items: pick.items ?? window.messages, at: cutoff }) : source
+    })
+    const { lines, stats } = selectMaterial(sources, new Map([[window.chatId, record]]), cutoff, tagNumber(window.tag) - 1, markOf)
     const now = lines.map((l) => JSON.stringify(markOf(l)))
     const ids = new Map(lines.map((l, i) => [markOf(l)[0], i]))
     let last = -1
@@ -379,6 +526,61 @@ export function createContextStore(
     const records = await readRecords([...(chat ? [chat] : []), ...windows.map((w) => w.chatId)])
     const material = windows.flatMap((w) => compareWindow(w, records.get(w.chatId)!, run.cutoff).lines)
     return { material, ...(chat ? { reply: replyIn(run, records.get(chat)!, names!) } : {}) }
+  }
+
+  /**
+   * Check single messages, wherever they were cited. A chat that cannot be read right now
+   * says nothing about its messages, so that is not the same as a message that is gone.
+   */
+  async function auditCites(cites: { run: Run; ref: string; mark: MessageMark }[]) {
+    const chats = new Map<string, Map<string, MessageMark | null> | string>()
+    const states = []
+    for (const { run, ref, mark } of cites) {
+      const window = windowsOf(run).find((w) => w.tag === ref.split('-')[0])
+      if (!window) {
+        states.push({ state: 'invalid' as const, error: '依据记录缺少来源' })
+        continue
+      }
+      const id = window.botId + '/' + window.chatId
+      if (!chats.has(id))
+        try {
+          await resolve(window)
+          const now = new Map<string, MessageMark | null>()
+          for (const l of (await readRecord(window.chatId)).lines) {
+            if (!isUsable(l)) continue
+            const m = markOf({ ...l, key: lineKey(l) })
+            now.set(m[0], now.has(m[0]) ? null : m)
+          }
+          chats.set(id, now)
+        } catch (error) {
+          chats.set(id, reason(error))
+        }
+      const now = chats.get(id)!
+      if (typeof now === 'string') {
+        states.push({ state: 'unreadable' as const, error: now })
+        continue
+      }
+      const found = now.get(mark[0])
+      states.push(
+        found === undefined ? { state: 'invalid' as const, error: '原消息已删除、清空或不可见' }
+        : found === null ? { state: 'invalid' as const, error: '原消息已无法唯一定位' }
+        : found.join() !== mark.join() ? { state: 'invalid' as const, error: '原消息的内容或时间已变化' }
+        : { state: 'ok' as const }
+      )
+    }
+    return states
+  }
+
+  /** The quoted words of a decision, with the sentence around them, if the message is still the same. */
+  async function readQuote(run: Run, ref: string, mark: MessageMark, at: { start: number; length: number }) {
+    const window = windowsOf(run).find((w) => w.tag === ref.split('-')[0])
+    if (!window) throw new ContextError('依据记录缺少来源。', 'STALE')
+    await resolve(window)
+    const found = (await readRecord(window.chatId)).lines.filter((l) => isUsable(l) && markOf({ ...l, key: lineKey(l) }).join() === mark.join())
+    if (found.length !== 1) throw new ContextError('原消息已删除、清空或变化，无法显示原话。', 'STALE')
+    const { text } = found[0]
+    const end = at.start + at.length
+    return { text: text.slice(at.start, end), sentence: text.slice(Math.max(0, at.start - 40), end + 40) }
   }
 
   async function audit(run: Run) {
@@ -507,6 +709,7 @@ export function createContextStore(
   }
 
   return {
+    listMessages, readMessage, readQuote, pickMessages, auditCites,
     load, patch, selection, resolve, normalize, save, inspect, freeze, check, checkAll, compareReply, audit, readReply, lastKey,
     openRound, endRounds, isSealed, isVoid, linesAfterRounds, putRun, dropRun, removeNodesLocked,
     takeTurn, applyTurn, applyTurnLocked,
@@ -527,12 +730,24 @@ export type ContextStore = ReturnType<typeof createContextStore>
 
 /** Everything the UI needs, without the per-message list. */
 export function publicEvidence(run: Run) {
-  const { refs: _, anchor: _a, reply: _r, task: _t, candidate, windows: sources, ...rest } = run
+  const { refs: _, anchor: _a, reply: _r, task: _t, paragraphs: _p, candidate, windows: sources, ...rest } = run
   return {
     ...rest,
     // Selected messages only. The reply to this run is listed as its own window.
     total: sources.reduce((n, w) => n + (w.tag === 'R' ? 0 : w.messages.length), 0),
     candidate: Boolean(candidate),
-    windows: windowsOf(run).map(({ messages, ...w }) => ({ ...w, count: messages.length }))
+    windows: windowsOf(run).map(({ messages, ranges, ...w }) => ({
+      ...w, ranges: ranges.map(({ pick, ...r }) => (pick ? { ...r, pick: { mode: pick.mode, count: pick.count } } : r)), count: messages.length
+    }))
   }
 }
+/** Stands for a choice of sources, ranges and single messages, down to each chosen message. */
+export const printOf = (s: ContextSelection) =>
+  sha([s.includeParent, s.sources.map((x) => [x.botId, x.chatId, scopeOf(x), x.zone, x.pick ? [x.pick.mode, x.pick.items] : null])])
+/** The stored choice with its real range, and only the number of chosen messages. */
+export const publicSources = (sources: readonly ContextSource[]) =>
+  sources.map((s) => {
+    if (!s.pick) return s
+    const { pick, ...rest } = withPick(s, undefined)
+    return { ...rest, pick: { mode: s.pick.mode, count: s.pick.items.length, at: s.pick.at } }
+  })

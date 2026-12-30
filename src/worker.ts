@@ -2687,6 +2687,7 @@ export function registerWorkerHandlers(
         lastSaid: reply.at(-1) ?? '',
         messages: reply.map((text) => ({ role: 'assistant' as const, text })),
         prompt,
+        structured: true,
         enableAi,
         // As before: the local rules stand in when AI is off or the user asked for it.
         allowHeuristicFallback: !auto || !enableAi
@@ -2702,7 +2703,7 @@ export function registerWorkerHandlers(
     plan: async input => {
       const result = await plans.handle(input)
       // A new choice may allow what an earlier attempt could not do.
-      if (input.action === 'sources') failedDistillVersions.delete(distillKey(String(input.treeId), String(input.nodeId ?? input.rootId)))
+      if (input.action === 'sources' || input.action === 'pick') failedDistillVersions.delete(distillKey(String(input.treeId), String(input.nodeId ?? input.rootId)))
       if (mainViewServer && (input.action === 'save' || input.action === 'adopt'))
         mainViewServer.broadcastState(await loadFullState())
       return result

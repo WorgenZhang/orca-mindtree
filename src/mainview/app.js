@@ -3377,14 +3377,26 @@ async function handleResetNodeStatus(tree, nodeId) {
 
 let contextUi = null
 let ctx = null
+let unsavedText = ''
+/** Everything that would run with the saved choice stops while a change to it is open. */
+function drawUnsaved() {
+  const open = Boolean(ctx?.unsaved())
+  const note = document.getElementById('insp-unsaved')
+  note.textContent = unsavedText
+  note.hidden = !open || (dom.btnInspDispatch.hidden && dom.btnInspDistill.hidden)
+  dom.btnInspDispatch.disabled = open
+  dom.btnInspDistill.disabled = open || distilling
+}
+let distilling = false
 async function wireContext() {
-  const { createContextUi } = await import('./context.js')
+  const { createContextUi, UNSAVED } = await import('./context.js')
+  unsavedText = UNSAVED
   contextUi = createContextUi({ api: apiRequest, notify: (text, bad) => showToast(text, bad) })
   ctx = contextUi.panel({
     rootBusy: () => Boolean(visiblePlan?.busy),
     // The saved choice changed: whatever ran before is no longer valid.
     rootInvalidate: () => { if (visiblePlan) { cancelPreview(visiblePlan); drawPlan(visiblePlan) } },
-    changed: () => { if (visiblePlan) drawPlan(visiblePlan) },
+    changed: () => { if (visiblePlan) drawPlan(visiblePlan); drawUnsaved() },
     refresh: () => void apiRequest('/api/state').then(applyServerState, () => {})
   })
   ctx.opened()
@@ -3406,7 +3418,8 @@ function planIdentity(tree) { return JSON.stringify([tree.id, tree.rootId, tree.
 function cardSummary(tree) { return cardSummaries.get(planIdentity(tree)) || '' }
 function selectedChanges(preview) {
   return (preview?.candidate || []).flatMap((row, index) =>
-    row.confirmed && !row.dropped ? [{ index, confirmed: true, text: row.text }] : [])
+    row.confirmed && !row.dropped && (row.parts ? row.parts.length : row.text.trim())
+      ? [{ index, confirmed: true, ...(row.parts ? { parts: row.parts } : { text: row.text }) }] : [])
 }
 function drawChanges(p) {
   const preview = p.preview
@@ -3439,14 +3452,22 @@ function drawChanges(p) {
       row.confirmed = check.checked = false
       drawPlan(p)
     }
+    // Selected sources: each paragraph can be taken or left on its own.
+    if (row.paragraphs) row.parts ||= row.paragraphs.map(({ id }) => ({ id }))
+    const parts = row.paragraphs && contextUi.firstParagraphs(row, preview.cites, (taken) => {
+      row.parts = taken
+      row.confirmed = check.checked = false
+      drawPlan(p)
+    })
+    const proof = contextUi.changeEvidence(row, preview.cites)
     const quote = document.createElement('div')
     quote.textContent = '依据 · ' + row.ref + ' ' + ({ U: '用户', A: '助手', D: '已保存正文' })[row.ref.replace(/^S\d+-/, '')[0]] + '「' + row.quote + '」'
     const drop = document.createElement('button')
     drop.className = 'mv-link-btn'
     drop.textContent = '放弃此项'
     drop.onclick = () => { row.dropped = true; block.remove(); drawPlan(p) }
-    if (row.target === 'FIRST') block.append(label, edit, drop)
-    else block.append(label, before, row.target === 'NEW' ? '写入时加【' + row.status + '】' : '建议文本', edit, quote, drop)
+    if (row.target === 'FIRST') block.append(label, parts ? parts.element : edit, drop)
+    else block.append(label, before, row.target === 'NEW' ? '写入时加【' + row.status + '】' : '建议文本', edit, quote, ...(proof ? [proof] : []), drop)
     list.append(block)
   }
 }
@@ -3473,7 +3494,10 @@ function drawPlan(p) {
   if (summary.value !== p.summary) summary.value = p.summary
   summary.disabled = body.disabled
   summary.readOnly = body.readOnly
-  planEl('summaryOnly').disabled = busy || !p.doc?.markdown.trim() || dirty || !p.botId
+  const unsaved = ctx.unsaved()
+  planEl('unsaved').textContent = unsavedText
+  planEl('unsaved').hidden = !unsaved
+  planEl('summaryOnly').disabled = unsaved || busy || !p.doc?.markdown.trim() || dirty || !p.botId
   planEl('reload').disabled = busy
   planEl('save').disabled = !dirty || busy
   planEl('version').textContent = p.doc ? (dirty ? '未保存 · ' : '已保存 · ') + p.value.length + ' 字符' : '尚未载入'
@@ -3512,11 +3536,12 @@ function drawPlan(p) {
   planEl('notice').textContent = (sourced ? '仅发送标题、' + (first ? '' : '已保存正文和') + '「参考上下文」中 ' + sourced.count + ' 个来源的所选消息。' : first ? '首次将标题和本机可读原窗文字按顺序发送，长历史会新建多个独立聊窗后汇总。' : '增量建议需勾选近期消息，同时发送标题和已保存正文。生成摘要只发已保存正文。') +
     '所选 Bot 可能使用云端并保留会话。采纳后才写入。'
   planEl('summaryOnly').hidden = first
-  planEl('prepare').disabled = busy || !p.doc || dirty || !p.botId || p.inspecting || (sourced ? !sourced.ready : first ? !o : !p.withChat || !p.hasChat)
+  planEl('prepare').disabled = unsaved || busy || !p.doc || dirty || !p.botId || p.inspecting || (sourced ? !sourced.ready : first ? !o : !p.withChat || !p.hasChat)
   planEl('prepare').textContent = dirty ? '请先保存修改' : busy && preview ? '提炼中…' : first ? '生成完整正文' : '生成增量建议'
   planEl('source').textContent = (preview?.source || '') + (preview?.chatId ? ' · 提炼会话 ' + preview.chatId.slice(-8) : '')
   planEl('check').hidden = !preview?.chatId || !!preview?.candidate || busy
   planEl('retry').hidden = !preview?.retry || busy
+  planEl('retry').disabled = unsaved
   drawChanges(p)
   planEl('preview').inert = busy
   const count = selectedChanges(preview).length
@@ -3539,6 +3564,17 @@ async function planAction(p, action) {
   const binding = p.binding
   if (action === 'adopt' && (dirtyPlan(p) || !preview?.candidate)) return
   if (action === 'adopt' && !selectedChanges(preview).length) return
+  if (['prepare', 'summaryOnly', 'retry'].includes(action) && ctx.unsaved()) {
+    p.error = true
+    p.message = unsavedText
+    return drawPlan(p)
+  }
+  // The choice on screen now. It must stay that until the message is out.
+  const shown = action === 'prepare' ? ctx.rootRun()?.fields : undefined
+  const checkShown = () => {
+    if (action === 'prepare' && (ctx.unsaved() || JSON.stringify(ctx.rootRun()?.fields) !== JSON.stringify(shown)))
+      throw Object.assign(new Error('来源选择已变化，未发送。请重新核对。'), { code: 'STALE' })
+  }
   p.error = false
   p.busy = action
   if (preview) preview.retry = false
@@ -3559,22 +3595,30 @@ async function planAction(p, action) {
       ctx.reload()
       p.message = action === 'read' ? '' : '已保存修改'
     } else {
-      if (action === 'retry') Object.assign(preview, await planRequest(p, 'retry', { request: preview.request }))
+      if (action === 'retry') Object.assign(preview, await planRequest(p, 'retry', { request: preview.request, ...preview.shown }))
       else if (action !== 'result') {
         cancelPreview(p)
         preview = null
-        const result = await planRequest(p, 'prepare', { historyHash: p.origin?.hash, botId: p.botId, summaryOnly: action === 'summaryOnly', withChat: action === 'prepare' && p.withChat, ...(action === 'prepare' ? ctx.rootRun()?.fields : {}) })
+        const result = await planRequest(p, 'prepare', { historyHash: p.origin?.hash, botId: p.botId, summaryOnly: action === 'summaryOnly', withChat: action === 'prepare' && p.withChat, ...shown })
+        try { checkShown() } catch (e) {
+          await planRequest(p, 'cancel', { request: result.request }).catch(() => {})
+          throw e
+        }
         if (binding !== p.binding || dirtyPlan(p) || visiblePlan !== p ||
             !window.confirm(result.source + '\n所选 Bot 可能使用云端并保留消息。确认发送上述材料？')) {
           await planRequest(p, 'cancel', { request: result.request })
           p.message = '已取消，未发送。'
           return
         }
-        p.preview = preview = { request: result.request, source: result.source }
+        try { checkShown() } catch (e) {
+          await planRequest(p, 'cancel', { request: result.request }).catch(() => {})
+          throw e
+        }
+        p.preview = preview = { request: result.request, source: result.source, shown }
         p.busy = 'send'
         p.message = '正在新建独立聊窗并发送…'
         drawPlan(p)
-        const sent = await planRequest(p, 'send', { request: preview.request })
+        const sent = await planRequest(p, 'send', { request: preview.request, ...shown })
         if (p.preview !== preview) return
         Object.assign(preview, sent)
       }
@@ -3589,6 +3633,7 @@ async function planAction(p, action) {
         if (result.progress) { Object.assign(preview, result); until = Date.now() + 600000 }
         if (!result.pending) {
           preview.candidate = result.candidate
+          preview.cites = result.cites
           p.message = '逐项核对。编辑后请重新勾选，未勾选的内容不会写入。'
           if (!result.candidate.length) p.message = '没有新增依据或改动，原文保持不变。'
           return
@@ -3602,6 +3647,7 @@ async function planAction(p, action) {
     if (preview && p.preview !== preview) return
     if (preview) preview.retry = error.code === 'RETRY'
     if (error.code === 'PARTIAL') ctx.needPartial()
+    if (error.code === 'STALE') ctx.reload()
     p.error = true
     p.message = error.message + (p.busy === 'send' && error.code !== 'RETRY' && !preview?.chatId && error.code !== 'STALE' ? ' 请先核对独立聊窗，避免重复发送。' : '')
   } finally {
@@ -3973,6 +4019,7 @@ function renderInspector(tree) {
   dom.closeChatPrefWrap.hidden = isRoot || !hasBoundChat
   dom.chkCloseOnDecide.checked = Boolean(state.prefs.closeChildChatOnDecide)
   dom.btnInspDelete.hidden = isRoot
+  drawUnsaved()
 }
 
 function render() {
@@ -4460,6 +4507,8 @@ async function handleDistillConclusion() {
   const node = getSelectedNode(tree)
   if (!tree || !node) return
 
+  if (ctx.unsaved()) return showToast(unsavedText, true)
+  distilling = true
   dom.btnInspDistill.disabled = true
   dom.btnInspDistill.textContent = '✨ 提炼中…'
   try {
@@ -4499,7 +4548,8 @@ async function handleDistillConclusion() {
   } catch (err) {
     showToast(`提炼定论失败：${err.message}`, true)
   } finally {
-    dom.btnInspDistill.disabled = false
+    distilling = false
+    drawUnsaved()
     dom.btnInspDistill.textContent = '✨ 提炼定论'
   }
 }
@@ -6073,6 +6123,8 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       return
     }
 
+    if (stopUnsaved(latestTree, fixedNodeIds)) return
+
     const instruction = getFollowUpInstruction()
     if (isFollowUp && !instruction && selectedRefIds.length === 0 && !emptySendArmed) {
       emptySendArmed = true
@@ -6229,12 +6281,18 @@ async function openDispatchModal(tree, targetNodeId) {
     showToast(resolved.message)
     return
   }
+  if (stopUnsaved(latestTree, [resolved.node.id])) return
   if (await openSourcedNode(latestTree, [resolved.node.id])) return
   await openFixedNodesDispatchModal(latestTree, [resolved.node], resolved.defaultBotName, {
     mode: resolved.mode
   })
 }
 
+function stopUnsaved(tree, nodeIds) {
+  if (!ctx.unsavedAt(tree, nodeIds)) return false
+  showToast(unsavedText, true)
+  return true
+}
 /** Nodes with selected sources are checked and dispatched in their own panel. */
 async function openSourcedNode(tree, nodeIds) {
   for (const id of nodeIds) {
@@ -6265,6 +6323,7 @@ async function openCreatedNodesDispatchModal(tree, createdNodeIds) {
     showToast('当前没有可派发的新建子分叉节点')
     return
   }
+  if (stopUnsaved(latestTree, targets.map((n) => n.id))) return
   if (await openSourcedNode(latestTree, targets.map((n) => n.id))) return
   const defaultBot =
     targets.length === 1

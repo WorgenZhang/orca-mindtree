@@ -57,8 +57,16 @@ async function setup(orca: Orca, storage: Record<string, unknown> = {}) {
   let worker = await mount()
   const load = async () => (await backend.loadState()).trees.find((t) => t.id === tree.id)!
   let revision = 0
+  // What the page showed at the start of a run, repeated by its later requests.
+  const shownBy = new Map<unknown, object>()
   const plan = async (node: string, action: string, extra: Record<string, unknown> = {}) => {
-    const result = (await backend.plan!({ treeId: tree.id, rootId: tree.rootId, nodeId: node, revision, action, ...extra })) as any
+    let shown: object = {}
+    if (action === 'prepare' && !extra.summaryOnly) {
+      const { selection } = ((await backend.plan!({ treeId: tree.id, rootId: tree.rootId, nodeId: node, action: 'context' })) as any).context
+      if (selection.sources.length) shown = { selectionRevision: selection.revision, selectionPrint: selection.print }
+    } else if (action === 'send' || action === 'retry') shown = shownBy.get(extra.request) ?? {}
+    const result = (await backend.plan!({ treeId: tree.id, rootId: tree.rootId, nodeId: node, revision, action, ...shown, ...extra })) as any
+    if (action === 'prepare') shownBy.set(result.request, shown)
     if (result.doc) revision = result.doc.revision
     return result
   }

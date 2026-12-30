@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { stripTypeScriptTypes } from 'node:module'
 import { text } from 'node:stream/consumers'
-import { createSyntheticOrca, line } from './context.fixture.ts'
+import { createSyntheticOrca, line, payloadOf, syntheticReply } from './context.fixture.ts'
 import { addChildNode, createTree } from './core/tree.ts'
 import { startMainViewServer } from './server.ts'
 import { registerWorkerHandlers } from './worker.ts'
@@ -28,6 +28,24 @@ orca.addChat(3, 'bot-a', '长讨论窗', [
   line('assistant', long('第二部分'), bj('2026-12-26 09:10')),
   line('user', long('第三部分'), bj('2026-12-26 09:20'))
 ])
+orca.addChat(4, 'bot-a', '多条消息窗', Array.from({ length: 120 }, (_, n) =>
+  line(n % 2 ? 'assistant' : 'user', (n % 10 ? '第 ' : '水压记录 第 ') + (n + 1) + ' 条合成消息' + (n % 7 ? '' : '，' + '附带较长说明。'.repeat(20)), bj('2026-12-26 09:00') + n * 60_000)))
+// Replies with paragraph evidence, for the pages that show it. Numbers follow the request.
+const cited = (bad: boolean) => (body: string) => {
+  const p = body.includes('{') ? payloadOf(body) : {}
+  if (!p.lines || !p.mode) return syntheticReply(body)
+  const id = (role: string, n = 0) => p.lines.filter((l: { id: string }) => l.id.includes('-' + role))[n]?.id
+  if (p.mode === 'first')
+    return JSON.stringify({ request: p.request, paragraphs: [
+      { text: '# 花园灌溉方案', status: '标题', refs: [] },
+      { text: '先在两块空地试用滴灌两周。', status: '决策', refs: [id('U', 2), id('A')], quote: '确认先试滴灌两周', quoteRef: id('U', 2) },
+      { text: '预算不足时缩小试验面积。', status: '助手建议', refs: [id('A', 1)] },
+      { text: '试验结束后全面改用滴灌。', status: '决策', refs: [id('A')] },
+      { text: '水压尚未测量。', status: '待核实', refs: bad ? ['S1-U99'] : [] }
+    ] })
+  const l = p.lines.find((x: { id: string; text: string }) => x.id.includes('-U') && x.text.includes('确认')) ?? p.lines[0]
+  return JSON.stringify({ request: p.request, items: [{ target: 'NEW', status: '决策', text: '先试滴灌两周。', ref: l.id, refs: bad ? [l.id, 'S1-U1'] : [l.id], quote: l.text.slice(0, 20) }] })
+}
 orca.addChat(900, 'bot-a', '主线原窗', [line('user', '讨论花园灌溉。', bj('2026-12-20 09:00'))])
 let tree = createTree({ title: '花园灌溉方案', rootBotName: '研究助手', rootChatId: '00000000-0000-4000-8000-000000000900' })
 tree = addChildNode(tree, tree.rootId, { role: 'decision', title: '滴灌还是喷灌', prompt: '比较成本与维护量' }).tree
@@ -104,6 +122,9 @@ const handle = registerWorkerHandlers(api, {
       if (url.pathname === '/outcome') orca.outcome = url.searchParams.get('is') ?? 'success'
       if (url.searchParams.has('settle')) for (const c of orca.chats) if (c.outcome === 'open') c.outcome = 'success'
       if (url.pathname === '/flaw') orca.flaw = url.searchParams.has('on') ? { truncated: true, nontext: 1 } : {}
+      if (url.pathname === '/cited') orca.reply = url.searchParams.has('off') ? syntheticReply : cited(url.searchParams.has('bad'))
+      if (url.pathname === '/edit' && chat) chat.lines[Number(url.searchParams.get('line'))].text = '合成改写后的内容。'
+      if (url.pathname === '/unreadable' && chat) chat.unreadable = !url.searchParams.has('off')
       if (url.pathname === '/reset') orca.sent.length = 0
       res.setHeader('Content-Type', 'application/json')
       res.end(JSON.stringify({ sent: orca.sent, storage: Object.fromEntries(store) }))
