@@ -76,6 +76,7 @@ let pendingReloadVersion = null
 let assetReloadScheduled = false
 
 const state = {
+  revision: 0,
   trees: [],
   layouts: {},
   prefs: {
@@ -165,6 +166,242 @@ let lastRefreshFinishedAt = 0
 let nodePatchTimer = null
 let pendingNodePatch = null
 let eventSource = null
+
+export const CONFLICT_FIELD_LABELS = {
+  title: '节点标题',
+  role: '节点类型',
+  status: '节点状态',
+  prompt: '分叉任务说明',
+  conclusion: '定论 / 核心记录',
+  rejectReason: '否决原因',
+  chatClosed: '聊窗关闭状态',
+  parentId: '所属父节点',
+  pendingAutoConclusion: '新版提炼候选'
+}
+
+export function isWriteConflictApiError(err) {
+  return Boolean(err && (err.code === 'WRITE_CONFLICT' || err.status === 409))
+}
+
+export function formatConflictServerPreview(conflict) {
+  if (!conflict || !conflict.serverValues || typeof conflict.serverValues !== 'object') return ''
+  const entries = Object.entries(conflict.serverValues)
+  if (entries.length === 0) return ''
+  const lines = []
+  for (const [field, value] of entries) {
+    const label = CONFLICT_FIELD_LABELS[field] || field
+    const text =
+      value === null || value === undefined || value === ''
+        ? '（空）'
+        : typeof value === 'boolean'
+          ? value
+            ? '已关闭'
+            : '打开中'
+          : String(value)
+    lines.push(`最新${label}：${text}`)
+  }
+  return lines.join('\n')
+}
+
+export function createWriteConflictGuard() {
+  const drafts = new Map()
+  let activeConflict = null
+
+  const draftKey = (treeId, nodeId) => `${treeId}::${nodeId}`
+
+  return {
+    recordFieldEdit({ treeId, nodeId, field, value, serverValue, baseRevision = 0 }) {
+      if (!treeId || !nodeId || !field) return
+      const key = draftKey(treeId, nodeId)
+      let entry = drafts.get(key)
+      if (!entry) {
+        entry = {
+          treeId,
+          nodeId,
+          baseRevision: typeof baseRevision === 'number' && baseRevision >= 0 ? baseRevision : 0,
+          baseFields: {},
+          draftFields: {}
+        }
+        drafts.set(key, entry)
+      }
+      if (!(field in entry.baseFields)) {
+        entry.baseFields[field] = serverValue
+      }
+      entry.draftFields[field] = value
+    },
+
+    getDraft(treeId, nodeId) {
+      if (!treeId || !nodeId) return null
+      return drafts.get(draftKey(treeId, nodeId)) || null
+    },
+
+    hasProtectedDraft(treeId, nodeId) {
+      if (!treeId || !nodeId) return false
+      const entry = drafts.get(draftKey(treeId, nodeId))
+      return Boolean(entry && Object.keys(entry.draftFields).length > 0)
+    },
+
+    hasAnyProtectedDraft() {
+      return drafts.size > 0 || Boolean(activeConflict)
+    },
+
+    getFieldInputValue({ treeId, nodeId, field, serverValue }) {
+      const entry = this.getDraft(treeId, nodeId)
+      if (entry && field in entry.draftFields) {
+        return entry.draftFields[field]
+      }
+      return serverValue
+    },
+
+    buildUpdatePayload({ treeId, nodeId, patch, currentRevision = 0, force = false }) {
+      const entry = this.getDraft(treeId, nodeId)
+      const baseFields = {}
+      if (entry) {
+        for (const k of Object.keys(patch || {})) {
+          if (k in entry.baseFields) {
+            baseFields[k] = entry.baseFields[k]
+          }
+        }
+      }
+      const expectedRevision = force
+        ? currentRevision
+        : entry && typeof entry.baseRevision === 'number'
+          ? entry.baseRevision
+          : currentRevision
+      return {
+        treeId,
+        nodeId,
+        patch: { ...(patch || {}) },
+        expectedRevision,
+        ...(Object.keys(baseFields).length > 0 ? { baseFields } : {}),
+        ...(force ? { force: true } : {})
+      }
+    },
+
+    markPatchSaved({ treeId, nodeId, savedPatch, nextRevision }) {
+      const key = draftKey(treeId, nodeId)
+      const entry = drafts.get(key)
+      if (entry) {
+        for (const [k, savedVal] of Object.entries(savedPatch || {})) {
+          if (entry.draftFields[k] === savedVal) {
+            delete entry.draftFields[k]
+            delete entry.baseFields[k]
+          } else if (k in entry.draftFields) {
+            entry.baseFields[k] = savedVal
+          }
+        }
+        if (typeof nextRevision === 'number' && nextRevision >= 0) {
+          entry.baseRevision = nextRevision
+        }
+        if (Object.keys(entry.draftFields).length === 0) {
+          drafts.delete(key)
+        }
+      }
+      if (
+        activeConflict &&
+        activeConflict.treeId === treeId &&
+        (!activeConflict.nodeId || activeConflict.nodeId === nodeId)
+      ) {
+        activeConflict = null
+      }
+    },
+
+    enterConflict({ error, treeId, nodeId, retryAction, preservedDraft }) {
+      if (preservedDraft && treeId && nodeId) {
+        const key = draftKey(treeId, nodeId)
+        let entry = drafts.get(key)
+        if (!entry) {
+          entry = {
+            treeId,
+            nodeId,
+            baseRevision: 0,
+            baseFields: {},
+            draftFields: {}
+          }
+          drafts.set(key, entry)
+        }
+        for (const [k, v] of Object.entries(preservedDraft)) {
+          entry.draftFields[k] = v
+        }
+      }
+      activeConflict = {
+        treeId: treeId || error?.conflict?.treeId || null,
+        nodeId: nodeId || error?.conflict?.nodeId || null,
+        message:
+          (error && error.message) ||
+          '其他窗口或后台刚刚更新过数据，已暂停保存，你输入的内容已保留。',
+        conflict: error?.conflict || null,
+        serverState: error?.serverState || null,
+        retryAction: typeof retryAction === 'function' ? retryAction : null
+      }
+      return activeConflict
+    },
+
+    getActiveConflict(treeId, nodeId) {
+      if (!activeConflict) return null
+      if (treeId && activeConflict.treeId && activeConflict.treeId !== treeId) return null
+      if (nodeId && activeConflict.nodeId && activeConflict.nodeId !== nodeId) return null
+      return activeConflict
+    },
+
+    getAnyActiveConflict() {
+      return activeConflict
+    },
+
+    isAutoSavePaused(treeId, nodeId) {
+      return Boolean(
+        activeConflict &&
+          activeConflict.treeId === treeId &&
+          (!activeConflict.nodeId || activeConflict.nodeId === nodeId)
+      )
+    },
+
+    getCopyableDraftText(treeId, nodeId) {
+      const entry = this.getDraft(treeId, nodeId)
+      if (!entry) return ''
+      const pairs = Object.entries(entry.draftFields).filter(
+        ([, val]) => typeof val === 'string' && val.length > 0
+      )
+      if (pairs.length === 0) return ''
+      if (pairs.length === 1) return String(pairs[0][1])
+      return pairs
+        .map(([field, val]) => `【${CONFLICT_FIELD_LABELS[field] || field}】\n${val}`)
+        .join('\n\n')
+    },
+
+    acceptServerLatest(treeId, nodeId) {
+      const key = treeId && nodeId ? draftKey(treeId, nodeId) : null
+      if (key) drafts.delete(key)
+      const serverState = activeConflict?.serverState || null
+      if (
+        activeConflict &&
+        (!treeId || activeConflict.treeId === treeId) &&
+        (!nodeId || !activeConflict.nodeId || activeConflict.nodeId === nodeId)
+      ) {
+        activeConflict = null
+      }
+      return serverState
+    },
+
+    clearConflict(treeId, nodeId) {
+      if (
+        activeConflict &&
+        (!treeId || activeConflict.treeId === treeId) &&
+        (!nodeId || !activeConflict.nodeId || activeConflict.nodeId === nodeId)
+      ) {
+        activeConflict = null
+      }
+    },
+
+    clearDraft(treeId, nodeId) {
+      if (treeId && nodeId) {
+        drafts.delete(draftKey(treeId, nodeId))
+      }
+    }
+  }
+}
+
+const writeConflictGuard = createWriteConflictGuard()
 
 export const VIEWPORT_PAN_MARGIN_PX = 40
 export const VIEWPORT_PAN_DURATION_MS = 200
@@ -1440,6 +1677,13 @@ const dom = IS_BROWSER
   outlineList: byId('outline-list'),
 
   inspector: byId('inspector'),
+  inspConflictBanner: byId('insp-conflict-banner'),
+  inspConflictTitle: byId('insp-conflict-title'),
+  inspConflictDesc: byId('insp-conflict-desc'),
+  inspConflictServerPreview: byId('insp-conflict-server-preview'),
+  btnInspConflictReload: byId('btn-insp-conflict-reload'),
+  btnInspConflictCopy: byId('btn-insp-conflict-copy'),
+  btnInspConflictOverwrite: byId('btn-insp-conflict-overwrite'),
   inspRoleBadge: byId('insp-role-badge'),
   inspStatusPill: byId('insp-status-pill'),
   btnDrawerCollapse: byId('btn-drawer-collapse'),
@@ -1927,10 +2171,57 @@ async function apiRequest(path, options = {}) {
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
   if (!res.ok || data.ok === false) {
     const apiErr = new Error(data.error || `请求失败 (${res.status})`)
+    apiErr.status = res.status
     if (data.code) apiErr.code = data.code
+    if (data.conflict) apiErr.conflict = data.conflict
+    if (data.state) apiErr.serverState = data.state
     throw apiErr
   }
   return data
+}
+
+function handleNodeWriteConflict(err, { treeId, nodeId, retryAction, preservedDraft }) {
+  const conflictState = writeConflictGuard.enterConflict({
+    error: err,
+    treeId,
+    nodeId,
+    retryAction,
+    preservedDraft
+  })
+  if (err && err.serverState) {
+    // Sync background state & revision while keeping the user's draft inputs strictly untouched
+    applyServerState(err.serverState, { preserveSelectionOnConflict: true })
+  } else {
+    const active = getActiveTree()
+    if (active) renderInspector(active)
+  }
+  showToast('检测到并发更新，已暂停保存并保留你输入的内容', true, 4800)
+  return conflictState
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fall back to execCommand copy
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
 }
 
 function syncUrlActiveTree(treeId) {
@@ -1947,7 +2238,7 @@ function syncUrlActiveTree(treeId) {
 
 function triggerAssetVersionReload(nextVersion) {
   if (!nextVersion || assetReloadScheduled) return
-  if (dragReparent.phase === 'dragging') {
+  if (dragReparent.phase === 'dragging' || writeConflictGuard.hasAnyProtectedDraft()) {
     pendingReloadVersion = nextVersion
     return
   }
@@ -1962,7 +2253,12 @@ function triggerAssetVersionReload(nextVersion) {
   assetReloadScheduled = true
   pendingReloadVersion = null
   showToast('检测到脉络插件已更新，正在自动刷新大视图…')
-  void flushPendingNodePatch().finally(() => {
+  void flushPendingNodePatch().then((ok) => {
+    if (ok === false || writeConflictGuard.hasAnyProtectedDraft()) {
+      assetReloadScheduled = false
+      pendingReloadVersion = nextVersion
+      return
+    }
     window.setTimeout(() => {
       try {
         const nextUrl = new URL(window.location.href)
@@ -1994,6 +2290,9 @@ function applyServerState(payload, opts = {}) {
   if (dragReparent.phase === 'dragging') {
     deferredServerState = { payload, opts }
     return
+  }
+  if (typeof payload.revision === 'number' && Number.isFinite(payload.revision) && payload.revision >= 0) {
+    state.revision = Math.floor(payload.revision)
   }
   state.trees = [...payload.trees].sort((a, b) => b.updatedAt - a.updatedAt)
   if (payload.layouts && typeof payload.layouts === 'object') {
@@ -2040,25 +2339,83 @@ function applyServerState(payload, opts = {}) {
   ensurePollingState()
 }
 
+async function submitNodePatch(treeId, nodeId, patch, { force = false } = {}) {
+  const payload = writeConflictGuard.buildUpdatePayload({
+    treeId,
+    nodeId,
+    patch,
+    currentRevision: state.revision,
+    force
+  })
+  try {
+    const res = await apiRequest('/api/nodes/update', {
+      body: payload
+    })
+    writeConflictGuard.markPatchSaved({
+      treeId,
+      nodeId,
+      savedPatch: payload.patch,
+      nextRevision: res.state?.revision
+    })
+    applyServerState(res.state)
+    if (pendingReloadVersion && !writeConflictGuard.hasAnyProtectedDraft()) {
+      const ver = pendingReloadVersion
+      pendingReloadVersion = null
+      triggerAssetVersionReload(ver)
+    }
+    return true
+  } catch (err) {
+    if (isWriteConflictApiError(err)) {
+      handleNodeWriteConflict(err, {
+        treeId,
+        nodeId,
+        preservedDraft: payload.patch,
+        retryAction: async () => {
+          const latestDraft = writeConflictGuard.getDraft(treeId, nodeId)
+          const mergedPatch =
+            latestDraft && Object.keys(latestDraft.draftFields).length > 0
+              ? { ...payload.patch, ...latestDraft.draftFields }
+              : payload.patch
+          const ok = await submitNodePatch(treeId, nodeId, mergedPatch, { force: true })
+          if (ok) {
+            showToast('已确认以你的内容覆盖保存')
+          }
+          return ok
+        }
+      })
+      return false
+    }
+    showToast(`自动保存失败：${err.message}`, true)
+    return false
+  }
+}
+
 async function flushPendingNodePatch() {
   if (nodePatchTimer !== null) {
     window.clearTimeout(nodePatchTimer)
     nodePatchTimer = null
   }
-  if (!pendingNodePatch) return
-  const { treeId, nodeId, patch } = pendingNodePatch
-  pendingNodePatch = null
-  try {
-    const res = await apiRequest('/api/nodes/update', {
-      body: { treeId, nodeId, patch }
-    })
-    applyServerState(res.state)
-  } catch (err) {
-    showToast(`自动保存失败：${err.message}`, true)
+  if (!pendingNodePatch) {
+    const active = getActiveTree()
+    const node = getSelectedNode(active)
+    if (active && node && writeConflictGuard.isAutoSavePaused(active.id, node.id)) {
+      return false
+    }
+    return true
   }
+  const { treeId, nodeId, patch } = pendingNodePatch
+  if (writeConflictGuard.isAutoSavePaused(treeId, nodeId)) {
+    return false
+  }
+  pendingNodePatch = null
+  return submitNodePatch(treeId, nodeId, patch)
 }
 
 function queueNodePatch(treeId, nodeId, patch) {
+  if (writeConflictGuard.isAutoSavePaused(treeId, nodeId)) {
+    // Keep user edits preserved in draft while conflict banner awaits explicit resolution
+    return
+  }
   if (
     pendingNodePatch &&
     pendingNodePatch.treeId === treeId &&
@@ -3173,15 +3530,35 @@ function openNodeContextMenu(tree, node, clientX, clientY) {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation()
       closeNodeContextMenu()
-      try {
-        await flushPendingNodePatch()
+      const ok = await flushPendingNodePatch()
+      if (!ok) return
+      const runRoleUpdate = async (force = false) => {
         const res = await apiRequest('/api/nodes/update', {
-          body: { treeId: latestTree.id, nodeId: latestNode.id, patch: { role: roleKey } }
+          body: {
+            treeId: latestTree.id,
+            nodeId: latestNode.id,
+            patch: { role: roleKey },
+            expectedRevision: state.revision,
+            baseFields: { role: currentRole },
+            ...(force ? { force: true } : {})
+          }
         })
+        writeConflictGuard.clearConflict(latestTree.id, latestNode.id)
         applyServerState(res.state)
         showToast(`已切换「${latestNode.title}」为 ${meta.icon} ${meta.label}`)
+      }
+      try {
+        await runRoleUpdate(false)
       } catch (err) {
-        showToast(`切换类型失败：${err.message}`, true)
+        if (isWriteConflictApiError(err)) {
+          handleNodeWriteConflict(err, {
+            treeId: latestTree.id,
+            nodeId: latestNode.id,
+            retryAction: () => runRoleUpdate(true)
+          })
+        } else {
+          showToast(`切换类型失败：${err.message}`, true)
+        }
       }
     })
     roleGroup.appendChild(btn)
@@ -3302,7 +3679,7 @@ function openNodeContextMenu(tree, node, clientX, clientY) {
   dom.nodeContextMenu.style.top = `${Math.round(clampedY)}px`
 }
 
-async function handleResetNodeStatus(tree, nodeId) {
+async function handleResetNodeStatus(tree, nodeId, { force = false } = {}) {
   if (!tree || !nodeId || nodeId === tree.rootId || state.decisionActionBusy) return
   const node = tree.nodes[nodeId]
   if (!node || node.role === 'root') return
@@ -3310,21 +3687,85 @@ async function handleResetNodeStatus(tree, nodeId) {
   closeDecisionMenu()
   closeNodeContextMenu()
   try {
-    await flushPendingNodePatch()
+    if (!force) {
+      const ok = await flushPendingNodePatch()
+      if (!ok) return
+    }
+    const baseStatus = node.status
     const res = await apiRequest('/api/nodes/reset-status', {
-      body: { treeId: tree.id, nodeId: node.id }
+      body: {
+        treeId: tree.id,
+        nodeId: node.id,
+        expectedRevision: state.revision,
+        baseFields: { status: baseStatus },
+        ...(force ? { force: true } : {})
+      }
     })
+    writeConflictGuard.clearConflict(tree.id, node.id)
     applyServerState(res.state)
     const nextStatus = res.node?.status || (node.chatId && node.chatId.trim() ? 'waiting' : 'todo')
     const meta = STATUS_META[nextStatus] || STATUS_META.todo
     showToast(`↺ 已恢复「${node.title}」为默认状态（${meta.dot} ${meta.label}）`)
   } catch (err) {
-    showToast(`恢复默认状态失败：${err.message}`, true)
+    if (isWriteConflictApiError(err)) {
+      handleNodeWriteConflict(err, {
+        treeId: tree.id,
+        nodeId: node.id,
+        retryAction: async () => {
+          const latest = getActiveTree() || tree
+          await handleResetNodeStatus(latest, node.id, { force: true })
+        }
+      })
+    } else {
+      showToast(`恢复默认状态失败：${err.message}`, true)
+    }
   } finally {
     state.decisionActionBusy = false
     const latestTree = getActiveTree()
     if (latestTree) renderInspector(latestTree)
   }
+}
+
+function renderInspectorConflictBanner(tree, node) {
+  if (!dom.inspConflictBanner) return
+  const activeConflict =
+    writeConflictGuard.getActiveConflict(tree.id, node.id) ||
+    (() => {
+      const any = writeConflictGuard.getAnyActiveConflict()
+      if (any && any.treeId === tree.id && any.nodeId && !tree.nodes[any.nodeId]) {
+        return any
+      }
+      return null
+    })()
+
+  if (!activeConflict) {
+    dom.inspConflictBanner.hidden = true
+    dom.inspConflictDesc.textContent = ''
+    dom.inspConflictServerPreview.hidden = true
+    dom.inspConflictServerPreview.textContent = ''
+    return
+  }
+
+  dom.inspConflictBanner.hidden = false
+  dom.inspConflictDesc.textContent = activeConflict.message
+  const previewText = formatConflictServerPreview(activeConflict.conflict)
+  if (previewText) {
+    dom.inspConflictServerPreview.textContent = previewText
+    dom.inspConflictServerPreview.hidden = false
+  } else {
+    dom.inspConflictServerPreview.hidden = true
+    dom.inspConflictServerPreview.textContent = ''
+  }
+
+  const copyText = writeConflictGuard.getCopyableDraftText(
+    activeConflict.treeId || tree.id,
+    activeConflict.nodeId || node.id
+  )
+  dom.btnInspConflictCopy.hidden = !copyText
+  const targetDeleted =
+    activeConflict.conflict?.kind === 'node_deleted' ||
+    activeConflict.conflict?.kind === 'tree_deleted'
+  dom.btnInspConflictOverwrite.hidden = targetDeleted || !activeConflict.retryAction
 }
 
 function renderInspector(tree) {
@@ -3336,6 +3777,7 @@ function renderInspector(tree) {
   }
 
   dom.inspector.hidden = false
+  renderInspectorConflictBanner(tree, node)
   const isRoot = node.id === tree.rootId || node.role === 'root'
   const canonicalRole = normalizeRole(node.role, isRoot)
   const roleMeta = ROLE_META[canonicalRole]
@@ -3415,8 +3857,14 @@ function renderInspector(tree) {
     dom.inspQueueReason.textContent = ''
   }
 
+  const preservedTitle = writeConflictGuard.getFieldInputValue({
+    treeId: tree.id,
+    nodeId: node.id,
+    field: 'title',
+    serverValue: node.title
+  })
   if (document.activeElement !== dom.inspTitle) {
-    dom.inspTitle.value = node.title
+    dom.inspTitle.value = preservedTitle
   }
   dom.inspRole.value = canonicalRole
   dom.inspRole.disabled = isRoot
@@ -3455,8 +3903,14 @@ function renderInspector(tree) {
   if (!isRoot) {
     dom.inspPrompt.placeholder =
       roleMeta.promptPlaceholder || '补充要查清的问题、方案约束条件，或具体要改动与验证的功能点…'
+    const preservedPrompt = writeConflictGuard.getFieldInputValue({
+      treeId: tree.id,
+      nodeId: node.id,
+      field: 'prompt',
+      serverValue: node.prompt || ''
+    })
     if (document.activeElement !== dom.inspPrompt) {
-      dom.inspPrompt.value = node.prompt || ''
+      dom.inspPrompt.value = preservedPrompt
     }
   }
 
@@ -3475,8 +3929,14 @@ function renderInspector(tree) {
     dom.inspLastSaid.innerHTML = ''
   }
 
+  const preservedConclusion = writeConflictGuard.getFieldInputValue({
+    treeId: tree.id,
+    nodeId: node.id,
+    field: 'conclusion',
+    serverValue: node.conclusion || ''
+  })
   if (document.activeElement !== dom.inspConclusion) {
-    dom.inspConclusion.value = node.conclusion || ''
+    dom.inspConclusion.value = preservedConclusion
   }
   syncConclusionMetaUi(dom.inspConclusion.value)
   const distillMeta = node.distillMeta || {}
@@ -3520,8 +3980,14 @@ function renderInspector(tree) {
 
   const showReject = node.status === 'rejected'
   dom.inspRejectWrap.hidden = !showReject
+  const preservedRejectReason = writeConflictGuard.getFieldInputValue({
+    treeId: tree.id,
+    nodeId: node.id,
+    field: 'rejectReason',
+    serverValue: node.rejectReason || ''
+  })
   if (showReject && document.activeElement !== dom.inspRejectReason) {
-    dom.inspRejectReason.value = node.rejectReason || ''
+    dom.inspRejectReason.value = preservedRejectReason
   }
 
   dom.inspDecisionSection.hidden = isRoot
@@ -3587,12 +4053,15 @@ function render() {
 
 /* ==================== Actions ==================== */
 
-async function handleReparentNode(treeId, nodeId, newParentId) {
+async function handleReparentNode(treeId, nodeId, newParentId, { force = false } = {}) {
   if (!treeId || !nodeId || !newParentId || reparentBusy) return
   reparentBusy = true
   dom.inspParent.disabled = true
   try {
-    await flushPendingNodePatch()
+    if (!force) {
+      const ok = await flushPendingNodePatch()
+      if (!ok) return
+    }
     const latestTree = state.trees.find((t) => t.id === treeId) || getActiveTree()
     const node = latestTree?.nodes?.[nodeId]
     const targetParent = latestTree?.nodes?.[newParentId]
@@ -3605,17 +4074,34 @@ async function handleReparentNode(treeId, nodeId, newParentId) {
       return
     }
 
+    const baseParentId = node.parentId
     const res = await apiRequest('/api/nodes/reparent', {
-      body: { treeId, nodeId, newParentId }
+      body: {
+        treeId,
+        nodeId,
+        newParentId,
+        expectedRevision: state.revision,
+        baseFields: { parentId: baseParentId },
+        ...(force ? { force: true } : {})
+      }
     })
+    writeConflictGuard.clearConflict(treeId, nodeId)
     applyServerState(res.state, { selectNodeId: nodeId })
     if (res.changed !== false) {
       showToast(`已将「${node.title}」挂到「${targetParent.title}」下`)
     }
   } catch (err) {
-    showToast(`更换父节点失败：${err.message}`, true)
-    const active = getActiveTree()
-    if (active) renderInspector(active)
+    if (isWriteConflictApiError(err)) {
+      handleNodeWriteConflict(err, {
+        treeId,
+        nodeId,
+        retryAction: () => handleReparentNode(treeId, nodeId, newParentId, { force: true })
+      })
+    } else {
+      showToast(`更换父节点失败：${err.message}`, true)
+      const active = getActiveTree()
+      if (active) renderInspector(active)
+    }
   } finally {
     reparentBusy = false
     const active = getActiveTree()
@@ -4044,7 +4530,8 @@ async function handleDistillConclusion() {
   dom.btnInspDistill.textContent = '✨ 提炼中…'
   try {
     // Flush any debounced conclusion edit first so incremental distillation merges onto the latest text
-    await flushPendingNodePatch()
+    const flushed = await flushPendingNodePatch()
+    if (!flushed) return
     const res = await apiRequest('/api/distill', {
       body: { treeId: tree.id, nodeId: node.id }
     })
@@ -4054,6 +4541,8 @@ async function handleDistillConclusion() {
     if (typeof res.conclusion === 'string' && res.conclusion.trim()) {
       dom.inspConclusion.value = res.conclusion
     }
+    writeConflictGuard.clearDraft(tree.id, node.id)
+    writeConflictGuard.clearConflict(tree.id, node.id)
     applyServerState(res.state)
     if (hasSubtree2B && !hasOwnDialogue) {
       showToast(
@@ -4082,7 +4571,7 @@ async function handleDistillConclusion() {
   }
 }
 
-async function handlePendingConclusionAction(action) {
+async function handlePendingConclusionAction(action, { force = false } = {}) {
   const tree = getActiveTree()
   const node = getSelectedNode(tree)
   if (!tree || !node) return
@@ -4106,14 +4595,30 @@ async function handlePendingConclusionAction(action) {
         pendingNodePatch = null
       }
     }
-    await flushPendingNodePatch()
+    if (!force) {
+      const ok = await flushPendingNodePatch()
+      if (!ok) return
+    }
 
+    const baseFields = {
+      conclusion: node.conclusion || '',
+      pendingAutoConclusion: node.distillMeta?.pendingAutoConclusion || ''
+    }
     const res = await apiRequest('/api/nodes/pending-conclusion', {
-      body: { treeId: tree.id, nodeId: node.id, action }
+      body: {
+        treeId: tree.id,
+        nodeId: node.id,
+        action,
+        expectedRevision: state.revision,
+        baseFields,
+        ...(force ? { force: true } : {})
+      }
     })
     if (action === 'accept' && res.node && typeof res.node.conclusion === 'string') {
+      writeConflictGuard.clearDraft(tree.id, node.id)
       dom.inspConclusion.value = res.node.conclusion
     }
+    writeConflictGuard.clearConflict(tree.id, node.id)
     applyServerState(res.state)
     showToast(
       action === 'accept'
@@ -4121,7 +4626,15 @@ async function handlePendingConclusionAction(action) {
         : '已忽略新版提炼，保留你的手改内容'
     )
   } catch (err) {
-    showToast(`处理新版核心记录失败：${err.message}`, true)
+    if (isWriteConflictApiError(err)) {
+      handleNodeWriteConflict(err, {
+        treeId: tree.id,
+        nodeId: node.id,
+        retryAction: () => handlePendingConclusionAction(action, { force: true })
+      })
+    } else {
+      showToast(`处理新版核心记录失败：${err.message}`, true)
+    }
   } finally {
     dom.btnInspPendingAccept.disabled = false
     dom.btnInspPendingDismiss.disabled = false
@@ -5796,9 +6309,23 @@ async function openCreatedNodesDispatchModal(tree, createdNodeIds) {
 }
 
 function openRenameTreeModal(tree) {
+  const wrap = document.createElement('div')
+  wrap.style.display = 'flex'
+  wrap.style.flexDirection = 'column'
+  wrap.style.gap = '10px'
+
+  let baseTitle = tree.title
+  let baseRevision = state.revision
+
+  const conflictBox = document.createElement('div')
+  conflictBox.className = 'mv-conflict-banner'
+  conflictBox.hidden = true
+
   const input = document.createElement('input')
   input.className = 'mv-input'
   input.value = tree.title
+
+  wrap.append(conflictBox, input)
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -5806,19 +6333,72 @@ function openRenameTreeModal(tree) {
   btnCancel.textContent = '取消'
   btnCancel.addEventListener('click', closeModal)
 
-  const submit = async () => {
+  const renderModalConflict = (err) => {
+    conflictBox.innerHTML = ''
+    const titleEl = document.createElement('div')
+    titleEl.className = 'mv-conflict-banner-title'
+    titleEl.textContent = '⚠️ 其他窗口或后台刚更新过脉络标题，你的输入已保留'
+    const descEl = document.createElement('div')
+    descEl.className = 'mv-conflict-banner-desc'
+    descEl.textContent = err.message
+    const actions = document.createElement('div')
+    actions.className = 'mv-conflict-banner-actions'
+
+    const btnSync = document.createElement('button')
+    btnSync.type = 'button'
+    btnSync.className = 'mv-btn mv-btn-subtle mv-btn-xs'
+    btnSync.textContent = '采用最新名称'
+    btnSync.addEventListener('click', () => {
+      if (err.serverState) applyServerState(err.serverState)
+      const latestTree = state.trees.find((t) => t.id === tree.id)
+      if (!latestTree) {
+        closeModal()
+        showToast('该脉络已被其他窗口删除', true)
+        return
+      }
+      baseTitle = latestTree.title
+      baseRevision = state.revision
+      input.value = latestTree.title
+      conflictBox.hidden = true
+      showToast('已同步最新名称')
+    })
+
+    const btnForce = document.createElement('button')
+    btnForce.type = 'button'
+    btnForce.className = 'mv-btn mv-btn-primary mv-btn-xs'
+    btnForce.textContent = '仍以我的名称覆盖'
+    btnForce.addEventListener('click', () => void submit(true))
+
+    actions.append(btnSync, btnForce)
+    conflictBox.append(titleEl, descEl, actions)
+    conflictBox.hidden = false
+  }
+
+  const submit = async (force = false) => {
     const next = input.value.trim()
     if (!next) return
     btnOk.disabled = true
     try {
       const res = await apiRequest('/api/trees/rename', {
-        body: { treeId: tree.id, title: next }
+        body: {
+          treeId: tree.id,
+          title: next,
+          expectedRevision: force ? state.revision : baseRevision,
+          baseTitle,
+          ...(force ? { force: true } : {})
+        }
       })
       applyServerState(res.state)
       closeModal()
       showToast('已重命名脉络')
     } catch (err) {
-      showToast(`重命名失败：${err.message}`, true)
+      if (isWriteConflictApiError(err)) {
+        if (err.serverState) applyServerState(err.serverState)
+        renderModalConflict(err)
+        showToast('检测到并发更新，已保留你输入的名称', true, 4200)
+      } else {
+        showToast(`重命名失败：${err.message}`, true)
+      }
       btnOk.disabled = false
     }
   }
@@ -5827,12 +6407,12 @@ function openRenameTreeModal(tree) {
   btnOk.type = 'button'
   btnOk.className = 'mv-btn mv-btn-primary'
   btnOk.textContent = '保存名称'
-  btnOk.addEventListener('click', () => void submit())
+  btnOk.addEventListener('click', () => void submit(false))
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') void submit()
+    if (e.key === 'Enter') void submit(false)
   })
 
-  openModal('重命名脉络', input, [btnCancel, btnOk])
+  openModal('重命名脉络', wrap, [btnCancel, btnOk])
   window.requestAnimationFrame(() => {
     input.focus()
     input.select()
@@ -5840,8 +6420,22 @@ function openRenameTreeModal(tree) {
 }
 
 function openConfirmDeleteTreeModal(tree) {
+  const wrap = document.createElement('div')
+  wrap.style.display = 'flex'
+  wrap.style.flexDirection = 'column'
+  wrap.style.gap = '10px'
+
+  const baseTitle = tree.title
+  const baseRevision = state.revision
+
+  const conflictBox = document.createElement('div')
+  conflictBox.className = 'mv-conflict-banner'
+  conflictBox.hidden = true
+
   const msg = document.createElement('div')
   msg.textContent = `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
+
+  wrap.append(conflictBox, msg)
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -5849,25 +6443,56 @@ function openConfirmDeleteTreeModal(tree) {
   btnCancel.textContent = '取消'
   btnCancel.addEventListener('click', closeModal)
 
+  const submitDelete = async (force = false) => {
+    btnDel.disabled = true
+    try {
+      const res = await apiRequest('/api/trees/delete', {
+        body: {
+          treeId: tree.id,
+          expectedRevision: force ? state.revision : baseRevision,
+          baseTitle,
+          ...(force ? { force: true } : {})
+        }
+      })
+      applyServerState(res.state, { autoFit: true })
+      closeModal()
+      showToast('已删除该脉络')
+    } catch (err) {
+      if (isWriteConflictApiError(err)) {
+        if (err.serverState) applyServerState(err.serverState)
+        conflictBox.innerHTML = ''
+        const t = document.createElement('div')
+        t.className = 'mv-conflict-banner-title'
+        t.textContent = '⚠️ 该脉络刚刚被其他窗口修改'
+        const d = document.createElement('div')
+        d.className = 'mv-conflict-banner-desc'
+        d.textContent = err.message
+        const acts = document.createElement('div')
+        acts.className = 'mv-conflict-banner-actions'
+        const btnForceDel = document.createElement('button')
+        btnForceDel.type = 'button'
+        btnForceDel.className = 'mv-btn mv-btn-danger mv-btn-xs'
+        btnForceDel.textContent = '仍要删除'
+        btnForceDel.addEventListener('click', () => void submitDelete(true))
+        acts.appendChild(btnForceDel)
+        conflictBox.append(t, d, acts)
+        conflictBox.hidden = false
+        showToast('检测到并发更新，请确认是否仍要删除', true, 4200)
+      } else {
+        showToast(`删除失败：${err.message}`, true)
+      }
+      btnDel.disabled = false
+    }
+  }
+
   const btnDel = document.createElement('button')
   btnDel.type = 'button'
   btnDel.className = 'mv-btn mv-btn-danger'
   btnDel.style.borderColor = 'var(--mv-danger)'
   btnDel.textContent = '确认删除'
-  btnDel.addEventListener('click', async () => {
-    btnDel.disabled = true
-    try {
-      const res = await apiRequest('/api/trees/delete', { body: { treeId: tree.id } })
-      applyServerState(res.state, { autoFit: true })
-      closeModal()
-      showToast('已删除该脉络')
-    } catch (err) {
-      showToast(`删除失败：${err.message}`, true)
-      btnDel.disabled = false
-    }
-  })
+  btnDel.addEventListener('click', () => void submitDelete(false))
 
-  openModal('删除脉络', msg, [btnCancel, btnDel])
+  openModal('删除脉络', wrap, [btnCancel, btnDel])
 }
 
 /* ==================== Live SSE Sync ==================== */
@@ -6364,6 +6989,83 @@ function wireEvents() {
     ro.observe(dom.mindmapViewport)
   }
 
+  // Right Inspector Conflict Banner Actions
+  dom.btnInspConflictReload.addEventListener('click', async () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    const activeConflict =
+      (tree && node ? writeConflictGuard.getActiveConflict(tree.id, node.id) : null) ||
+      writeConflictGuard.getAnyActiveConflict()
+    const targetTreeId = activeConflict?.treeId || tree?.id
+    const targetNodeId = activeConflict?.nodeId || node?.id
+
+    if (
+      pendingNodePatch &&
+      pendingNodePatch.treeId === targetTreeId &&
+      pendingNodePatch.nodeId === targetNodeId
+    ) {
+      if (nodePatchTimer !== null) {
+        window.clearTimeout(nodePatchTimer)
+        nodePatchTimer = null
+      }
+      pendingNodePatch = null
+    }
+
+    const cachedLatest = writeConflictGuard.acceptServerLatest(targetTreeId, targetNodeId)
+    try {
+      const fresh = await apiRequest('/api/state')
+      applyServerState(fresh)
+      showToast('已拉取并采用最新状态')
+    } catch {
+      if (cachedLatest) {
+        applyServerState(cachedLatest)
+        showToast('已采用最新状态')
+      } else {
+        const active = getActiveTree()
+        if (active) renderInspector(active)
+      }
+    }
+  })
+
+  dom.btnInspConflictCopy.addEventListener('click', async () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    const activeConflict =
+      (tree && node ? writeConflictGuard.getActiveConflict(tree.id, node.id) : null) ||
+      writeConflictGuard.getAnyActiveConflict()
+    const text = writeConflictGuard.getCopyableDraftText(
+      activeConflict?.treeId || tree?.id,
+      activeConflict?.nodeId || node?.id
+    )
+    if (!text) {
+      showToast('当前没有可复制的输入内容')
+      return
+    }
+    const copied = await copyTextToClipboard(text)
+    showToast(
+      copied
+        ? '已复制你输入的内容，可先「采用最新」再粘贴合并'
+        : '复制失败，请直接在下方输入框手动全选复制',
+      !copied,
+      3600
+    )
+  })
+
+  dom.btnInspConflictOverwrite.addEventListener('click', async () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    const activeConflict =
+      (tree && node ? writeConflictGuard.getActiveConflict(tree.id, node.id) : null) ||
+      writeConflictGuard.getAnyActiveConflict()
+    if (!activeConflict || typeof activeConflict.retryAction !== 'function') return
+    dom.btnInspConflictOverwrite.disabled = true
+    try {
+      await activeConflict.retryAction()
+    } finally {
+      dom.btnInspConflictOverwrite.disabled = false
+    }
+  })
+
   // Right Inspector Live Edits & Actions
   dom.btnInspJump.addEventListener('click', () => {
     const tree = getActiveTree()
@@ -6380,29 +7082,57 @@ function wireEvents() {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (!tree || !node) return
-    node.title = dom.inspTitle.value
-    if (node.id === tree.rootId && dom.inspTitle.value.trim()) {
-      tree.title = dom.inspTitle.value.trim()
-      dom.activeTreeTitle.textContent = tree.title
+    const nextValue = dom.inspTitle.value
+    writeConflictGuard.recordFieldEdit({
+      treeId: tree.id,
+      nodeId: node.id,
+      field: 'title',
+      value: nextValue,
+      serverValue: node.title ?? '',
+      baseRevision: state.revision
+    })
+    if (node.id === tree.rootId && nextValue.trim()) {
+      dom.activeTreeTitle.textContent = nextValue.trim()
     }
     const cardTitle = dom.mindmapNodes.querySelector(
       `.mv-node-card[data-node-id="${CSS.escape(node.id)}"] .mv-node-title`
     )
-    if (cardTitle) cardTitle.textContent = node.title
-    queueNodePatch(tree.id, node.id, { title: dom.inspTitle.value })
+    if (cardTitle) cardTitle.textContent = nextValue
+    queueNodePatch(tree.id, node.id, { title: nextValue })
   })
 
   dom.inspRole.addEventListener('change', async () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (!tree || !node || node.id === tree.rootId) return
-    try {
+    const nextRole = dom.inspRole.value
+    const baseRole = normalizeRole(node.role, false)
+    const runRoleUpdate = async (force = false) => {
       const res = await apiRequest('/api/nodes/update', {
-        body: { treeId: tree.id, nodeId: node.id, patch: { role: dom.inspRole.value } }
+        body: {
+          treeId: tree.id,
+          nodeId: node.id,
+          patch: { role: nextRole },
+          expectedRevision: state.revision,
+          baseFields: { role: baseRole },
+          ...(force ? { force: true } : {})
+        }
       })
+      writeConflictGuard.clearConflict(tree.id, node.id)
       applyServerState(res.state)
+    }
+    try {
+      await runRoleUpdate(false)
     } catch (err) {
-      showToast(`更新类型失败：${err.message}`, true)
+      if (isWriteConflictApiError(err)) {
+        handleNodeWriteConflict(err, {
+          treeId: tree.id,
+          nodeId: node.id,
+          retryAction: () => runRoleUpdate(true)
+        })
+      } else {
+        showToast(`更新类型失败：${err.message}`, true)
+      }
     }
   })
 
@@ -6418,30 +7148,131 @@ function wireEvents() {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (!tree || !node || node.id === tree.rootId) return
-    node.prompt = dom.inspPrompt.value
-    queueNodePatch(tree.id, node.id, { prompt: dom.inspPrompt.value })
+    const nextValue = dom.inspPrompt.value
+    writeConflictGuard.recordFieldEdit({
+      treeId: tree.id,
+      nodeId: node.id,
+      field: 'prompt',
+      value: nextValue,
+      serverValue: node.prompt || '',
+      baseRevision: state.revision
+    })
+    queueNodePatch(tree.id, node.id, { prompt: nextValue })
   })
 
   dom.inspConclusion.addEventListener('input', () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (!tree || !node) return
-    node.conclusion = dom.inspConclusion.value
-    syncConclusionMetaUi(dom.inspConclusion.value)
-    queueNodePatch(tree.id, node.id, { conclusion: dom.inspConclusion.value })
+    const nextValue = dom.inspConclusion.value
+    writeConflictGuard.recordFieldEdit({
+      treeId: tree.id,
+      nodeId: node.id,
+      field: 'conclusion',
+      value: nextValue,
+      serverValue: node.conclusion || '',
+      baseRevision: state.revision
+    })
+    syncConclusionMetaUi(nextValue)
+    queueNodePatch(tree.id, node.id, { conclusion: nextValue })
   })
 
   dom.inspRejectReason.addEventListener('input', () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (!tree || !node) return
-    node.rejectReason = dom.inspRejectReason.value
-    queueNodePatch(tree.id, node.id, { rejectReason: dom.inspRejectReason.value })
+    const nextValue = dom.inspRejectReason.value
+    writeConflictGuard.recordFieldEdit({
+      treeId: tree.id,
+      nodeId: node.id,
+      field: 'rejectReason',
+      value: nextValue,
+      serverValue: node.rejectReason || '',
+      baseRevision: state.revision
+    })
+    queueNodePatch(tree.id, node.id, { rejectReason: nextValue })
   })
 
   dom.btnInspDistill.addEventListener('click', () => void handleDistillConclusion())
   dom.btnInspPendingAccept.addEventListener('click', () => void handlePendingConclusionAction('accept'))
   dom.btnInspPendingDismiss.addEventListener('click', () => void handlePendingConclusionAction('dismiss'))
+
+  const executeDecideNode = async (tree, node, { force = false } = {}) => {
+    const wasQueued = node.status === 'queued'
+    state.decisionActionBusy = true
+    closeDecisionMenu()
+    try {
+      if (!force) {
+        const flushed = await flushPendingNodePatch()
+        if (!flushed) return
+      }
+      const latestTree = state.trees.find((t) => t.id === tree.id) || tree
+      const latestNode = latestTree.nodes[node.id] || node
+      const draft = writeConflictGuard.getDraft(tree.id, node.id)
+      const conclusionToSave =
+        draft && 'conclusion' in draft.draftFields
+          ? draft.draftFields.conclusion
+          : dom.inspConclusion.value
+      const baseConclusion =
+        draft && 'conclusion' in draft.baseFields
+          ? draft.baseFields.conclusion
+          : latestNode.conclusion || ''
+
+      const res = await apiRequest('/api/nodes/decide', {
+        body: {
+          treeId: tree.id,
+          nodeId: node.id,
+          conclusion: conclusionToSave,
+          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide),
+          expectedRevision: force
+            ? state.revision
+            : draft?.baseRevision ?? state.revision,
+          baseFields: {
+            status: latestNode.status,
+            conclusion: baseConclusion
+          },
+          ...(force ? { force: true } : {})
+        }
+      })
+      writeConflictGuard.markPatchSaved({
+        treeId: tree.id,
+        nodeId: node.id,
+        savedPatch: { conclusion: conclusionToSave },
+        nextRevision: res.state?.revision
+      })
+      writeConflictGuard.clearConflict(tree.id, node.id)
+      applyServerState(res.state)
+      const cascadeHint = hasUnlockedAncestorLocal(getActiveTree() || tree, node.id)
+        ? '，将自动更新上级结论'
+        : ''
+      const baseMsg = formatFinalizeCloseToast(
+        `🟢 已锁定「${latestNode.title}」定论${cascadeHint}`,
+        res.closeResult
+      )
+      showToast(
+        wasQueued
+          ? `${baseMsg}；不会自动取消 Orca 后台定时接力，如需取消请到自动化列表处理`
+          : baseMsg,
+        false,
+        wasQueued ? 4800 : undefined
+      )
+    } catch (err) {
+      if (isWriteConflictApiError(err)) {
+        handleNodeWriteConflict(err, {
+          treeId: tree.id,
+          nodeId: node.id,
+          preservedDraft: { conclusion: dom.inspConclusion.value },
+          retryAction: () => executeDecideNode(getActiveTree() || tree, node, { force: true })
+        })
+      } else if (err && err.code === 'INCOMPLETE_CHILDREN') {
+        showToast(err.message, true)
+      } else {
+        showToast(`锁定定论失败：${err.message}`, true)
+      }
+    } finally {
+      state.decisionActionBusy = false
+    }
+  }
 
   dom.btnInspDecide.addEventListener('click', async () => {
     const tree = getActiveTree()
@@ -6457,25 +7288,59 @@ function wireEvents() {
       showToast(finalizeCheck.message, true)
       return
     }
+    await executeDecideNode(tree, node, { force: false })
+  })
+
+  const executeRejectNode = async (tree, node, { force = false } = {}) => {
     const wasQueued = node.status === 'queued'
     state.decisionActionBusy = true
     closeDecisionMenu()
-    await flushPendingNodePatch()
     try {
-      const res = await apiRequest('/api/nodes/decide', {
+      if (!force) {
+        const flushed = await flushPendingNodePatch()
+        if (!flushed) return
+      }
+      const latestTree = state.trees.find((t) => t.id === tree.id) || tree
+      const latestNode = latestTree.nodes[node.id] || node
+      const draft = writeConflictGuard.getDraft(tree.id, node.id)
+      const reasonToSave =
+        (draft && 'rejectReason' in draft.draftFields
+          ? draft.draftFields.rejectReason
+          : dom.inspRejectReason.value) || '暂不采用'
+      const baseReason =
+        draft && 'rejectReason' in draft.baseFields
+          ? draft.baseFields.rejectReason
+          : latestNode.rejectReason || ''
+
+      const res = await apiRequest('/api/nodes/reject', {
         body: {
           treeId: tree.id,
           nodeId: node.id,
-          conclusion: dom.inspConclusion.value,
-          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide)
+          rejectReason: reasonToSave,
+          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide),
+          expectedRevision: force
+            ? state.revision
+            : draft?.baseRevision ?? state.revision,
+          baseFields: {
+            status: latestNode.status,
+            rejectReason: baseReason
+          },
+          ...(force ? { force: true } : {})
         }
       })
+      writeConflictGuard.markPatchSaved({
+        treeId: tree.id,
+        nodeId: node.id,
+        savedPatch: { rejectReason: reasonToSave },
+        nextRevision: res.state?.revision
+      })
+      writeConflictGuard.clearConflict(tree.id, node.id)
       applyServerState(res.state)
       const cascadeHint = hasUnlockedAncestorLocal(getActiveTree() || tree, node.id)
         ? '，将自动更新上级结论'
         : ''
       const baseMsg = formatFinalizeCloseToast(
-        `🟢 已锁定「${node.title}」定论${cascadeHint}`,
+        `⚫ 已标记否决「${latestNode.title}」${cascadeHint}`,
         res.closeResult
       )
       showToast(
@@ -6486,15 +7351,22 @@ function wireEvents() {
         wasQueued ? 4800 : undefined
       )
     } catch (err) {
-      if (err && err.code === 'INCOMPLETE_CHILDREN') {
+      if (isWriteConflictApiError(err)) {
+        handleNodeWriteConflict(err, {
+          treeId: tree.id,
+          nodeId: node.id,
+          preservedDraft: { rejectReason: dom.inspRejectReason.value },
+          retryAction: () => executeRejectNode(getActiveTree() || tree, node, { force: true })
+        })
+      } else if (err && err.code === 'INCOMPLETE_CHILDREN') {
         showToast(err.message, true)
       } else {
-        showToast(`锁定定论失败：${err.message}`, true)
+        showToast(`否决失败：${err.message}`, true)
       }
     } finally {
       state.decisionActionBusy = false
     }
-  })
+  }
 
   dom.btnInspReject.addEventListener('click', async () => {
     const tree = getActiveTree()
@@ -6510,43 +7382,7 @@ function wireEvents() {
       showToast(finalizeCheck.message, true)
       return
     }
-    const wasQueued = node.status === 'queued'
-    state.decisionActionBusy = true
-    closeDecisionMenu()
-    await flushPendingNodePatch()
-    try {
-      const res = await apiRequest('/api/nodes/reject', {
-        body: {
-          treeId: tree.id,
-          nodeId: node.id,
-          rejectReason: dom.inspRejectReason.value || '暂不采用',
-          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide)
-        }
-      })
-      applyServerState(res.state)
-      const cascadeHint = hasUnlockedAncestorLocal(getActiveTree() || tree, node.id)
-        ? '，将自动更新上级结论'
-        : ''
-      const baseMsg = formatFinalizeCloseToast(
-        `⚫ 已标记否决「${node.title}」${cascadeHint}`,
-        res.closeResult
-      )
-      showToast(
-        wasQueued
-          ? `${baseMsg}；不会自动取消 Orca 后台定时接力，如需取消请到自动化列表处理`
-          : baseMsg,
-        false,
-        wasQueued ? 4800 : undefined
-      )
-    } catch (err) {
-      if (err && err.code === 'INCOMPLETE_CHILDREN') {
-        showToast(err.message, true)
-      } else {
-        showToast(`否决失败：${err.message}`, true)
-      }
-    } finally {
-      state.decisionActionBusy = false
-    }
+    await executeRejectNode(tree, node, { force: false })
   })
 
   dom.btnInspDecisionMore.addEventListener('click', (e) => {
@@ -6598,18 +7434,42 @@ function wireEvents() {
     if (!tree || !node || node.id === tree.rootId) return
     const parentId = node.parentId || tree.rootId
     const anchorSnapshot = captureViewportAnchor(tree, parentId, 'delete')
-    try {
-      const res = await apiRequest('/api/nodes/delete', {
-        body: { treeId: tree.id, nodeId: node.id }
-      })
-      applyServerState(res.state, {
-        selectNodeId: parentId,
-        viewportAdjust: anchorSnapshot || undefined
-      })
-      showToast(`已删除「${node.title}」`)
-    } catch (err) {
-      showToast(`删除失败：${err.message}`, true)
+    const baseFields = {
+      title: node.title || '',
+      status: node.status,
+      conclusion: node.conclusion || ''
     }
+    const executeDelete = async (force = false) => {
+      try {
+        const res = await apiRequest('/api/nodes/delete', {
+          body: {
+            treeId: tree.id,
+            nodeId: node.id,
+            expectedRevision: state.revision,
+            baseFields,
+            ...(force ? { force: true } : {})
+          }
+        })
+        writeConflictGuard.clearDraft(tree.id, node.id)
+        writeConflictGuard.clearConflict(tree.id, node.id)
+        applyServerState(res.state, {
+          selectNodeId: parentId,
+          viewportAdjust: anchorSnapshot || undefined
+        })
+        showToast(`已删除「${node.title}」`)
+      } catch (err) {
+        if (isWriteConflictApiError(err)) {
+          handleNodeWriteConflict(err, {
+            treeId: tree.id,
+            nodeId: node.id,
+            retryAction: () => executeDelete(true)
+          })
+        } else {
+          showToast(`删除失败：${err.message}`, true)
+        }
+      }
+    }
+    await executeDelete(false)
   })
 
   dom.modalBackdrop.addEventListener('click', (e) => {

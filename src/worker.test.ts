@@ -4563,6 +4563,239 @@ describe('MindTree Worker 端到端请求协议', () => {
     }
   })
 
+  test('Worker 写锁串行化：refreshChatting 外部 CLI I/O 期间并发保存另一节点，两者变更 100% 保留且无死锁', async () => {
+    let tree = createTree({
+      id: 'tree_worker_conc',
+      title: 'Worker 并发串行测试',
+      rootBotName: '架构助手',
+      now: 1000
+    })
+    const c1 = addChildNode(tree, tree.rootId, { id: 'n_chat', role: 'explore', title: '运行中分叉', now: 1100 })
+    tree = c1.tree
+    tree = markNodeDispatched(tree, 'n_chat', {
+      botName: '架构助手',
+      chatId: 'chat-conc-1',
+      chatTitle: '运行中分叉',
+      dispatchedAt: 1200
+    })
+    const c2 = addChildNode(tree, tree.rootId, { id: 'n_edit', role: 'decision', title: '手改分叉', now: 1300 })
+    tree = c2.tree
+
+    let releaseListChats!: () => void
+    const listChatsStarted = new Promise<void>((resolve) => {
+      // resolved inside custom cli.listChats below
+      void resolve
+    })
+    let markStarted!: () => void
+    const startedPromise = new Promise<void>((r) => {
+      markStarted = r
+    })
+    void listChatsStarted
+
+    const cli = createMockCli()
+    cli.listChats = async (botName) => {
+      if (botName === '架构助手') {
+        markStarted()
+        await new Promise<void>((r) => {
+          releaseListChats = r
+        })
+        return [
+          {
+            id: 'chat-conc-1',
+            title: '运行中分叉',
+            lastActivityAt: 5000,
+            lastSaid: '后台分析已完成，建议采用串行队列。',
+            lastTurn: { state: 'settled', at: 5000, outcome: 'success' },
+            closed: false
+          }
+        ]
+      }
+      return []
+    }
+
+    const host = mockHost({
+      settings: { closeChildChatOnDecide: false, enableLocalAiAssist: false },
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            ai: mockAi,
+            now: () => 6000,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      const refreshPromise = worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      await startedPromise
+
+      // While refreshChatting is awaiting slow CLI I/O, user concurrently edits n_edit and saves
+      const beforeEdit = await worker.request('mindtree.loadState')
+      const editedTree = updateNode(
+        beforeEdit.trees[0],
+        'n_edit',
+        { conclusion: '用户在后台刷新期间亲手写下的定论' },
+        5500
+      )
+      const saveRes = await worker.request('mindtree.saveState', {
+        trees: [editedTree],
+        prefs: beforeEdit.prefs,
+        expectedRevision: beforeEdit.revision
+      })
+      assert.equal(saveRes.ok, true)
+
+      releaseListChats()
+      const refRes = await refreshPromise
+      assert.deepEqual(refRes.changedNodeIds, ['n_chat'])
+
+      const finalState = await worker.request('mindtree.loadState')
+      const finalTree = finalState.trees[0]
+      assert.equal(finalTree.nodes['n_chat'].status, 'waiting', '后台刷新状态应生效')
+      assert.equal(
+        finalTree.nodes['n_edit'].conclusion,
+        '用户在后台刷新期间亲手写下的定论',
+        '后台刷新 Phase 1 必须基于锁内最新 state 合并，绝不可覆盖并发手改内容'
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('mindtree.saveState 乐观锁版本号冲突返回结构化 WRITE_CONFLICT、不覆盖原存档，并兼容老存档及降级丢版本号后再升级', async () => {
+    let tree = createTree({
+      id: 'tree_rev_rpc',
+      title: '老存档无版本号树',
+      rootBotName: '架构助手',
+      now: 1000
+    })
+    tree = addChildNode(tree, tree.rootId, { id: 'n_1', role: 'decision', title: '分叉 1', now: 1100 }).tree
+
+    // Legacy storage payload intentionally omits `revision`
+    const host = mockHost({
+      settings: { closeChildChatOnDecide: false, enableLocalAiAssist: false },
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: { viewMode: 'mindmap', closeChildChatOnDecide: false, activeTreeId: tree.id }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    let capturedOrca: OrcaWorkerApi | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          capturedOrca = orca
+          handle = registerWorkerHandlers(orca, {
+            cli: createMockCli(),
+            ai: mockAi,
+            now: () => 2000,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Legacy archive without revision loads cleanly as revision 0
+      const s0 = await worker.request('mindtree.loadState')
+      assert.equal(s0.revision, 0)
+
+      // 2. Window A saves with expectedRevision 0 -> succeeds, revision becomes 1
+      const treeA = updateNode(s0.trees[0], 'n_1', { conclusion: '窗口 A 先落盘' }, 2100)
+      const saveA = await worker.request('mindtree.saveState', {
+        trees: [treeA],
+        prefs: s0.prefs,
+        expectedRevision: 0
+      })
+      assert.equal(saveA.ok, true)
+      if (saveA.ok) assert.equal(saveA.revision, 1)
+
+      // 3. Window B still holds stale expectedRevision 0 -> rejected with structured WRITE_CONFLICT
+      const treeB = updateNode(s0.trees[0], 'n_1', { conclusion: '窗口 B 迟到覆盖' }, 2200)
+      const saveB = await worker.request('mindtree.saveState', {
+        trees: [treeB],
+        prefs: s0.prefs,
+        expectedRevision: 0
+      })
+      assert.equal(saveB.ok, false)
+      if (!saveB.ok) {
+        assert.equal(saveB.code, 'WRITE_CONFLICT')
+        assert.equal(saveB.conflict.kind, 'state_revision')
+        assert.equal(saveB.conflict.expectedRevision, 0)
+        assert.equal(saveB.conflict.currentRevision, 1)
+        assert.equal(saveB.state.revision, 1)
+        assert.equal(saveB.state.trees[0].nodes['n_1'].conclusion, '窗口 A 先落盘')
+      }
+
+      // Persisted archive remains untouched (Window A intact)
+      const afterConflict = await worker.request('mindtree.loadState')
+      assert.equal(afterConflict.revision, 1)
+      assert.equal(afterConflict.trees[0].nodes['n_1'].conclusion, '窗口 A 先落盘')
+
+      // 4. Explicit force: true succeeds and increments revision to 2
+      const saveForce = await worker.request('mindtree.saveState', {
+        trees: [treeB],
+        prefs: s0.prefs,
+        expectedRevision: 0,
+        force: true
+      })
+      assert.equal(saveForce.ok, true)
+      if (saveForce.ok) assert.equal(saveForce.revision, 2)
+
+      // 5. Simulate downgrade to old plugin saving without `revision` field, then re-upgrade
+      const rawDowngraded = JSON.parse(
+        JSON.stringify({
+          version: 1,
+          trees: [treeA],
+          prefs: s0.prefs
+        })
+      ) as JsonValue
+      await capturedOrca!.storage.set('mindtree.state.v1', rawDowngraded)
+
+      const sAfterDowngrade = await worker.request('mindtree.loadState')
+      assert.equal(sAfterDowngrade.revision, 0)
+      const saveAfterDowngrade = await worker.request('mindtree.saveState', {
+        trees: [updateNode(sAfterDowngrade.trees[0], 'n_1', { title: '再升级后改名成功' }, 3000)],
+        prefs: sAfterDowngrade.prefs,
+        expectedRevision: sAfterDowngrade.revision
+      })
+      assert.equal(saveAfterDowngrade.ok, true)
+      if (saveAfterDowngrade.ok) assert.equal(saveAfterDowngrade.revision, 1)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
   test('回归修复：未手改多轮续聊 AI 不可用自动走统一本地增量兜底不报失败；手改节点区分未登录(暂存待确认)/纯过程播报(静默收口)/真超时(如实报错)', async () => {
     let round = 1
     let aiMode: 'timeout' | 'unauthenticated' = 'timeout'

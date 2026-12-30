@@ -5,7 +5,8 @@ import type {
   MindTree,
   MindTreeSettings,
   SplitCandidate,
-  UserPrefs
+  UserPrefs,
+  WriteConflictInfo
 } from './core/types.ts'
 
 export interface DispatchNodeResult {
@@ -21,10 +22,28 @@ export interface DispatchNodeResult {
   error?: string
 }
 
+export interface SaveStateConflictResponse {
+  ok: false
+  code: 'WRITE_CONFLICT'
+  error: string
+  conflict: WriteConflictInfo
+  state: {
+    revision: number
+    trees: MindTree[]
+    prefs: UserPrefs
+    settings: MindTreeSettings
+  }
+}
+
+export type SaveStateRpcOutput =
+  | { ok: true; revision: number }
+  | SaveStateConflictResponse
+
 declare module 'orca' {
   interface PluginRequests {
     'mindtree.loadState': {
       output: {
+        revision: number
         trees: MindTree[]
         prefs: UserPrefs
         settings: MindTreeSettings
@@ -34,8 +53,10 @@ declare module 'orca' {
       input: {
         trees: MindTree[]
         prefs: UserPrefs
+        expectedRevision?: number
+        force?: boolean
       }
-      output: { ok: true }
+      output: SaveStateRpcOutput
     }
     'mindtree.listBots': {
       output: { bots: BotInfo[] }
@@ -160,6 +181,7 @@ declare module 'orca' {
     'mindtree.stateChanged': {
       activeTreeId?: string
       updatedAt: number
+      revision?: number
     }
     'mindtree.mainViewStatus': {
       running: boolean
