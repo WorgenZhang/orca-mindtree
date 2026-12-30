@@ -56,6 +56,112 @@ export interface DispatchHistoryEntry {
 
 export const MAX_DISPATCH_HISTORY_ENTRIES = 15
 
+export type SessionKind = 'bot' | 'project'
+
+export type ProjectSessionSurface = 'chat' | 'terminal'
+
+export interface ProjectSessionRef {
+  worktreeId: string
+  worktreeSelector?: string
+  repoName?: string
+  workspaceName?: string
+  agentType?: string
+  surface?: ProjectSessionSurface
+  hostId?: string
+  terminalHandle?: string
+}
+
+export interface ProjectSessionInfo {
+  sessionId: string
+  title: string
+  state: string
+  surface: ProjectSessionSurface
+  agentType?: string
+  worktreeId: string
+  worktreeSelector: string
+  repoName?: string
+  workspaceName?: string
+  hostId?: string
+  terminalHandle?: string
+  paneKey?: string
+  parentPaneKey?: string | null
+  isChildWorker: boolean
+  lastAsked?: string
+  lastSaid?: string
+  updatedAt: number
+  sleeping?: boolean
+}
+
+export interface ProjectSessionSnapshot {
+  sessionId: string
+  state: string
+  surface?: ProjectSessionSurface
+  agentType?: string
+  title?: string
+  lastAsked?: string
+  lastSaid?: string
+  updatedAt: number
+  worktreeId?: string
+  worktreeSelector?: string
+  repoName?: string
+  workspaceName?: string
+  hostId?: string
+  terminalHandle?: string
+  paneKey?: string
+  parentPaneKey?: string | null
+  hasActiveChildWorker?: boolean
+  sleeping?: boolean
+}
+
+export interface AgentSessionPlace {
+  orcaSessionId?: string
+  kind?: string
+  agent?: string
+  state?: string
+  mainAgentState?: string
+  worktreeId?: string
+  workspace?: string
+  repo?: string
+  hostId?: string
+  paneKey?: string
+  title?: string
+  lastAssistantMessage?: string | null
+  updatedAt?: number
+  terminalHandle?: string
+  sleeping?: boolean
+}
+
+export interface AgentSessionInspection {
+  found: boolean
+  sessionId: string
+  kind?: ProjectSessionSurface
+  places: AgentSessionPlace[]
+  activePlaces: AgentSessionPlace[]
+  terminalHandle?: string
+  state?: string
+  title?: string
+  lastSaid?: string
+  updatedAt?: number
+  worktreeId?: string
+  repoName?: string
+  workspaceName?: string
+  agentType?: string
+  hostId?: string
+  sleeping?: boolean
+}
+
+export type DispatchTarget =
+  | {
+      kind: 'bot'
+      botName: string
+    }
+  | {
+      kind: 'project'
+      sessionId: string
+      projectSession: ProjectSessionRef
+      chatTitle?: string
+    }
+
 export interface MindNode {
   id: string
   parentId: string | null
@@ -66,11 +172,16 @@ export interface MindNode {
   optionSplit?: boolean
   conclusion: string
   rejectReason: string
+  sessionKind?: SessionKind
+  projectSession?: ProjectSessionRef
   botName?: string
   botId?: string
   chatId?: string
   chatTitle?: string
   chatClosed?: boolean
+  projectNeedsInput?: boolean
+  sessionDisconnected?: boolean
+  sessionDisconnectedReason?: string
   lastSaid?: string
   lastAsked?: string
   lastActivityAt?: number
@@ -92,6 +203,8 @@ export interface MergeRecord {
   nodeIds: string[]
   chatId?: string
   botName?: string
+  sessionKind?: SessionKind
+  targetLabel?: string
 }
 
 export interface MindTree {
@@ -99,6 +212,8 @@ export interface MindTree {
   title: string
   rootId: string
   rootBotName: string
+  rootSessionKind?: SessionKind
+  rootProjectSession?: ProjectSessionRef
   rootChatId?: string
   rootChatTitle?: string
   nodes: Record<string, MindNode>
@@ -382,3 +497,118 @@ export function isValidChatId(raw: unknown): raw is string {
   }
   return true
 }
+
+/**
+ * Returns the canonical session kind of a tree's root (`'project'` or `'bot'`).
+ * Legacy v1 trees without `rootSessionKind` default cleanly to `'bot'`.
+ */
+export function getTreeRootSessionKind(
+  tree?: Pick<MindTree, 'rootSessionKind' | 'rootProjectSession'> | null
+): SessionKind {
+  if (!tree) return 'bot'
+  if (tree.rootSessionKind === 'project') return 'project'
+  if (tree.rootSessionKind === 'bot') return 'bot'
+  if (tree.rootProjectSession?.worktreeId?.trim()) return 'project'
+  return 'bot'
+}
+
+/**
+ * Returns the canonical session kind of a node (`'project'` or `'bot'`).
+ * Legacy nodes without `sessionKind` default cleanly to `'bot'`.
+ */
+export function getNodeSessionKind(
+  node?: Pick<MindNode, 'id' | 'sessionKind' | 'projectSession'> | null,
+  tree?: Pick<MindTree, 'rootId' | 'rootSessionKind' | 'rootProjectSession'> | null
+): SessionKind {
+  if (!node) return 'bot'
+  if (node.sessionKind === 'project') return 'project'
+  if (node.sessionKind === 'bot') return 'bot'
+  if (node.projectSession?.worktreeId?.trim()) return 'project'
+  if (tree && node.id === tree.rootId) {
+    return getTreeRootSessionKind(tree)
+  }
+  return 'bot'
+}
+
+/**
+ * Returns true if the node is bound to an Orca session (either a Bot chat or a Project session).
+ * Project session nodes require only a non-empty `chatId` (no `botName`);
+ * Bot nodes preserve the existing `chatId && botName` contract.
+ */
+export function isNodeBoundToSession(
+  node?: Pick<MindNode, 'id' | 'chatId' | 'botName' | 'sessionKind' | 'projectSession'> | null,
+  tree?: Pick<
+    MindTree,
+    'rootId' | 'rootBotName' | 'rootChatId' | 'rootSessionKind' | 'rootProjectSession'
+  > | null
+): boolean {
+  if (!node) return false
+  const isRoot = Boolean(tree && node.id === tree.rootId)
+  const effectiveChatId = (node.chatId?.trim() || (isRoot ? tree?.rootChatId?.trim() : '') || '').trim()
+  if (!effectiveChatId) return false
+  if (getNodeSessionKind(node, tree) === 'project') {
+    return true
+  }
+  const effectiveBotName = (
+    node.botName?.trim() ||
+    (isRoot ? tree?.rootBotName?.trim() : '') ||
+    ''
+  ).trim()
+  return Boolean(effectiveBotName)
+}
+
+/**
+ * Formats a concise human-readable project workspace location such as `<repo>/<workspace>`.
+ */
+export function formatProjectSessionLocation(ref?: ProjectSessionRef | null): string {
+  if (!ref) return ''
+  const repo = ref.repoName?.trim() || ''
+  const workspace = ref.workspaceName?.trim() || ''
+  if (repo && workspace) {
+    return repo === workspace ? repo : `${repo}/${workspace}`
+  }
+  if (workspace) return workspace
+  if (repo) return repo
+  const wtId = ref.worktreeId?.trim() || ''
+  if (!wtId) return ''
+  if (wtId.includes('::')) {
+    const tail = wtId.split('::').pop()?.trim() || ''
+    const parts = tail.split(/[\\/]/).filter(Boolean)
+    return parts.at(-1) || tail || wtId
+  }
+  return wtId.replace(/^folder:/, '')
+}
+
+/**
+ * Returns a human-readable target label for either a Bot node or a Project session node.
+ */
+export function getNodeTargetLabel(
+  node?: Pick<
+    MindNode,
+    'id' | 'botName' | 'chatTitle' | 'sessionKind' | 'projectSession'
+  > | null,
+  tree?: Pick<
+    MindTree,
+    'rootId' | 'rootBotName' | 'rootChatTitle' | 'rootSessionKind' | 'rootProjectSession'
+  > | null,
+  options?: { withIcon?: boolean; withAgent?: boolean }
+): string {
+  if (!node) return ''
+  const isRoot = Boolean(tree && node.id === tree.rootId)
+  const kind = getNodeSessionKind(node, tree)
+  if (kind === 'project') {
+    const ref = node.projectSession ?? (isRoot ? tree?.rootProjectSession : undefined)
+    const loc =
+      formatProjectSessionLocation(ref) ||
+      node.chatTitle?.trim() ||
+      (isRoot ? tree?.rootChatTitle?.trim() : '') ||
+      '项目会话'
+    const agent = options?.withAgent && ref?.agentType?.trim() ? `（${ref.agentType.trim()}）` : ''
+    const base = `${loc}${agent}`
+    return options?.withIcon ? `💻 ${base}` : base
+  }
+  const botName = (node.botName?.trim() || (isRoot ? tree?.rootBotName?.trim() : '') || '').trim()
+  if (!botName) return ''
+  return options?.withIcon ? `🤖 ${botName}` : botName
+}
+

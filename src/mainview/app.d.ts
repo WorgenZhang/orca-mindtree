@@ -1,4 +1,4 @@
-import type { MindNode, MindTree } from '../core/types.ts'
+import type { DispatchTarget, MindNode, MindTree, SessionKind } from '../core/types.ts'
 
 export interface NavigationNode {
   id: string
@@ -154,6 +154,10 @@ export function normalizeDispatchChatId(raw: unknown): string
 export function isValidDispatchChatId(raw: unknown): boolean
 export function isNonCliReferenceBotAgent(agent: unknown): boolean
 export function getDispatchNodeEffectiveChatId(tree: MindTree | null | undefined, node: MindNode | null | undefined): string
+export function findOccupiedProjectSessionsInTree(
+  tree: MindTree | null | undefined,
+  excludeNodeIds?: string | string[]
+): Map<string, { nodeId: string; title: string }>
 
 export interface DispatchReferenceTreeRow {
   node: MindNode
@@ -161,7 +165,11 @@ export interface DispatchReferenceTreeRow {
   depth: number
   title: string
   path: string
+  sessionKind: SessionKind
   botName: string
+  projectLabel: string
+  agentType: string
+  sessionDisconnected: boolean
   chatId: string
   hasValidChat: boolean
   isTarget: boolean
@@ -210,7 +218,10 @@ export type DispatchTargetResolution =
       mode: 'initial' | 'followup'
       node: MindNode
       nodeIds: [string]
+      sessionKind: SessionKind
       defaultBotName: string
+      targetLabel: string
+      sessionDisconnected: boolean
       isTerminal: boolean
       isBusy: boolean
       chatClosed: boolean
@@ -232,6 +243,7 @@ export type DispatchRequestPayloadResult =
         treeId: string
         nodeIds: [string]
         targetBotName: string
+        target?: DispatchTarget
         referenceNodeIds?: string[]
         followUpInstruction?: string
       }
@@ -253,7 +265,7 @@ export function buildDispatchRequestPayload(
   targetNodeId: string | null | undefined,
   targetBotName?: string,
   referenceNodeIds?: string[],
-  options?: { followUpInstruction?: string }
+  options?: { followUpInstruction?: string; target?: DispatchTarget }
 ): DispatchRequestPayloadResult
 
 export interface DispatchModalDocElementLike {
@@ -305,9 +317,13 @@ export function createDispatchModalElements(
   rightCol: DispatchModalDocElementLike
   followupNotice: DispatchModalDocElementLike
   targetField: DispatchModalDocElementLike
+  targetModeTabs: DispatchModalDocElementLike | null
+  btnModeBot: DispatchModalDocElementLike | null
+  btnModeProject: DispatchModalDocElementLike | null
   botField: DispatchModalDocElementLike
   botSelect: DispatchModalDocElementLike
   botHint: DispatchModalDocElementLike
+  projectPane: DispatchModalDocElementLike | null
   followupField: DispatchModalDocElementLike | null
   followupTextarea: DispatchModalDocElementLike | null
   refPanel: DispatchModalDocElementLike
@@ -324,6 +340,7 @@ export function createDispatchModalElements(
   previewBox: DispatchModalDocElementLike
   emptyGuardHint: DispatchModalDocElementLike
   primaryNode: MindNode
+  primarySessionKind: SessionKind
   isFollowUp: boolean
   nextDispatchRound: number
 }

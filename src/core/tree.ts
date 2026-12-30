@@ -1,6 +1,9 @@
 import {
+  getNodeSessionKind,
+  getTreeRootSessionKind,
   MAX_DISPATCH_HISTORY_ENTRIES,
   normalizeBranchRole,
+  normalizeChatId,
   normalizeNodeRole,
   type BotChatInfo,
   type BotItemLinkInfo,
@@ -14,6 +17,9 @@ import {
   type NodeQueueMeta,
   type NodeRole,
   type NodeStatus,
+  type ProjectSessionRef,
+  type ProjectSessionSnapshot,
+  type SessionKind,
   type TreeProgress,
   type WaitingBotItemInfo
 } from './types.ts'
@@ -58,7 +64,9 @@ export function generateId(prefix = 'mt'): string {
 export interface CreateTreeInput {
   id?: string
   title: string
-  rootBotName: string
+  rootBotName?: string
+  rootSessionKind?: SessionKind
+  rootProjectSession?: ProjectSessionRef
   rootChatId?: string
   rootChatTitle?: string
   rootLastSaid?: string
@@ -71,6 +79,9 @@ export function createTree(input: CreateTreeInput): MindTree {
   const treeId = input.id ?? generateId('tree')
   const rootId = generateId('node')
   const cleanTitle = input.title.trim() || '未命名脉络'
+  const isProjectRoot =
+    input.rootSessionKind === 'project' || Boolean(input.rootProjectSession?.worktreeId?.trim())
+  const effectiveRootBotName = isProjectRoot ? '' : (input.rootBotName ?? '')
 
   const rootNode: MindNode = {
     id: rootId,
@@ -80,7 +91,12 @@ export function createTree(input: CreateTreeInput): MindTree {
     title: cleanTitle,
     conclusion: '',
     rejectReason: '',
-    botName: input.rootBotName,
+    ...(isProjectRoot
+      ? {
+          sessionKind: 'project' as const,
+          ...(input.rootProjectSession ? { projectSession: { ...input.rootProjectSession } } : {})
+        }
+      : { botName: effectiveRootBotName }),
     ...(input.rootChatId !== undefined ? { chatId: input.rootChatId } : {}),
     ...(input.rootChatTitle !== undefined ? { chatTitle: input.rootChatTitle } : {}),
     ...(input.rootLastSaid !== undefined ? { lastSaid: input.rootLastSaid } : {}),
@@ -94,7 +110,15 @@ export function createTree(input: CreateTreeInput): MindTree {
     id: treeId,
     title: cleanTitle,
     rootId,
-    rootBotName: input.rootBotName,
+    rootBotName: effectiveRootBotName,
+    ...(isProjectRoot
+      ? {
+          rootSessionKind: 'project' as const,
+          ...(input.rootProjectSession
+            ? { rootProjectSession: { ...input.rootProjectSession } }
+            : {})
+        }
+      : {}),
     ...(input.rootChatId !== undefined ? { rootChatId: input.rootChatId } : {}),
     ...(input.rootChatTitle !== undefined ? { rootChatTitle: input.rootChatTitle } : {}),
     nodes: { [rootId]: rootNode },
@@ -175,6 +199,13 @@ export function addChildNode(
   const nodeId = input.id ?? generateId('node')
   const normalizedRole = normalizeBranchRole(input.role)
   const childStatus: NodeStatus = input.status ?? 'todo'
+  // Never inherit a parent project session's `chatId`, `projectSession`, or empty `botName`
+  const explicitBotName = typeof input.botName === 'string' ? input.botName.trim() : ''
+  const parentBotName =
+    getNodeSessionKind(parent, tree) === 'bot' ? (parent.botName?.trim() ?? '') : ''
+  const rootBotFallback =
+    getTreeRootSessionKind(tree) === 'bot' ? (tree.rootBotName?.trim() ?? '') : ''
+  const inheritedBotName = explicitBotName || parentBotName || rootBotFallback
   const node: MindNode = {
     id: nodeId,
     parentId,
@@ -185,7 +216,7 @@ export function addChildNode(
     ...(input.optionSplit ? { optionSplit: true } : {}),
     conclusion: '',
     rejectReason: '',
-    botName: input.botName ?? parent.botName ?? tree.rootBotName,
+    ...(inheritedBotName ? { botName: inheritedBotName } : {}),
     createdAt: now,
     updatedAt: now,
     childrenOrder: []
@@ -326,11 +357,16 @@ export function updateNode(
       | 'prompt'
       | 'conclusion'
       | 'rejectReason'
+      | 'sessionKind'
+      | 'projectSession'
       | 'botName'
       | 'botId'
       | 'chatId'
       | 'chatTitle'
       | 'chatClosed'
+      | 'projectNeedsInput'
+      | 'sessionDisconnected'
+      | 'sessionDisconnectedReason'
       | 'lastSaid'
       | 'lastAsked'
       | 'lastActivityAt'
@@ -372,6 +408,36 @@ export function updateNode(
     updatedAt: now
   }
 
+  if ('botName' in patch && patch.botName === undefined) {
+    delete nextNode.botName
+  }
+  if ('botId' in patch && patch.botId === undefined) {
+    delete nextNode.botId
+  }
+  if ('projectSession' in patch && patch.projectSession === undefined) {
+    delete nextNode.projectSession
+  }
+  if ('sessionDisconnected' in patch && !patch.sessionDisconnected) {
+    delete nextNode.sessionDisconnected
+    if (!('sessionDisconnectedReason' in patch)) {
+      delete nextNode.sessionDisconnectedReason
+    }
+  }
+  if ('sessionDisconnectedReason' in patch && !patch.sessionDisconnectedReason) {
+    delete nextNode.sessionDisconnectedReason
+  }
+
+  const shouldClearProjectNeedsInput =
+    ('projectNeedsInput' in patch && !patch.projectNeedsInput) ||
+    (!('projectNeedsInput' in patch) &&
+      (patch.status === 'decided' ||
+        patch.status === 'rejected' ||
+        patch.status === 'chatting' ||
+        patch.status === 'todo'))
+  if (shouldClearProjectNeedsInput) {
+    delete nextNode.projectNeedsInput
+  }
+
   const shouldClearQueueMeta =
     ('queueMeta' in patch && patch.queueMeta === undefined) ||
     (!('queueMeta' in patch) &&
@@ -408,6 +474,20 @@ export function updateNode(
     if (patch.title !== undefined && patch.title.trim()) {
       nextTree.title = patch.title.trim()
       nextNode.title = patch.title.trim()
+    }
+    if (patch.sessionKind !== undefined) {
+      nextTree.rootSessionKind = patch.sessionKind
+      if (patch.sessionKind === 'project') {
+        nextTree.rootBotName = ''
+        delete nextNode.botName
+      }
+    }
+    if ('projectSession' in patch) {
+      if (patch.projectSession) {
+        nextTree.rootProjectSession = { ...patch.projectSession }
+      } else {
+        delete nextTree.rootProjectSession
+      }
     }
     if (patch.botName !== undefined) {
       nextTree.rootBotName = patch.botName
@@ -692,8 +772,10 @@ export function markNodeDispatched(
   tree: MindTree,
   nodeId: string,
   info: {
-    botName: string
+    botName?: string
     botId?: string
+    sessionKind?: SessionKind
+    projectSession?: ProjectSessionRef
     chatId?: string
     chatTitle?: string
     dispatchedAt?: number
@@ -706,6 +788,11 @@ export function markNodeDispatched(
   const now = info.dispatchedAt ?? Date.now()
   const existing = tree.nodes[nodeId]
   if (!existing) return tree
+
+  const isProject =
+    info.sessionKind === 'project' ||
+    Boolean(info.projectSession?.worktreeId?.trim()) ||
+    (info.sessionKind !== 'bot' && getNodeSessionKind(existing, tree) === 'project')
 
   const resetMeta: NodeDistillMeta | undefined = existing.distillMeta
     ? {
@@ -727,8 +814,11 @@ export function markNodeDispatched(
     typeof info.followUpInstruction === 'string' && info.followUpInstruction.trim()
       ? info.followUpInstruction.trim()
       : undefined
-  const cleanBotId =
-    typeof info.botId === 'string' && info.botId.trim() ? info.botId.trim() : existing.botId
+  const cleanBotId = !isProject
+    ? typeof info.botId === 'string' && info.botId.trim()
+      ? info.botId.trim()
+      : existing.botId
+    : undefined
   const cleanBaseline =
     typeof info.dispatchBaselineVersion === 'string' && info.dispatchBaselineVersion.trim()
       ? info.dispatchBaselineVersion.trim()
@@ -756,12 +846,30 @@ export function markNodeDispatched(
       ? { dispatchRefNodeIds: cleanRefIds }
       : {}
 
+  const mergedProjectSession = isProject
+    ? info.projectSession
+      ? { ...(existing.projectSession ?? {}), ...info.projectSession }
+      : existing.projectSession
+    : undefined
+
   const updatedTree = updateNode(
     tree,
     nodeId,
     {
-      botName: info.botName,
-      ...(cleanBotId ? { botId: cleanBotId } : {}),
+      ...(isProject
+        ? {
+            sessionKind: 'project' as const,
+            projectSession: mergedProjectSession,
+            botName: undefined,
+            botId: undefined,
+            projectNeedsInput: undefined,
+            sessionDisconnected: undefined,
+            sessionDisconnectedReason: undefined
+          }
+        : {
+            botName: info.botName ?? existing.botName ?? '',
+            ...(cleanBotId ? { botId: cleanBotId } : {})
+          }),
       chatId: info.chatId ?? existing.chatId,
       chatTitle: info.chatTitle ?? existing.chatTitle,
       chatClosed: false,
@@ -1249,12 +1357,47 @@ export interface ChatStatusRefreshResult {
  * - Priority 3 — Idle & not queued: `chatting` flips to `waiting` once settled/replied; `queued`
  *   flips to `waiting` (attaching `timedOut: true` if a one-shot relay exceeded 3min grace without firing).
  */
+const ACTIVE_PROJECT_STATES = new Set(['working', 'running', 'in_progress'])
+const PROJECT_INPUT_STATES = new Set(['blocked', 'waiting'])
+const PROJECT_DONE_STATES = new Set(['done', 'idle', 'completed'])
+
+function mergeProjectSessionSnapshotRef(
+  existing: ProjectSessionRef | undefined,
+  snap: ProjectSessionSnapshot
+): { ref: ProjectSessionRef | undefined; changed: boolean } {
+  const worktreeId = snap.worktreeId?.trim() || existing?.worktreeId?.trim() || ''
+  if (!worktreeId) return { ref: existing, changed: false }
+  const next: ProjectSessionRef = {
+    ...(existing ?? { worktreeId }),
+    worktreeId,
+    ...(snap.worktreeSelector ? { worktreeSelector: snap.worktreeSelector } : {}),
+    ...(snap.repoName ? { repoName: snap.repoName } : {}),
+    ...(snap.workspaceName ? { workspaceName: snap.workspaceName } : {}),
+    ...(snap.agentType ? { agentType: snap.agentType } : {}),
+    ...(snap.surface ? { surface: snap.surface } : {}),
+    ...(snap.hostId ? { hostId: snap.hostId } : {}),
+    ...(snap.terminalHandle ? { terminalHandle: snap.terminalHandle } : {})
+  }
+  const changed =
+    !existing ||
+    existing.worktreeId !== next.worktreeId ||
+    existing.worktreeSelector !== next.worktreeSelector ||
+    existing.repoName !== next.repoName ||
+    existing.workspaceName !== next.workspaceName ||
+    existing.agentType !== next.agentType ||
+    existing.surface !== next.surface ||
+    existing.hostId !== next.hostId ||
+    existing.terminalHandle !== next.terminalHandle
+  return { ref: next, changed }
+}
+
 export function applyChatStatusRefresh(
   tree: MindTree,
   chatsByBot: Record<string, BotChatInfo[]>,
   now = Date.now(),
   runtimeByChatId?: Record<string, ChatRuntimeState>,
-  queueSignals?: ChatQueueSignals
+  queueSignals?: ChatQueueSignals,
+  projectSnapshotsBySessionId?: Record<string, ProjectSessionSnapshot>
 ): ChatStatusRefreshResult {
   let mutated = false
   const changedNodeIds: string[] = []
@@ -1266,13 +1409,189 @@ export function applyChatStatusRefresh(
   const nextNodes: Record<string, MindNode> = { ...tree.nodes }
 
   for (const node of Object.values(tree.nodes)) {
-    if (!node.chatId || !node.botName) continue
+    if (!node.chatId) continue
+    const cleanNodeChatId = normalizeChatId(node.chatId)
+
+    // Project session branch: driven by single `orca worktree ps` snapshot, skipping Bot-specific queue signals
+    if (getNodeSessionKind(node, tree) === 'project') {
+      const snap =
+        projectSnapshotsBySessionId?.[cleanNodeChatId] ??
+        projectSnapshotsBySessionId?.[node.chatId]
+      if (!snap) continue
+
+      const incomingSaid = snap.lastSaid?.trim() ?? ''
+      const incomingActivity = snap.updatedAt ?? 0
+      const prevSaid = node.lastSaid?.trim() ?? ''
+      const dispatchedAt = node.dispatchedAt ?? 0
+      const baselineTs = Math.max(node.lastActivityAt ?? 0, dispatchedAt)
+      const isManagedBranch =
+        node.id !== tree.rootId &&
+        (node.status === 'chatting' || node.status === 'queued' || node.status === 'waiting')
+
+      const rawState = (snap.state ?? '').trim().toLowerCase()
+      const runtime = runtimeByChatId?.[cleanNodeChatId]
+      const isWorking = ACTIVE_PROJECT_STATES.has(rawState)
+      const hasActiveChild = Boolean(snap.hasActiveChildWorker || runtime?.hasActiveChildWorker)
+      const isBusy = isWorking || hasActiveChild
+      const isBlockedOrWaiting = !isBusy && PROJECT_INPUT_STATES.has(rawState)
+      const isDone = !isBusy && PROJECT_DONE_STATES.has(rawState)
+      const isSettledLike = isBlockedOrWaiting || isDone
+
+      const incomingVersion = computeChatSourceVersion({
+        lastActivityAt: incomingActivity,
+        lastSaid: incomingSaid
+      })
+      const dispatchBaseline = node.dispatchBaselineVersion?.trim() || ''
+
+      let nextStatus: NodeStatus = node.status
+      let nextProjectNeedsInput = Boolean(node.projectNeedsInput)
+
+      if (isManagedBranch) {
+        if (isBusy) {
+          nextStatus = 'chatting'
+          nextProjectNeedsInput = false
+        } else if (node.status === 'chatting') {
+          if (dispatchBaseline) {
+            const hasFreshVersion = Boolean(incomingVersion) && incomingVersion !== dispatchBaseline
+            const hasDistinctReply = incomingSaid.length > 0 && incomingSaid !== prevSaid
+            const hasActivityAfterDispatch = dispatchedAt > 0 && incomingActivity > dispatchedAt
+            const hasTurnAfterDispatch = dispatchedAt > 0 && incomingActivity >= dispatchedAt - 5_000
+            const canFlip =
+              (isBlockedOrWaiting && (hasFreshVersion || hasActivityAfterDispatch)) ||
+              (isDone &&
+                hasFreshVersion &&
+                (hasDistinctReply || hasActivityAfterDispatch || hasTurnAfterDispatch)) ||
+              (incomingSaid.length > 0 &&
+                hasFreshVersion &&
+                (hasDistinctReply || hasActivityAfterDispatch || hasTurnAfterDispatch))
+            if (canFlip) {
+              nextStatus = 'waiting'
+              nextProjectNeedsInput = isBlockedOrWaiting
+            } else {
+              nextProjectNeedsInput = false
+            }
+          } else {
+            const hasNewReply =
+              incomingSaid.length > 0 &&
+              (incomingSaid !== prevSaid || incomingActivity > baselineTs)
+            const isSettledReady =
+              isBlockedOrWaiting ||
+              (isDone &&
+                (incomingSaid.length > 0 || (dispatchedAt > 0 && incomingActivity >= dispatchedAt - 5_000)))
+            if (isSettledReady || hasNewReply) {
+              nextStatus = 'waiting'
+              nextProjectNeedsInput = isBlockedOrWaiting
+            } else {
+              nextProjectNeedsInput = false
+            }
+          }
+        } else if (node.status === 'queued') {
+          nextStatus = 'waiting'
+          nextProjectNeedsInput = isBlockedOrWaiting
+        } else if (node.status === 'waiting') {
+          nextProjectNeedsInput = isBlockedOrWaiting
+        }
+      } else if (node.status === 'decided' || node.status === 'rejected' || node.status === 'todo') {
+        nextProjectNeedsInput = false
+      }
+
+      const statusChanged = nextStatus !== node.status
+      let nextDistillMeta = node.distillMeta
+      let distillMetaChanged = false
+
+      if (isManagedBranch && nextStatus === 'waiting' && !isBusy) {
+        const hasContent = Boolean(incomingVersion) && (incomingSaid.length > 0 || isSettledLike)
+        if (hasContent) {
+          const prevVersion = node.distillMeta?.sourceVersion
+          const pendingVersion = node.distillMeta?.pendingSourceVersion
+          const alreadyHandled =
+            incomingVersion === prevVersion || incomingVersion === pendingVersion
+          const flippedToWaitingNormally = statusChanged && nextStatus === 'waiting'
+          const hasFreshReplyOnWaiting =
+            incomingSaid.length > 0 &&
+            ((prevSaid.length > 0 && incomingSaid !== prevSaid) ||
+              ((node.lastActivityAt ?? 0) > 0 && incomingActivity > (node.lastActivityAt ?? 0)))
+
+          if (!alreadyHandled) {
+            const shouldTrigger =
+              flippedToWaitingNormally ||
+              Boolean(prevVersion && incomingVersion !== prevVersion) ||
+              (!node.conclusion.trim() && hasFreshReplyOnWaiting) ||
+              hasFreshReplyOnWaiting
+
+            if (shouldTrigger) {
+              distillCandidates.push({ nodeId: node.id, sourceVersion: incomingVersion })
+            } else if (!prevVersion) {
+              nextDistillMeta = {
+                ...(node.distillMeta ?? {}),
+                sourceVersion: incomingVersion,
+                status: node.distillMeta?.status ?? 'idle'
+              }
+              distillMetaChanged = true
+            }
+          }
+        }
+      }
+
+      const { ref: mergedRef, changed: refChanged } = mergeProjectSessionSnapshotRef(
+        node.projectSession,
+        snap
+      )
+      const needsInputChanged = nextProjectNeedsInput !== Boolean(node.projectNeedsInput)
+      const disconnectedCleared = Boolean(node.sessionDisconnected)
+      const queueCleared = Boolean(node.queueMeta)
+      const metaChanged =
+        (incomingSaid.length > 0 && incomingSaid !== prevSaid) ||
+        (incomingActivity > 0 && incomingActivity !== (node.lastActivityAt ?? 0)) ||
+        Boolean(snap.title && snap.title !== node.chatTitle) ||
+        Boolean(snap.lastAsked && snap.lastAsked !== node.lastAsked) ||
+        refChanged ||
+        needsInputChanged ||
+        disconnectedCleared ||
+        queueCleared ||
+        distillMetaChanged
+
+      if (statusChanged || metaChanged) {
+        mutated = true
+        if (statusChanged) {
+          changedNodeIds.push(node.id)
+          if (nextStatus === 'waiting') {
+            waitingNodeIds.push(node.id)
+          } else if (nextStatus === 'chatting') {
+            chattingNodeIds.push(node.id)
+          }
+        }
+
+        const updatedNode: MindNode = {
+          ...node,
+          status: nextStatus,
+          lastSaid: incomingSaid || node.lastSaid,
+          lastAsked: snap.lastAsked ?? node.lastAsked,
+          lastActivityAt: incomingActivity || node.lastActivityAt,
+          chatClosed: false,
+          chatTitle: snap.title || node.chatTitle,
+          ...(mergedRef ? { projectSession: mergedRef } : {}),
+          ...(nextProjectNeedsInput ? { projectNeedsInput: true } : {}),
+          ...(nextDistillMeta ? { distillMeta: nextDistillMeta } : {}),
+          updatedAt: statusChanged ? now : node.updatedAt
+        }
+        delete updatedNode.queueMeta
+        delete updatedNode.sessionDisconnected
+        delete updatedNode.sessionDisconnectedReason
+        if (!nextProjectNeedsInput) {
+          delete updatedNode.projectNeedsInput
+        }
+        if (nextStatus !== 'chatting') {
+          delete updatedNode.dispatchBaselineVersion
+        }
+        nextNodes[node.id] = updatedNode
+      }
+      continue
+    }
+
+    if (!node.botName) continue
     const chats = chatsByBot[node.botName]
     if (!chats) continue
-    const cleanNodeChatId = node.chatId
-      .trim()
-      .replace(/^chat:/, '')
-      .replace(/^orca_session_id:/, '')
     const matched = chats.find((c) => c.id === node.chatId || c.id === cleanNodeChatId)
     if (!matched) continue
 
@@ -1484,6 +1803,7 @@ export function applyChatStatusRefresh(
     }
   }
 
+  const updatedRoot = nextNodes[tree.rootId]
   return {
     changedNodeIds,
     waitingNodeIds,
@@ -1493,6 +1813,12 @@ export function applyChatStatusRefresh(
     distillCandidates,
     tree: {
       ...tree,
+      ...(updatedRoot?.projectSession && getTreeRootSessionKind(tree) === 'project'
+        ? { rootProjectSession: updatedRoot.projectSession }
+        : {}),
+      ...(updatedRoot?.chatTitle && updatedRoot.chatTitle !== tree.rootChatTitle
+        ? { rootChatTitle: updatedRoot.chatTitle }
+        : {}),
       updatedAt: changedNodeIds.length > 0 ? now : tree.updatedAt,
       nodes: nextNodes
     }
@@ -1547,16 +1873,31 @@ export function searchTrees(trees: readonly MindTree[], query: string): TreeSear
     const snippets: string[] = []
     let hit = false
 
+    const matchesProjectRef = (ref?: ProjectSessionRef): boolean => {
+      if (!ref) return false
+      return (
+        (ref.repoName ?? '').toLowerCase().includes(q) ||
+        (ref.workspaceName ?? '').toLowerCase().includes(q) ||
+        (ref.agentType ?? '').toLowerCase().includes(q)
+      )
+    }
+
     if (
       tree.title.toLowerCase().includes(q) ||
       tree.rootBotName.toLowerCase().includes(q) ||
-      (tree.rootChatTitle ?? '').toLowerCase().includes(q)
+      (tree.rootChatTitle ?? '').toLowerCase().includes(q) ||
+      matchesProjectRef(tree.rootProjectSession)
     ) {
       hit = true
     }
 
     for (const node of Object.values(tree.nodes)) {
-      if (node.id === tree.rootId && !node.conclusion) continue
+      if (node.id === tree.rootId && !node.conclusion) {
+        if (matchesProjectRef(node.projectSession)) {
+          hit = true
+        }
+        continue
+      }
       if (node.title.toLowerCase().includes(q)) {
         hit = true
         snippets.push(`分叉：${node.title}`)
@@ -1569,7 +1910,7 @@ export function searchTrees(trees: readonly MindTree[], query: string): TreeSear
       } else if (node.rejectReason.toLowerCase().includes(q)) {
         hit = true
         snippets.push(`否决：${node.rejectReason}`)
-      } else if ((node.botName ?? '').toLowerCase().includes(q)) {
+      } else if ((node.botName ?? '').toLowerCase().includes(q) || matchesProjectRef(node.projectSession)) {
         hit = true
       }
     }
@@ -1630,7 +1971,7 @@ export function getSyncableNodes(tree: MindTree): MindNode[] {
     (n) =>
       n.id !== tree.rootId &&
       Boolean(n.chatId) &&
-      Boolean(n.botName) &&
+      (getNodeSessionKind(n, tree) === 'project' || Boolean(n.botName)) &&
       (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
 }

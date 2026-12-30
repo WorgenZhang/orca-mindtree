@@ -31,18 +31,26 @@ import {
   validateNodeCanFinalize
 } from './core/tree.ts'
 import {
+  formatProjectSessionLocation,
+  getNodeSessionKind,
+  isValidChatId,
   normalizeBranchRole,
+  normalizeChatId,
   normalizeNodeRole,
   type BotChatInfo,
   type BotInfo,
+  type DispatchTarget,
   type ExtractParentOptionsResult,
   type MindNode,
   type MindTree,
   type MindTreeSettings,
+  type ProjectSessionInfo,
+  type ProjectSessionRef,
+  type SessionKind,
   type SplitCandidate,
   type UserPrefs
 } from './core/types.ts'
-import type { DispatchNodeResult } from './protocol.ts'
+import type { DispatchNodeResult, OpenChatMode } from './protocol.ts'
 
 export const MAINVIEW_LAYOUT_OPTIONS: LayoutOptions = {
   nodeWidth: 252,
@@ -66,17 +74,37 @@ export interface NodeCloseChatResult extends CloseChatResult {
   chatId?: string
 }
 
+export interface OpenChatBackendResult {
+  chatId?: string
+  healed?: boolean
+  stateUpdated?: boolean
+  mode?: OpenChatMode
+  title?: string
+  workspaceName?: string
+  message?: string
+}
+
 export interface MainViewBackend {
   loadState(): Promise<FullStatePayload>
   saveState(trees: MindTree[], prefs: UserPrefs): Promise<FullStatePayload>
   listBots(): Promise<BotInfo[]>
+  listProjectSessions?(): Promise<ProjectSessionInfo[]>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
   openChat(
     botName: string,
     chatId: string,
     focus?: boolean,
-    context?: { treeId?: string; nodeId?: string }
-  ): Promise<{ chatId?: string; healed?: boolean; stateUpdated?: boolean } | void>
+    context?: { treeId?: string; nodeId?: string; sessionKind?: SessionKind }
+  ): Promise<OpenChatBackendResult | void>
+  rebindNodeSession?(input: {
+    treeId: string
+    nodeId: string
+    sessionId: string
+    projectSession: ProjectSessionRef
+    chatTitle?: string
+    lastSaid?: string
+    lastActivityAt?: number
+  }): Promise<{ tree: MindTree }>
   closeChat(
     botName: string,
     chatId: string,
@@ -97,7 +125,7 @@ export interface MainViewBackend {
     nodeIds: string[],
     targetBotName: string,
     referenceNodeIds?: string[],
-    options?: { followUpInstruction?: string }
+    options?: { followUpInstruction?: string; target?: DispatchTarget }
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
   refreshChatting(treeId?: string): Promise<{
     tree?: MindTree
@@ -117,7 +145,13 @@ export interface MainViewBackend {
     treeId: string,
     nodeIds: string[],
     summaryText: string
-  ): Promise<{ tree: MindTree; chatId?: string; botName: string }>
+  ): Promise<{
+    tree: MindTree
+    chatId?: string
+    botName: string
+    sessionKind?: SessionKind
+    targetLabel?: string
+  }>
   onClientCountChange?: (count: number) => void
   onHeartbeat?: (count: number) => void
   log?: (message: string) => void
@@ -294,6 +328,54 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
     throw new Error('无效的 JSON 请求体')
   }
   return parsed as Record<string, unknown>
+}
+
+function parseProjectSessionRefInput(raw: unknown): ProjectSessionRef | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const worktreeId = typeof obj.worktreeId === 'string' ? obj.worktreeId.trim() : ''
+  if (!worktreeId) return null
+  const pickStr = (key: string): string | undefined => {
+    const val = obj[key]
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined
+  }
+  const rawSurface = pickStr('surface')
+  const surface = rawSurface === 'terminal' || rawSurface === 'chat' ? rawSurface : undefined
+  return {
+    worktreeId,
+    ...(pickStr('worktreeSelector') ? { worktreeSelector: pickStr('worktreeSelector') } : {}),
+    ...(pickStr('repoName') ? { repoName: pickStr('repoName') } : {}),
+    ...(pickStr('workspaceName') ? { workspaceName: pickStr('workspaceName') } : {}),
+    ...(pickStr('agentType') ? { agentType: pickStr('agentType') } : {}),
+    ...(surface ? { surface } : {}),
+    ...(pickStr('hostId') ? { hostId: pickStr('hostId') } : {}),
+    ...(pickStr('terminalHandle') ? { terminalHandle: pickStr('terminalHandle') } : {})
+  }
+}
+
+function parseDispatchTargetInput(raw: unknown): DispatchTarget | null | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (obj.kind === 'bot') {
+    const botName = typeof obj.botName === 'string' ? obj.botName.trim() : ''
+    if (!botName) return null
+    return { kind: 'bot', botName }
+  }
+  if (obj.kind === 'project') {
+    if (!isValidChatId(obj.sessionId)) return null
+    const projectSession = parseProjectSessionRefInput(obj.projectSession)
+    if (!projectSession) return null
+    const chatTitle =
+      typeof obj.chatTitle === 'string' && obj.chatTitle.trim() ? obj.chatTitle.trim() : undefined
+    return {
+      kind: 'project',
+      sessionId: normalizeChatId(obj.sessionId),
+      projectSession,
+      ...(chatTitle ? { chatTitle } : {})
+    }
+  }
+  return null
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -523,12 +605,45 @@ export async function startMainViewServer(
 
       if (method === 'POST' && url.pathname === '/api/trees/create') {
         const body = await readJsonBody(req)
+        const rootSessionKind: SessionKind =
+          body.rootSessionKind === 'project' ? 'project' : 'bot'
+        const title = typeof body.title === 'string' ? body.title.trim() : '未命名脉络'
+
+        if (rootSessionKind === 'project') {
+          if (!isValidChatId(body.rootChatId)) {
+            sendJson(res, 400, { ok: false, error: '请先选择一个已有项目会话' })
+            return
+          }
+          const rootProjectSession = parseProjectSessionRefInput(body.rootProjectSession)
+          if (!rootProjectSession) {
+            sendJson(res, 400, { ok: false, error: '缺少有效的项目会话工作区信息' })
+            return
+          }
+          const current = await backend.loadState()
+          const created = createTree({
+            title,
+            rootBotName: '',
+            rootSessionKind: 'project',
+            rootProjectSession,
+            rootChatId: normalizeChatId(body.rootChatId),
+            rootChatTitle: typeof body.rootChatTitle === 'string' ? body.rootChatTitle : undefined,
+            rootLastSaid: typeof body.rootLastSaid === 'string' ? body.rootLastSaid : undefined,
+            rootLastActivityAt:
+              typeof body.rootLastActivityAt === 'number' ? body.rootLastActivityAt : undefined
+          })
+          const saved = await backend.saveState([created, ...current.trees], {
+            ...current.prefs,
+            activeTreeId: created.id
+          })
+          sendJson(res, 200, { ok: true, tree: created, state: attachLayouts(saved) })
+          return
+        }
+
         const rootBotName = typeof body.rootBotName === 'string' ? body.rootBotName.trim() : ''
         if (!rootBotName) {
           sendJson(res, 400, { ok: false, error: '请先选择主线 Bot' })
           return
         }
-        const title = typeof body.title === 'string' ? body.title.trim() : '未命名脉络'
         const current = await backend.loadState()
         const created = createTree({
           title,
@@ -778,6 +893,7 @@ export async function startMainViewServer(
         if (
           !params.closeChildChat ||
           !node?.chatId ||
+          getNodeSessionKind(node, nextTree) === 'project' ||
           !node.botName ||
           node.id === nextTree.rootId
         ) {
@@ -1060,9 +1176,102 @@ export async function startMainViewServer(
         return
       }
 
+      if (method === 'POST' && url.pathname === '/api/nodes/rebind-session') {
+        const body = await readJsonBody(req)
+        const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : ''
+        const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : ''
+        if (!treeId || !nodeId) {
+          sendJson(res, 400, { ok: false, error: '缺少 treeId 或 nodeId' })
+          return
+        }
+        if (!isValidChatId(body.sessionId)) {
+          sendJson(res, 400, { ok: false, error: '请选择有效的项目会话' })
+          return
+        }
+        const projectSession = parseProjectSessionRefInput(body.projectSession)
+        if (!projectSession) {
+          sendJson(res, 400, { ok: false, error: '缺少有效的项目会话工作区信息' })
+          return
+        }
+        const cleanSessionId = normalizeChatId(body.sessionId)
+        const chatTitle =
+          typeof body.chatTitle === 'string' && body.chatTitle.trim()
+            ? body.chatTitle.trim()
+            : undefined
+        const lastSaid =
+          typeof body.lastSaid === 'string' && body.lastSaid.trim()
+            ? body.lastSaid.trim()
+            : undefined
+        const lastActivityAt =
+          typeof body.lastActivityAt === 'number' && Number.isFinite(body.lastActivityAt)
+            ? body.lastActivityAt
+            : undefined
+
+        if (backend.rebindNodeSession) {
+          const rebound = await backend.rebindNodeSession({
+            treeId,
+            nodeId,
+            sessionId: cleanSessionId,
+            projectSession,
+            ...(chatTitle ? { chatTitle } : {}),
+            ...(lastSaid ? { lastSaid } : {}),
+            ...(lastActivityAt ? { lastActivityAt } : {})
+          })
+          const state = await backend.loadState()
+          sendJson(res, 200, { ok: true, tree: rebound.tree, state: attachLayouts(state) })
+          return
+        }
+
+        const current = await backend.loadState()
+        const idx = current.trees.findIndex((t) => t.id === treeId)
+        if (idx < 0) {
+          sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
+          return
+        }
+        const targetTree = current.trees[idx]
+        const targetNode = targetTree.nodes[nodeId]
+        if (!targetNode) {
+          sendJson(res, 404, { ok: false, error: '找不到对应的节点' })
+          return
+        }
+        const nextStatus =
+          nodeId === targetTree.rootId
+            ? targetNode.status
+            : targetNode.status === 'chatting' || targetNode.status === 'todo'
+              ? 'waiting'
+              : targetNode.status
+        const updatedTree = updateNode(targetTree, nodeId, {
+          sessionKind: 'project',
+          projectSession,
+          botName: undefined,
+          botId: undefined,
+          chatId: cleanSessionId,
+          ...(chatTitle ? { chatTitle } : {}),
+          ...(lastSaid ? { lastSaid } : {}),
+          ...(lastActivityAt ? { lastActivityAt } : {}),
+          chatClosed: false,
+          status: nextStatus,
+          dispatchBaselineVersion: undefined,
+          projectNeedsInput: undefined,
+          sessionDisconnected: undefined,
+          sessionDisconnectedReason: undefined
+        })
+        const nextTrees = [...current.trees]
+        nextTrees[idx] = updatedTree
+        const saved = await backend.saveState(nextTrees, current.prefs)
+        sendJson(res, 200, { ok: true, tree: updatedTree, state: attachLayouts(saved) })
+        return
+      }
+
       if (method === 'GET' && url.pathname === '/api/bots') {
         const bots = await backend.listBots()
         sendJson(res, 200, { ok: true, bots })
+        return
+      }
+
+      if (method === 'GET' && url.pathname === '/api/project-sessions') {
+        const sessions = backend.listProjectSessions ? await backend.listProjectSessions() : []
+        sendJson(res, 200, { ok: true, sessions })
         return
       }
 
@@ -1084,25 +1293,47 @@ export async function startMainViewServer(
         const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : ''
         const treeId = typeof body.treeId === 'string' ? body.treeId.trim() : undefined
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : undefined
-        if (!botName || !chatId) {
+        let sessionKind: SessionKind | undefined =
+          body.sessionKind === 'project' || body.sessionKind === 'bot'
+            ? body.sessionKind
+            : undefined
+
+        if (!sessionKind && !botName && treeId && nodeId) {
+          const current = await backend.loadState()
+          const targetTree = current.trees.find((t) => t.id === treeId)
+          const targetNode = targetTree?.nodes[nodeId]
+          if (targetTree && targetNode && getNodeSessionKind(targetNode, targetTree) === 'project') {
+            sessionKind = 'project'
+          }
+        }
+
+        if (!chatId || (sessionKind !== 'project' && !botName)) {
           sendJson(res, 400, { ok: false, error: '缺少 botName 或 chatId' })
           return
         }
         const openResult = await backend.openChat(botName, chatId, body.focus !== false, {
           ...(treeId ? { treeId } : {}),
-          ...(nodeId ? { nodeId } : {})
+          ...(nodeId ? { nodeId } : {}),
+          ...(sessionKind ? { sessionKind } : {})
         })
+        const metaFields = {
+          ...(openResult?.chatId ? { chatId: openResult.chatId } : {}),
+          ...(openResult?.healed ? { healed: true } : {}),
+          ...(openResult?.mode ? { mode: openResult.mode } : {}),
+          ...(openResult?.title ? { title: openResult.title } : {}),
+          ...(openResult?.workspaceName ? { workspaceName: openResult.workspaceName } : {}),
+          ...(openResult?.message ? { message: openResult.message } : {})
+        }
         if (openResult && (openResult.healed || openResult.stateUpdated)) {
           const state = await backend.loadState()
           sendJson(res, 200, {
             ok: true,
-            chatId: openResult.chatId,
-            ...(openResult.healed ? { healed: true } : {}),
+            ...metaFields,
             state: attachLayouts(state)
           })
           return
         }
-        sendJson(res, 200, { ok: true, ...(openResult?.chatId ? { chatId: openResult.chatId } : {}) })
+        sendJson(res, 200, { ok: true, ...metaFields })
         return
       }
 
@@ -1135,6 +1366,7 @@ export async function startMainViewServer(
         const nodeId = typeof body.nodeId === 'string' ? body.nodeId : ''
         const targetBotName =
           typeof body.targetBotName === 'string' ? body.targetBotName : undefined
+        const parsedTarget = parseDispatchTargetInput(body.target)
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
@@ -1148,16 +1380,36 @@ export async function startMainViewServer(
           sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
           return
         }
+        const targetNode = tree.nodes[nodeId]
         const isFollowUp =
           explicitMode === 'followup' ||
           (explicitMode !== 'initial' && followUpInstruction !== undefined)
+        const followUpKind: SessionKind | undefined =
+          parsedTarget?.kind === 'project'
+            ? 'project'
+            : parsedTarget?.kind === 'bot'
+              ? 'bot'
+              : targetNode
+                ? getNodeSessionKind(targetNode, tree)
+                : undefined
+        const initialPromptTarget =
+          parsedTarget?.kind === 'project'
+            ? {
+                kind: 'project' as const,
+                targetLabel: formatProjectSessionLocation(parsedTarget.projectSession),
+                projectSession: parsedTarget.projectSession
+              }
+            : parsedTarget?.kind === 'bot'
+              ? parsedTarget.botName
+              : targetBotName
         const payload = isFollowUp
           ? buildFollowUpDispatchPayload(tree, nodeId, {
-              targetBotName,
+              targetBotName: parsedTarget?.kind === 'bot' ? parsedTarget.botName : targetBotName,
+              ...(followUpKind ? { targetKind: followUpKind } : {}),
               referenceNodeIds,
               followUpInstruction
             })
-          : buildDispatchPayload(tree, nodeId, targetBotName, referenceNodeIds)
+          : buildDispatchPayload(tree, nodeId, initialPromptTarget, referenceNodeIds)
         sendJson(res, 200, { ok: true, mode: isFollowUp ? 'followup' : 'initial', ...payload })
         return
       }
@@ -1169,17 +1421,26 @@ export async function startMainViewServer(
           ? body.nodeIds.filter((id): id is string => typeof id === 'string')
           : []
         const targetBotName = typeof body.targetBotName === 'string' ? body.targetBotName : ''
+        const parsedTarget = parseDispatchTargetInput(body.target)
+        if (parsedTarget === null) {
+          sendJson(res, 400, { ok: false, error: '无效的派发目标参数' })
+          return
+        }
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
         const followUpInstruction =
           typeof body.followUpInstruction === 'string' ? body.followUpInstruction : undefined
-        const result =
-          followUpInstruction !== undefined
-            ? await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, {
-                followUpInstruction
-              })
-            : await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
+        const dispatchOpts =
+          followUpInstruction !== undefined || parsedTarget !== undefined
+            ? {
+                ...(followUpInstruction !== undefined ? { followUpInstruction } : {}),
+                ...(parsedTarget !== undefined ? { target: parsedTarget } : {})
+              }
+            : undefined
+        const result = dispatchOpts
+          ? await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, dispatchOpts)
+          : await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return

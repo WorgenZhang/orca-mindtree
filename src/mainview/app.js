@@ -98,6 +98,7 @@ const state = {
   decisionActionBusy: false,
   searchQuery: '',
   botsCache: [],
+  projectSessionsCache: [],
   pollingBusy: false,
   lastInteractionAt: Date.now()
 }
@@ -683,6 +684,104 @@ export function getDispatchNodeEffectiveChatId(tree, node) {
   return typeof raw === 'string' ? raw : ''
 }
 
+function getTreeRootSessionKindLocal(tree) {
+  if (!tree) return 'bot'
+  if (tree.rootSessionKind === 'project') return 'project'
+  if (tree.rootSessionKind === 'bot') return 'bot'
+  if (tree.rootProjectSession && typeof tree.rootProjectSession.worktreeId === 'string' && tree.rootProjectSession.worktreeId.trim()) {
+    return 'project'
+  }
+  return 'bot'
+}
+
+function getNodeSessionKindLocal(node, tree) {
+  if (!node) return 'bot'
+  if (node.sessionKind === 'project') return 'project'
+  if (node.sessionKind === 'bot') return 'bot'
+  if (node.projectSession && typeof node.projectSession.worktreeId === 'string' && node.projectSession.worktreeId.trim()) {
+    return 'project'
+  }
+  if (tree && node.id === tree.rootId) {
+    return getTreeRootSessionKindLocal(tree)
+  }
+  return 'bot'
+}
+
+function formatProjectSessionLocationLocal(ref) {
+  if (!ref) return ''
+  const repo = typeof ref.repoName === 'string' ? ref.repoName.trim() : ''
+  const ws = typeof ref.workspaceName === 'string' ? ref.workspaceName.trim() : ''
+  if (repo && ws) return repo === ws ? repo : `${repo}/${ws}`
+  if (ws) return ws
+  if (repo) return repo
+  const wtId = typeof ref.worktreeId === 'string' ? ref.worktreeId.trim() : ''
+  if (!wtId) return ''
+  if (wtId.includes('::')) {
+    const tail = wtId.split('::').pop()?.trim() || ''
+    const parts = tail.split(/[\\/]/).filter(Boolean)
+    return parts[parts.length - 1] || tail || wtId
+  }
+  return wtId.replace(/^folder:/, '')
+}
+
+function isNodeBoundToSessionLocal(node, tree) {
+  if (!node) return false
+  const isRoot = Boolean(tree && node.id === tree.rootId)
+  const effectiveChatId = (
+    (typeof node.chatId === 'string' ? node.chatId.trim() : '') ||
+    (isRoot && typeof tree?.rootChatId === 'string' ? tree.rootChatId.trim() : '')
+  )
+  if (!effectiveChatId) return false
+  if (getNodeSessionKindLocal(node, tree) === 'project') return true
+  const effectiveBot = (
+    (typeof node.botName === 'string' ? node.botName.trim() : '') ||
+    (isRoot && typeof tree?.rootBotName === 'string' ? tree.rootBotName.trim() : '')
+  )
+  return Boolean(effectiveBot)
+}
+
+function getNodeTargetLabelLocal(node, tree, options = {}) {
+  if (!node) return ''
+  const isRoot = Boolean(tree && node.id === tree.rootId)
+  const kind = getNodeSessionKindLocal(node, tree)
+  if (kind === 'project') {
+    const ref = node.projectSession || (isRoot ? tree?.rootProjectSession : undefined)
+    const loc =
+      formatProjectSessionLocationLocal(ref) ||
+      (typeof node.chatTitle === 'string' ? node.chatTitle.trim() : '') ||
+      (isRoot && typeof tree?.rootChatTitle === 'string' ? tree.rootChatTitle.trim() : '') ||
+      '项目会话'
+    const agent =
+      options.withAgent && ref && typeof ref.agentType === 'string' && ref.agentType.trim()
+        ? `（${ref.agentType.trim()}）`
+        : ''
+    const base = `${loc}${agent}`
+    return options.withIcon ? `💻 ${base}` : base
+  }
+  const botName = (
+    (typeof node.botName === 'string' ? node.botName.trim() : '') ||
+    (isRoot && typeof tree?.rootBotName === 'string' ? tree.rootBotName.trim() : '')
+  )
+  if (!botName) return ''
+  return options.withIcon ? `🤖 ${botName}` : botName
+}
+
+export function findOccupiedProjectSessionsInTree(tree, excludeNodeIds = []) {
+  const occupied = new Map()
+  if (!tree || !tree.nodes) return occupied
+  const excludeSet = new Set(Array.isArray(excludeNodeIds) ? excludeNodeIds : [excludeNodeIds])
+  for (const node of Object.values(tree.nodes)) {
+    if (!node || excludeSet.has(node.id)) continue
+    const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
+    if (!isValidDispatchChatId(rawChatId)) continue
+    const cleanId = normalizeDispatchChatId(rawChatId)
+    if (!occupied.has(cleanId)) {
+      occupied.set(cleanId, { nodeId: node.id, title: node.title || '未命名节点' })
+    }
+  }
+  return occupied
+}
+
 export function buildDispatchReferenceTreeRows(tree, options = {}) {
   if (!tree || !tree.nodes || !tree.rootId || !tree.nodes[tree.rootId]) {
     return { rows: [], totalSelectableCount: 0, expandableIds: [], updatedSelectableIds: [] }
@@ -738,9 +837,23 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
     const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
     const hasValidChat = isValidDispatchChatId(rawChatId)
     const normalizedChatId = hasValidChat ? normalizeDispatchChatId(rawChatId) : ''
+    const sessionKind = getNodeSessionKindLocal(node, tree)
+    const projectRef =
+      sessionKind === 'project'
+        ? node.projectSession || (isRoot ? tree.rootProjectSession : undefined)
+        : undefined
     const botName =
-      (node.botName && String(node.botName).trim()) ||
-      (isRoot && tree.rootBotName ? String(tree.rootBotName).trim() : '')
+      sessionKind === 'bot'
+        ? (node.botName && String(node.botName).trim()) ||
+          (isRoot && tree.rootBotName ? String(tree.rootBotName).trim() : '')
+        : ''
+    const repoName = typeof projectRef?.repoName === 'string' ? projectRef.repoName.trim() : ''
+    const workspaceName =
+      typeof projectRef?.workspaceName === 'string' ? projectRef.workspaceName.trim() : ''
+    const agentType = typeof projectRef?.agentType === 'string' ? projectRef.agentType.trim() : ''
+    const projectLabel =
+      sessionKind === 'project' ? formatProjectSessionLocationLocal(projectRef) || '项目会话' : ''
+    const sessionDisconnected = Boolean(node.sessionDisconnected)
     const isTarget = targetSet.has(id)
     const selectable = !isTarget && hasValidChat
     const wasPreviouslySelected = selectable && prevRefSet.has(id)
@@ -755,7 +868,8 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
     const rawConclusion = typeof node.conclusion === 'string' ? node.conclusion.trim() : ''
     const hasConclusion = Boolean(rawConclusion && !PLACEHOLDER_CONCLUSION_RE.test(rawConclusion))
     const chatClosed = Boolean(node.chatClosed)
-    const isCrossBot = Boolean(botName && targetBotName && botName !== targetBotName)
+    const isCrossBot =
+      sessionKind === 'bot' && Boolean(botName && targetBotName && botName !== targetBotName)
 
     const orderedChildren = [...(node.childrenOrder || []), ...(extraChildrenByParent.get(id) || [])]
     const children = []
@@ -768,6 +882,10 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       !query ||
       title.toLowerCase().includes(query) ||
       botName.toLowerCase().includes(query) ||
+      projectLabel.toLowerCase().includes(query) ||
+      repoName.toLowerCase().includes(query) ||
+      workspaceName.toLowerCase().includes(query) ||
+      agentType.toLowerCase().includes(query) ||
       path.toLowerCase().includes(query) ||
       normalizedChatId.toLowerCase().includes(query)
     const matchesOnlyChat = !onlyWithChat || hasValidChat
@@ -782,7 +900,11 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       depth,
       title,
       path,
+      sessionKind,
       botName,
+      projectLabel,
+      agentType,
+      sessionDisconnected,
       chatId: normalizedChatId,
       hasValidChat,
       isTarget,
@@ -825,7 +947,11 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       depth: entry.depth,
       title: entry.title,
       path: entry.path,
+      sessionKind: entry.sessionKind,
       botName: entry.botName,
+      projectLabel: entry.projectLabel,
+      agentType: entry.agentType,
+      sessionDisconnected: entry.sessionDisconnected,
       chatId: entry.chatId,
       hasValidChat: entry.hasValidChat,
       isTarget: entry.isTarget,
@@ -869,7 +995,12 @@ export function resolveDispatchTarget(tree, targetNodeId) {
       message: '主线根节点本身即为主会话，请先选中一个具体分叉节点再派发'
     }
   }
-  const defaultBotName = (node.botName && String(node.botName).trim()) || tree.rootBotName || ''
+  const sessionKind = getNodeSessionKindLocal(node, tree)
+  const defaultBotName =
+    sessionKind === 'bot'
+      ? (node.botName && String(node.botName).trim()) || tree.rootBotName || ''
+      : ''
+  const targetLabel = getNodeTargetLabelLocal(node, tree) || defaultBotName
   if (node.chatId && String(node.chatId).trim()) {
     const prevCount =
       typeof node.dispatchCount === 'number' && node.dispatchCount > 0 ? node.dispatchCount : 1
@@ -878,7 +1009,10 @@ export function resolveDispatchTarget(tree, targetNodeId) {
       mode: 'followup',
       node,
       nodeIds: [node.id],
+      sessionKind,
       defaultBotName,
+      targetLabel,
+      sessionDisconnected: Boolean(node.sessionDisconnected),
       isTerminal: node.status === 'decided' || node.status === 'rejected',
       isBusy: node.status === 'chatting' || node.status === 'queued',
       chatClosed: Boolean(node.chatClosed),
@@ -906,7 +1040,10 @@ export function resolveDispatchTarget(tree, targetNodeId) {
     mode: 'initial',
     node,
     nodeIds: [node.id],
+    sessionKind,
     defaultBotName,
+    targetLabel,
+    sessionDisconnected: false,
     isTerminal: false,
     isBusy: false,
     chatClosed: false,
@@ -947,15 +1084,49 @@ export function buildDispatchRequestPayload(
 ) {
   const resolved = resolveDispatchTarget(tree, targetNodeId)
   if (!resolved.ok) return resolved
-  const bot =
-    resolved.mode === 'followup'
-      ? resolved.defaultBotName
-      : (typeof targetBotName === 'string' && targetBotName.trim()) || resolved.defaultBotName
+  const explicitTarget = options?.target
   const cleanRefIds = sanitizeDispatchReferenceNodeIds(tree, [resolved.node.id], referenceNodeIds)
   const cleanInstruction =
     resolved.mode === 'followup' && typeof options?.followUpInstruction === 'string'
       ? options.followUpInstruction.trim()
       : ''
+
+  if (resolved.mode === 'followup' && resolved.sessionKind === 'project') {
+    return {
+      ok: true,
+      mode: resolved.mode,
+      node: resolved.node,
+      body: {
+        treeId: tree.id,
+        nodeIds: [resolved.node.id],
+        targetBotName: '',
+        ...(cleanRefIds.length > 0 ? { referenceNodeIds: cleanRefIds } : {}),
+        ...(cleanInstruction ? { followUpInstruction: cleanInstruction } : {})
+      }
+    }
+  }
+
+  if (resolved.mode === 'initial' && explicitTarget && explicitTarget.kind === 'project') {
+    return {
+      ok: true,
+      mode: resolved.mode,
+      node: resolved.node,
+      body: {
+        treeId: tree.id,
+        nodeIds: [resolved.node.id],
+        targetBotName: '',
+        target: explicitTarget,
+        ...(cleanRefIds.length > 0 ? { referenceNodeIds: cleanRefIds } : {})
+      }
+    }
+  }
+
+  const bot =
+    resolved.mode === 'followup'
+      ? resolved.defaultBotName
+      : (explicitTarget && explicitTarget.kind === 'bot' && explicitTarget.botName?.trim()) ||
+        (typeof targetBotName === 'string' && targetBotName.trim()) ||
+        resolved.defaultBotName
   return {
     ok: true,
     mode: resolved.mode,
@@ -1080,7 +1251,16 @@ export function renderDispatchReferenceTree(doc, container, rows, options = {}) 
         prevBadge.title = '上次派发曾附带此参考会话'
         badges.appendChild(prevBadge)
       }
-      if (row.botName) {
+      if (row.sessionKind === 'project') {
+        const projBadge = doc.createElement('span')
+        projBadge.className = 'mv-ref-badge is-project'
+        const badgeLabel = row.agentType
+          ? `💻 ${row.projectLabel || '项目会话'} · ${row.agentType}`
+          : `💻 ${row.projectLabel || '项目会话'}`
+        projBadge.textContent = badgeLabel
+        projBadge.title = `项目会话：${row.projectLabel || '项目会话'}${row.agentType ? `（${row.agentType}）` : ''}`
+        badges.appendChild(projBadge)
+      } else if (row.botName) {
         const botBadge = doc.createElement('span')
         botBadge.className = row.isCrossBot ? 'mv-ref-badge is-bot is-cross-bot' : 'mv-ref-badge is-bot'
         botBadge.textContent = row.isCrossBot ? `跨Bot·${row.botName}` : row.botName
@@ -1088,8 +1268,13 @@ export function renderDispatchReferenceTree(doc, container, rows, options = {}) 
         badges.appendChild(botBadge)
       }
       const statusBadge = doc.createElement('span')
-      statusBadge.className = row.chatClosed ? 'mv-ref-badge is-closed' : 'mv-ref-badge is-open'
-      statusBadge.textContent = row.chatClosed ? '已关闭' : '打开中'
+      if (row.sessionDisconnected) {
+        statusBadge.className = 'mv-ref-badge is-disconnected'
+        statusBadge.textContent = '已失联'
+      } else {
+        statusBadge.className = row.chatClosed ? 'mv-ref-badge is-closed' : 'mv-ref-badge is-open'
+        statusBadge.textContent = row.chatClosed ? '已关闭' : '打开中'
+      }
       badges.appendChild(statusBadge)
       if (row.hasConclusion) {
         const concBadge = doc.createElement('span')
@@ -1114,12 +1299,15 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   const isSingle = targetNodes.length === 1
   const primaryNode = targetNodes[0]
   const targetNodeIds = targetNodes.map((n) => n.id)
-  const fallbackBot = defaultBotName || tree.rootBotName || ''
+  const primarySessionKind = getNodeSessionKindLocal(primaryNode, tree)
+  const fallbackBot =
+    defaultBotName || (getTreeRootSessionKindLocal(tree) === 'bot' ? tree.rootBotName : '') || ''
   const isFollowUp =
     options?.mode === 'followup' ||
     (isSingle &&
       options?.mode !== 'initial' &&
       Boolean(primaryNode?.chatId && String(primaryNode.chatId).trim()))
+  const isProjectFollowUp = isFollowUp && primarySessionKind === 'project'
   const prevDispatchCount =
     typeof primaryNode?.dispatchCount === 'number' && primaryNode.dispatchCount > 0
       ? primaryNode.dispatchCount
@@ -1131,7 +1319,7 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   const wrap = doc.createElement('div')
   wrap.className = isFollowUp ? 'mv-dispatch-grid is-followup' : 'mv-dispatch-grid'
 
-  // Left Column (~52%): compact target + bot selector (+ optional follow-up input) on top, full-height reference session tree below
+  // Left Column (~52%): compact target + target selector (+ optional follow-up input) on top, full-height reference session tree below
   const leftCol = doc.createElement('div')
   leftCol.className = 'mv-dispatch-col-left'
 
@@ -1163,11 +1351,17 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     card.dataset.nodeId = node.id
     const nodeRoleMeta = getRoleMeta(node.role, false)
     const chatStateHtml = isFollowUp
-      ? `<div class="mv-dispatch-target-meta">${
-          node.chatClosed
-            ? '原聊窗：已关闭（发送时自动恢复原历史并续发）'
-            : '原聊窗：打开中（在已有会话中追加执行）'
-        }</div>`
+      ? isProjectFollowUp
+        ? `<div class="mv-dispatch-target-meta">${
+            node.sessionDisconnected
+              ? '原项目会话：⚠️ 已失联或关闭（请先重绑会话）'
+              : '原项目会话：活跃中（在已有项目会话中追加执行）'
+          }</div>`
+        : `<div class="mv-dispatch-target-meta">${
+            node.chatClosed
+              ? '原聊窗：已关闭（发送时自动恢复原历史并续发）'
+              : '原聊窗：打开中（在已有会话中追加执行）'
+          }</div>`
       : ''
     card.innerHTML =
       `<div class="mv-dispatch-target-head">` +
@@ -1179,19 +1373,61 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   }
   targetField.appendChild(targetList)
 
+  let targetModeTabs = null
+  let btnModeBot = null
+  let btnModeProject = null
+  let projectPane = null
+
+  if (!isFollowUp) {
+    targetModeTabs = doc.createElement('div')
+    targetModeTabs.className = 'mv-mode-tabs mv-dispatch-target-tabs'
+    if (typeof targetModeTabs.setAttribute === 'function') {
+      targetModeTabs.setAttribute('role', 'tablist')
+    }
+    btnModeBot = doc.createElement('button')
+    btnModeBot.type = 'button'
+    btnModeBot.className = 'mv-mode-tab is-active'
+    btnModeBot.textContent = '🤖 Bot（新开子聊窗）'
+
+    btnModeProject = doc.createElement('button')
+    btnModeProject.type = 'button'
+    btnModeProject.className = 'mv-mode-tab'
+    btnModeProject.textContent = '💻 项目会话（已有会话）'
+    if (!isSingle) {
+      btnModeProject.disabled = true
+      btnModeProject.title = '批量新建分叉仅支持派给 Bot 自动新开独立子聊窗'
+    }
+
+    targetModeTabs.append(btnModeBot, btnModeProject)
+
+    projectPane = doc.createElement('div')
+    projectPane.className = 'mv-dispatch-project-pane'
+    projectPane.hidden = true
+  }
+
   const botField = doc.createElement('div')
   botField.className = 'mv-field'
-  botField.innerHTML = `<label class="mv-label">${
-    isFollowUp
-      ? '原会话所属 Bot（已锁定，继续在原聊窗执行）'
-      : '派发目标 Bot（默认继承主线，支持跨 Bot 派发）'
-  }</label>`
   const botSelect = doc.createElement('select')
   botSelect.className = 'mv-select'
   botSelect.disabled = isFollowUp
-  botSelect.innerHTML = `<option value="${escapeHtml(fallbackBot)}">${escapeHtml(fallbackBot)}${
-    isFollowUp ? '（原会话已锁定）' : fallbackBot === tree.rootBotName ? '（主线默认）' : ''
-  }</option>`
+
+  if (isProjectFollowUp) {
+    const lockedLabel = getNodeTargetLabelLocal(primaryNode, tree, { withIcon: true, withAgent: true })
+    const titleSub = primaryNode.chatTitle ? ` · ${primaryNode.chatTitle}` : ''
+    botField.innerHTML = `<label class="mv-label">原项目会话（已锁定，继续在原会话执行）</label>`
+    botSelect.innerHTML = `<option value="">${escapeHtml(`${lockedLabel}${titleSub}（原会话已锁定）`)}</option>`
+  } else {
+    botField.innerHTML = `<label class="mv-label">${
+      isFollowUp
+        ? '原会话所属 Bot（已锁定，继续在原聊窗执行）'
+        : '派发目标 Bot（新开子聊窗，支持跨 Bot 派发）'
+    }</label>`
+    botSelect.innerHTML = `<option value="${escapeHtml(fallbackBot)}">${escapeHtml(
+      fallbackBot || '正在加载 Bot…'
+    )}${
+      isFollowUp ? '（原会话已锁定）' : fallbackBot && fallbackBot === tree.rootBotName ? '（主线默认）' : ''
+    }</option>`
+  }
   botField.appendChild(botSelect)
 
   const botHint = doc.createElement('div')
@@ -1210,12 +1446,13 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     followupTextarea = doc.createElement('textarea')
     followupTextarea.className = 'mv-textarea mv-dispatch-followup-input'
     followupTextarea.rows = 2
-    followupTextarea.placeholder =
-      '说明本轮想让 Bot 结合最新参考上下文具体核查、补充或改动什么（留空则默认让 Bot 结合勾选的参考会话与已锁定定论继续推进）…'
+    followupTextarea.placeholder = isProjectFollowUp
+      ? '说明本轮想让会话结合最新参考上下文具体核查、补充或改动什么（留空则默认按最新已锁定定论继续推进）…'
+      : '说明本轮想让 Bot 结合最新参考上下文具体核查、补充或改动什么（留空则默认让 Bot 结合勾选的参考会话与已锁定定论继续推进）…'
     followupField.append(fLabel, followupTextarea)
     topCompact.append(targetField, botField, followupField)
   } else {
-    topCompact.append(targetField, botField)
+    topCompact.append(targetField, targetModeTabs, botField, projectPane)
   }
 
   // Reference sessions tree panel (full height in left column)
@@ -1242,7 +1479,7 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   const refSearchInput = doc.createElement('input')
   refSearchInput.type = 'search'
   refSearchInput.className = 'mv-input mv-dispatch-ref-search'
-  refSearchInput.placeholder = '搜索节点标题、Bot 或路径…'
+  refSearchInput.placeholder = '搜索节点标题、Bot、仓库/工作区或路径…'
   refSearchInput.autocomplete = 'off'
 
   const refControls = doc.createElement('div')
@@ -1363,9 +1600,13 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     rightCol,
     followupNotice,
     targetField,
+    targetModeTabs,
+    btnModeBot,
+    btnModeProject,
     botField,
     botSelect,
     botHint,
+    projectPane,
     followupField,
     followupTextarea,
     refPanel,
@@ -1382,6 +1623,7 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     previewBox,
     emptyGuardHint,
     primaryNode,
+    primarySessionKind,
     isFollowUp,
     nextDispatchRound
   }
@@ -1437,6 +1679,9 @@ const dom = IS_BROWSER
   nodeLocatorCount: byId('node-locator-count'),
 
   outlineView: byId('outline-view'),
+  outlineMergeBar: byId('outline-merge-bar'),
+  outlineMergeMeta: byId('outline-merge-meta'),
+  btnOutlineMergeTrunk: byId('btn-outline-merge-trunk'),
   outlineList: byId('outline-list'),
 
   inspector: byId('inspector'),
@@ -1445,7 +1690,9 @@ const dom = IS_BROWSER
   btnDrawerCollapse: byId('btn-drawer-collapse'),
   inspChatChip: byId('insp-chat-chip'),
   btnInspJump: byId('btn-insp-jump'),
+  btnInspRebind: byId('btn-insp-rebind'),
   btnInspDispatch: byId('btn-insp-dispatch'),
+  btnInspMergeTrunk: byId('btn-insp-merge-trunk'),
   inspQueueBanner: byId('insp-queue-banner'),
   inspQueueHead: byId('insp-queue-head'),
   inspQueueReason: byId('insp-queue-reason'),
@@ -1543,6 +1790,24 @@ function buildQueueBannerInfo(node) {
       : '⚠️ 接力已超时未触发，建议查看'
     const reason = typeof meta.reason === 'string' ? meta.reason.trim() : ''
     return { kind: 'timeout', headline, reason }
+  }
+  if (node.sessionDisconnected) {
+    const reason =
+      typeof node.sessionDisconnectedReason === 'string'
+        ? node.sessionDisconnectedReason.trim()
+        : ''
+    return {
+      kind: 'disconnected',
+      headline: '⚠️ 项目会话已失联，请点右侧「重绑会话」',
+      reason
+    }
+  }
+  if (node.status === 'waiting' && node.projectNeedsInput) {
+    return {
+      kind: 'needs-input',
+      headline: '⏸ 等待人工确认（请打开原会话回应）',
+      reason: ''
+    }
   }
   return null
 }
@@ -1801,7 +2066,11 @@ function getReparentCandidates(tree, nodeId) {
 
 function getChattingNodes(tree) {
   return Object.values(tree.nodes).filter(
-    (n) => n.id !== tree.rootId && n.status === 'chatting' && Boolean(n.chatId) && Boolean(n.botName)
+    (n) =>
+      n.id !== tree.rootId &&
+      n.status === 'chatting' &&
+      Boolean(n.chatId) &&
+      (getNodeSessionKindLocal(n, tree) === 'project' || Boolean(n.botName))
   )
 }
 
@@ -1810,7 +2079,7 @@ function getSyncableNodes(tree) {
     (n) =>
       n.id !== tree.rootId &&
       Boolean(n.chatId) &&
-      Boolean(n.botName) &&
+      (getNodeSessionKindLocal(n, tree) === 'project' || Boolean(n.botName)) &&
       (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
 }
@@ -1833,6 +2102,14 @@ function searchTreesLocal(trees, query) {
   const q = query.trim().toLowerCase()
   const sorted = [...trees].sort((a, b) => b.updatedAt - a.updatedAt)
   const out = []
+  const matchesProjRef = (ref) => {
+    if (!ref) return false
+    return (
+      (ref.repoName || '').toLowerCase().includes(q) ||
+      (ref.workspaceName || '').toLowerCase().includes(q) ||
+      (ref.agentType || '').toLowerCase().includes(q)
+    )
+  }
   for (const tree of sorted) {
     if (!q) {
       out.push({ tree, progress: getTreeProgress(tree), matchedSnippets: [] })
@@ -1842,9 +2119,13 @@ function searchTreesLocal(trees, query) {
     let hit =
       tree.title.toLowerCase().includes(q) ||
       (tree.rootBotName || '').toLowerCase().includes(q) ||
-      (tree.rootChatTitle || '').toLowerCase().includes(q)
+      (tree.rootChatTitle || '').toLowerCase().includes(q) ||
+      matchesProjRef(tree.rootProjectSession)
     for (const node of Object.values(tree.nodes)) {
-      if (node.id === tree.rootId && !node.conclusion) continue
+      if (node.id === tree.rootId && !node.conclusion) {
+        if (matchesProjRef(node.projectSession)) hit = true
+        continue
+      }
       if (node.title.toLowerCase().includes(q)) {
         hit = true
         snippets.push(`分叉：${node.title}`)
@@ -1857,7 +2138,7 @@ function searchTreesLocal(trees, query) {
       } else if ((node.rejectReason || '').toLowerCase().includes(q)) {
         hit = true
         snippets.push(`否决：${node.rejectReason}`)
-      } else if ((node.botName || '').toLowerCase().includes(q)) {
+      } else if ((node.botName || '').toLowerCase().includes(q) || matchesProjRef(node.projectSession)) {
         hit = true
       }
     }
@@ -2717,9 +2998,13 @@ function renderTreePopover() {
 
     const meta = document.createElement('div')
     meta.className = 'mv-pop-item-meta'
+    const rootOriginHtml =
+      getTreeRootSessionKindLocal(tree) === 'project'
+        ? `<span>💻 ${escapeHtml(formatProjectSessionLocationLocal(tree.rootProjectSession) || tree.rootChatTitle || '项目会话')}</span>`
+        : `<span>🤖 ${escapeHtml(tree.rootBotName || '未选 Bot')}</span>`
     meta.innerHTML =
       `<span class="mv-pill ${progress.total > 0 && progress.decided === progress.total ? 'mv-pill-decided' : 'mv-pill-muted'}">${progress.decided}/${progress.total} 已定案</span>` +
-      `<span>🤖 ${escapeHtml(tree.rootBotName || '未选 Bot')}</span>` +
+      rootOriginHtml +
       `<span>· ${escapeHtml(formatRelativeTime(tree.updatedAt))}</span>`
     item.appendChild(meta)
 
@@ -2767,11 +3052,20 @@ function renderMindMap(tree) {
     .map((e) => `<path class="mv-edge mv-edge-${e.childStatus}" d="${e.path}" />`)
     .join('')
 
-  if (tree.merges.length > 0) {
+  const treeProg = getTreeProgress(tree)
+  if (treeProg.decided > 0) {
+    const historySuffix =
+      tree.merges.length > 0 ? ` · 已合回 ${tree.merges.length} 次` : ''
+    dom.mergeRibbon.textContent = `📦 合回主干（${treeProg.decided} 项已定案${historySuffix}）`
+    dom.mergeRibbon.classList.add('is-actionable')
+    dom.mergeRibbon.hidden = false
+  } else if (tree.merges.length > 0) {
     const latest = tree.merges[tree.merges.length - 1]
-    dom.mergeRibbon.textContent = `📦 已合回主线 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latest.mergedAt)}`
+    dom.mergeRibbon.textContent = `📦 已合回主干 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latest.mergedAt)}`
+    dom.mergeRibbon.classList.remove('is-actionable')
     dom.mergeRibbon.hidden = false
   } else {
+    dom.mergeRibbon.classList.remove('is-actionable')
     dom.mergeRibbon.hidden = true
   }
 
@@ -2804,9 +3098,19 @@ function renderMindMap(tree) {
           ? `<span class="mv-pulse"></span>${statusMeta.label}`
           : `${statusMeta.dot} ${statusMeta.label}`
 
-    const queueBanner = !isRootNode ? buildQueueBannerInfo(node) : null
+    const queueBanner = !isRootNode
+      ? buildQueueBannerInfo(node)
+      : node.sessionDisconnected
+        ? buildQueueBannerInfo(node)
+        : null
+    const queueExtraClass =
+      queueBanner?.kind === 'timeout' || queueBanner?.kind === 'disconnected'
+        ? ' is-timeout'
+        : queueBanner?.kind === 'needs-input'
+          ? ' is-needs-input'
+          : ''
     const queueHtml = queueBanner
-      ? `<div class="mv-node-queue${queueBanner.kind === 'timeout' ? ' is-timeout' : ''}">` +
+      ? `<div class="mv-node-queue${queueExtraClass}">` +
         `<span class="mv-node-queue-head">${escapeHtml(queueBanner.headline)}</span>` +
         (queueBanner.reason && queueBanner.kind === 'queued'
           ? `<span class="mv-node-queue-reason">${escapeHtml(queueBanner.reason)}</span>`
@@ -2836,18 +3140,23 @@ function renderMindMap(tree) {
       }
     }
 
-    const botLabel = node.botName ? `🤖 ${escapeHtml(node.botName)}` : ''
-    const jumpHtml =
-      node.chatId && node.botName
-        ? `<button class="mv-jump-mini" type="button" data-jump-node="${escapeHtml(node.id)}" title="跳回原聊窗">↗ 原聊窗</button>`
-        : ''
+    const nodeKind = getNodeSessionKindLocal(node, tree)
+    const nodeBound = isNodeBoundToSessionLocal(node, tree)
+    const targetBadgeText = getNodeTargetLabelLocal(node, tree, { withIcon: true })
+    const botLabel = targetBadgeText ? escapeHtml(targetBadgeText) : ''
+    const jumpBtnLabel = nodeKind === 'project' ? '↗ 原会话' : '↗ 原聊窗'
+    const jumpBtnTitle = nodeKind === 'project' ? '定位并打开绑定的项目会话' : '跳回原聊窗'
+    const jumpHtml = nodeBound
+      ? `<button class="mv-jump-mini" type="button" data-jump-node="${escapeHtml(node.id)}" title="${jumpBtnTitle}">${jumpBtnLabel}</button>`
+      : ''
     const dragHandleHtml =
       node.role !== 'root' ? `<span class="mv-drag-handle" aria-hidden="true">⋮⋮</span>` : ''
     if (!isRootNode) {
-      card.title =
-        node.chatId && node.botName
-          ? '双击进入原聊窗 · 拖动到其他节点上可更换所属父节点'
-          : '拖动此节点到其他节点上可更换所属父节点'
+      card.title = nodeBound
+        ? nodeKind === 'project'
+          ? '双击定位项目会话 · 拖动到其他节点上可更换所属父节点'
+          : '双击进入原聊窗 · 拖动到其他节点上可更换所属父节点'
+        : '拖动此节点到其他节点上可更换所属父节点'
     }
 
     card.innerHTML =
@@ -2960,6 +3269,20 @@ function renderMindMap(tree) {
 }
 
 function renderOutline(tree) {
+  const treeProg = getTreeProgress(tree)
+  if (treeProg.decided > 0 || tree.merges.length > 0) {
+    dom.outlineMergeBar.hidden = false
+    const latestMerge = tree.merges[tree.merges.length - 1]
+    dom.outlineMergeMeta.textContent =
+      treeProg.decided > 0
+        ? `当前有 ${treeProg.decided} 项已锁定定案可合回主干${tree.merges.length > 0 ? `（此前已合回 ${tree.merges.length} 次）` : ''}`
+        : `已合回主干 ${tree.merges.length} 次 · 最近 ${formatRelativeTime(latestMerge?.mergedAt)}`
+    dom.btnOutlineMergeTrunk.textContent =
+      treeProg.decided > 0 ? `📦 合回主干 (${treeProg.decided})` : '📦 合回主干'
+  } else {
+    dom.outlineMergeBar.hidden = true
+  }
+
   dom.outlineList.innerHTML = ''
   const selectedId = getSelectedNode(tree)?.id ?? tree.rootId
   const ordered = getDepthFirstNodes(tree)
@@ -2967,14 +3290,17 @@ function renderOutline(tree) {
   for (const { node, depth } of ordered) {
     const row = document.createElement('div')
     const isRootRow = node.id === tree.rootId || node.role === 'root'
+    const nodeKind = getNodeSessionKindLocal(node, tree)
+    const nodeBound = isNodeBoundToSessionLocal(node, tree)
     row.className = `mv-outline-row status-${node.status}${isRootRow ? ' is-root' : ''}${node.id === selectedId ? ' is-selected' : ''}${newlyAddedNodeIds.has(node.id) ? ' is-newly-created' : ''}`
     row.style.marginLeft = `${Math.min(depth, 5) * 24}px`
     row.dataset.nodeId = node.id
     if (!isRootRow) {
-      row.title =
-        node.chatId && node.botName
-          ? '双击进入原聊窗 · 拖动到其他节点上可更换所属父节点'
-          : '拖动此节点到其他节点上可更换所属父节点'
+      row.title = nodeBound
+        ? nodeKind === 'project'
+          ? '双击定位项目会话 · 拖动到其他节点上可更换所属父节点'
+          : '双击进入原聊窗 · 拖动到其他节点上可更换所属父节点'
+        : '拖动此节点到其他节点上可更换所属父节点'
     }
 
     const canonicalRole = normalizeRole(node.role, isRootRow)
@@ -2992,9 +3318,19 @@ function renderOutline(tree) {
           ? `<span class="mv-pulse"></span>${statusMeta.label}`
           : `${statusMeta.dot} ${statusMeta.label}`
 
-    const queueBanner = !isRootRow ? buildQueueBannerInfo(node) : null
+    const queueBanner = !isRootRow
+      ? buildQueueBannerInfo(node)
+      : node.sessionDisconnected
+        ? buildQueueBannerInfo(node)
+        : null
+    const queueOutlineClass =
+      queueBanner?.kind === 'timeout' || queueBanner?.kind === 'disconnected'
+        ? ' is-timeout'
+        : queueBanner?.kind === 'needs-input'
+          ? ' is-needs-input'
+          : ''
     const queueOutlineHtml = queueBanner
-      ? `<div class="mv-outline-queue${queueBanner.kind === 'timeout' ? ' is-timeout' : ''}">` +
+      ? `<div class="mv-outline-queue${queueOutlineClass}">` +
         `<span class="mv-outline-queue-head">${escapeHtml(queueBanner.headline)}</span>` +
         (queueBanner.reason
           ? `<span class="mv-outline-queue-reason">${escapeHtml(queueBanner.reason)}</span>`
@@ -3029,8 +3365,8 @@ function renderOutline(tree) {
 
     const actionsHtml =
       `<div style="display:flex;align-items:center;gap:6px;">` +
-      (node.chatId && node.botName
-        ? `<button class="mv-jump-mini" type="button" data-jump-node="${escapeHtml(node.id)}">↗ 进入原聊窗</button>`
+      (nodeBound
+        ? `<button class="mv-jump-mini" type="button" data-jump-node="${escapeHtml(node.id)}">${nodeKind === 'project' ? '↗ 打开项目会话' : '↗ 进入原聊窗'}</button>`
         : '') +
       `<button class="mv-btn mv-btn-subtle mv-btn-sm" type="button" data-add-child="${escapeHtml(node.id)}">＋ 子分叉</button>` +
       `</div>`
@@ -3038,6 +3374,11 @@ function renderOutline(tree) {
     const dragHandleHtml = !isRootRow
       ? `<span class="mv-drag-handle" aria-hidden="true">⋮⋮</span>`
       : ''
+    const outlineTargetLabel =
+      getNodeTargetLabelLocal(node, tree, { withIcon: true, withAgent: true }) ||
+      (getTreeRootSessionKindLocal(tree) === 'bot' && tree.rootBotName
+        ? `🤖 ${tree.rootBotName}`
+        : '未派发')
 
     row.innerHTML =
       `<div class="mv-outline-top">` +
@@ -3051,7 +3392,7 @@ function renderOutline(tree) {
       queueOutlineHtml +
       detailHtml +
       `<div class="mv-outline-meta">` +
-      `<span>🤖 ${escapeHtml(node.botName || tree.rootBotName || '未指定')}</span>` +
+      `<span>${escapeHtml(outlineTargetLabel)}</span>` +
       actionsHtml +
       `</div>`
 
@@ -3204,15 +3545,18 @@ function openNodeContextMenu(tree, node, clientX, clientY) {
   })
   dom.nodeContextMenu.appendChild(addChildBtn)
 
-  const hasBoundChat = Boolean(latestNode.chatId && String(latestNode.chatId).trim() && latestNode.botName)
+  const nodeKind = getNodeSessionKindLocal(latestNode, latestTree)
+  const hasBoundChat = isNodeBoundToSessionLocal(latestNode, latestTree)
   if (hasBoundChat) {
-    const followUpSub = isTerminal
-      ? '自动解锁并继续在原聊窗执行'
-      : latestNode.status === 'chatting' || latestNode.status === 'queued'
-        ? '排队追加到原聊窗'
-        : latestNode.chatClosed
-          ? '自动恢复原聊窗并续发'
-          : '在原会话追加上下文与要求'
+    const followUpSub = latestNode.sessionDisconnected
+      ? '原项目会话已失联，请先重绑会话'
+      : isTerminal
+        ? '自动解锁并继续在原会话执行'
+        : latestNode.status === 'chatting' || latestNode.status === 'queued'
+          ? '排队追加到原会话'
+          : latestNode.chatClosed
+            ? '自动恢复原聊窗并续发'
+            : '在原会话追加上下文与要求'
     const followUpBtn = document.createElement('button')
     followUpBtn.type = 'button'
     followUpBtn.className = 'mv-menu-item'
@@ -3231,19 +3575,35 @@ function openNodeContextMenu(tree, node, clientX, clientY) {
     jumpChatBtn.type = 'button'
     jumpChatBtn.className = 'mv-menu-item'
     jumpChatBtn.setAttribute('role', 'menuitem')
-    jumpChatBtn.innerHTML = `<span class="mv-menu-item-label">↗ 进入原聊窗</span>`
+    jumpChatBtn.innerHTML = `<span class="mv-menu-item-label">${nodeKind === 'project' ? '↗ 打开项目会话' : '↗ 进入原聊窗'}</span>`
     jumpChatBtn.addEventListener('click', (e) => {
       e.stopPropagation()
       closeNodeContextMenu()
       void handleOpenNodeChat(latestTree, latestNode.id)
     })
     dom.nodeContextMenu.appendChild(jumpChatBtn)
+
+    if (nodeKind === 'project') {
+      const rebindBtn = document.createElement('button')
+      rebindBtn.type = 'button'
+      rebindBtn.className = 'mv-menu-item'
+      rebindBtn.setAttribute('role', 'menuitem')
+      rebindBtn.innerHTML =
+        `<span class="mv-menu-item-label">🔄 重绑项目会话</span>` +
+        `<span class="mv-menu-item-sub">${latestNode.sessionDisconnected ? '恢复失联的会话绑定' : '更换当前节点绑定的项目会话'}</span>`
+      rebindBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        closeNodeContextMenu()
+        void openRebindProjectSessionModal(latestTree, latestNode)
+      })
+      dom.nodeContextMenu.appendChild(rebindBtn)
+    }
   } else if (!isTerminal) {
     const dispatchBtn = document.createElement('button')
     dispatchBtn.type = 'button'
     dispatchBtn.className = 'mv-menu-item'
     dispatchBtn.setAttribute('role', 'menuitem')
-    dispatchBtn.innerHTML = `<span class="mv-menu-item-label">🚀 派给 Bot</span>`
+    dispatchBtn.innerHTML = `<span class="mv-menu-item-label">🚀 派发任务</span>`
     dispatchBtn.addEventListener('click', (e) => {
       e.stopPropagation()
       closeNodeContextMenu()
@@ -3352,14 +3712,31 @@ function renderInspector(tree) {
     dom.inspStatusPill.className = `mv-status-pill mv-status-${node.status}`
   }
 
-  const hasBoundChat = Boolean(node.chatId && node.botName)
+  const nodeKind = getNodeSessionKindLocal(node, tree)
+  const isProjectNode = nodeKind === 'project'
+  const hasBoundChat = isNodeBoundToSessionLocal(node, tree)
   const dispatchCount =
     typeof node.dispatchCount === 'number' && node.dispatchCount > 0
       ? node.dispatchCount
       : hasBoundChat
         ? 1
         : 0
-  if (node.botName) {
+  if (isProjectNode) {
+    const projLabel = getNodeTargetLabelLocal(node, tree, { withIcon: true, withAgent: true })
+    const roundSuffix = hasBoundChat && dispatchCount > 1 ? ` · 第 ${dispatchCount} 轮` : ''
+    const stateSuffix = node.sessionDisconnected
+      ? ' · 已失联'
+      : hasBoundChat
+        ? dispatchCount > 1
+          ? ''
+          : ' · 项目会话'
+        : ' · 未绑定'
+    const fullChip = `${projLabel}${roundSuffix}${stateSuffix}`
+    dom.inspChatChip.textContent = fullChip
+    dom.inspChatChip.title = `${projLabel}${node.chatTitle ? ` · ${node.chatTitle}` : ''}${
+      node.sessionDisconnected ? '（已失联，请点重绑会话）' : ''
+    }`
+  } else if (node.botName) {
     const roundSuffix = hasBoundChat && dispatchCount > 1 ? ` · 第 ${dispatchCount} 轮` : ''
     const stateSuffix = hasBoundChat
       ? node.chatClosed
@@ -3374,14 +3751,28 @@ function renderInspector(tree) {
       ? `${node.botName} · 已派发 ${dispatchCount} 次 · ${node.chatClosed ? '原聊窗已关闭（进入或继续派发时自动恢复）' : '原聊窗打开中'}`
       : fullChip
   } else {
-    dom.inspChatChip.textContent = '🤖 未指定 Bot'
+    dom.inspChatChip.textContent = '未派发（可派给 Bot 或项目会话）'
     dom.inspChatChip.title = ''
   }
 
   const isTerminal = isTerminalNodeStatus(node.status)
   dom.btnInspJump.hidden = !hasBoundChat
-  dom.btnInspJump.textContent = !isRoot && hasBoundChat ? '↗ 原聊窗' : '↗ 进入原聊窗'
-  dom.btnInspJump.title = '打开并切回该节点绑定的原聊窗'
+  dom.btnInspJump.textContent = isProjectNode
+    ? !isRoot
+      ? '↗ 原会话'
+      : '↗ 打开项目会话'
+    : !isRoot && hasBoundChat
+      ? '↗ 原聊窗'
+      : '↗ 进入原聊窗'
+  dom.btnInspJump.title = isProjectNode
+    ? '定位并切换到该节点绑定的项目会话（终端直接切标签，Chat 切到工作区）'
+    : '打开并切回该节点绑定的原聊窗'
+
+  dom.btnInspRebind.hidden = !isProjectNode
+  dom.btnInspRebind.classList.toggle('is-warn-rebind', Boolean(isProjectNode && node.sessionDisconnected))
+  dom.btnInspRebind.title = node.sessionDisconnected
+    ? '原项目会话已失联，点击重新绑定到新的活跃项目会话'
+    : '更换当前节点绑定的项目会话'
 
   const canFollowUp = !isRoot && hasBoundChat
   const canInitialDispatch = !isRoot && !hasBoundChat && !isTerminal
@@ -3389,16 +3780,32 @@ function renderInspector(tree) {
   if (canFollowUp) {
     dom.btnInspDispatch.textContent = '🔁 继续派发'
     dom.btnInspDispatch.title =
-      '在当前节点原聊窗中继续派发（可附带最新参考会话与本轮追加要求，不新开会话）'
+      '在当前节点原会话中继续派发（可附带最新参考会话与本轮追加要求，不新开会话）'
   } else {
-    dom.btnInspDispatch.textContent = '🚀 派给 Bot'
-    dom.btnInspDispatch.title = '为当前节点创建独立 Bot 子聊窗并派发任务'
+    dom.btnInspDispatch.textContent = '🚀 派发任务'
+    dom.btnInspDispatch.title = '派发当前节点给 Bot（新开子聊窗）或已有项目会话'
   }
 
-  const inspQueueInfo = !isRoot ? buildQueueBannerInfo(node) : null
+  const rootProgress = getTreeProgress(tree)
+  dom.btnInspMergeTrunk.hidden = !isRoot
+  if (isRoot) {
+    dom.btnInspMergeTrunk.textContent =
+      rootProgress.decided > 0 ? `📦 合回主干 (${rootProgress.decided})` : '📦 合回主干'
+    dom.btnInspMergeTrunk.title = '预览已锁定定案并合回主干会话'
+  }
+
+  const inspQueueInfo = !isRoot
+    ? buildQueueBannerInfo(node)
+    : node.sessionDisconnected
+      ? buildQueueBannerInfo(node)
+      : null
   if (inspQueueInfo) {
     dom.inspQueueBanner.hidden = false
-    dom.inspQueueBanner.classList.toggle('is-timeout', inspQueueInfo.kind === 'timeout')
+    dom.inspQueueBanner.classList.toggle(
+      'is-timeout',
+      inspQueueInfo.kind === 'timeout' || inspQueueInfo.kind === 'disconnected'
+    )
+    dom.inspQueueBanner.classList.toggle('is-needs-input', inspQueueInfo.kind === 'needs-input')
     dom.inspQueueHead.textContent = inspQueueInfo.headline
     if (inspQueueInfo.reason) {
       dom.inspQueueReason.hidden = false
@@ -3409,7 +3816,7 @@ function renderInspector(tree) {
     }
   } else {
     dom.inspQueueBanner.hidden = true
-    dom.inspQueueBanner.classList.remove('is-timeout')
+    dom.inspQueueBanner.classList.remove('is-timeout', 'is-needs-input')
     dom.inspQueueHead.textContent = ''
     dom.inspQueueReason.hidden = true
     dom.inspQueueReason.textContent = ''
@@ -3552,7 +3959,7 @@ function renderInspector(tree) {
 
   renderDecisionMenu(tree, node)
 
-  dom.closeChatPrefWrap.hidden = isRoot || !hasBoundChat
+  dom.closeChatPrefWrap.hidden = isRoot || !hasBoundChat || isProjectNode
   dom.chkCloseOnDecide.checked = Boolean(state.prefs.closeChildChatOnDecide)
   dom.btnInspDelete.hidden = isRoot
 }
@@ -3915,6 +4322,39 @@ async function ensureBotsLoaded() {
   }
 }
 
+async function fetchProjectSessions(force = false) {
+  if (!force && state.projectSessionsCache.length > 0) return state.projectSessionsCache
+  try {
+    const res = await apiRequest('/api/project-sessions')
+    state.projectSessionsCache = Array.isArray(res.sessions) ? res.sessions : []
+    return state.projectSessionsCache
+  } catch (err) {
+    showToast(`获取项目会话列表失败：${err.message}`, true)
+    return []
+  }
+}
+
+function toProjectSessionRefLocal(session) {
+  return {
+    worktreeId: session.worktreeId,
+    worktreeSelector: session.worktreeSelector,
+    ...(session.repoName ? { repoName: session.repoName } : {}),
+    ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
+    ...(session.agentType ? { agentType: session.agentType } : {}),
+    surface: session.surface,
+    ...(session.hostId ? { hostId: session.hostId } : {}),
+    ...(session.terminalHandle ? { terminalHandle: session.terminalHandle } : {})
+  }
+}
+
+function formatProjectSessionStateBadgeLocal(session) {
+  if (session.sleeping) return '已休眠'
+  const st = (session.state || '').toLowerCase()
+  if (st === 'working' || st === 'running' || st === 'in_progress') return '运行中'
+  if (st === 'blocked' || st === 'waiting') return '待确认'
+  return '空闲'
+}
+
 const DBLCLICK_IGNORE_SELECTOR =
   'button, [data-jump-node], [data-add-child], .mv-drag-handle, input, select, textarea, a, label'
 const openingChatKeys = new Set()
@@ -3979,17 +4419,23 @@ function handleNodeElementDblClick(e, itemSelector) {
   }
 
   const isRootNode = node.id === tree.rootId || node.role === 'root'
+  const nodeKind = getNodeSessionKindLocal(node, tree)
+  const nodeBound = isNodeBoundToSessionLocal(node, tree)
   if (isRootNode) {
-    if (node.chatId && node.botName) {
-      showToast('主线根节点请点击「↗ 原聊窗」按钮进入主聊窗')
+    if (nodeBound) {
+      showToast(
+        nodeKind === 'project'
+          ? '主线根节点请点击「↗ 打开项目会话」按钮定位主会话'
+          : '主线根节点请点击「↗ 原聊窗」按钮进入主聊窗'
+      )
     } else {
-      showToast('主线根节点尚未绑定主聊窗')
+      showToast('主线根节点尚未绑定主会话')
     }
     return
   }
 
-  if (!node.chatId || !node.botName) {
-    showToast('该分叉尚未绑定聊窗，请先点击「🚀 派给 Bot」派发')
+  if (!nodeBound) {
+    showToast('该分叉尚未绑定会话，请先点击「🚀 派发任务」派发')
     return
   }
 
@@ -3998,8 +4444,10 @@ function handleNodeElementDblClick(e, itemSelector) {
 
 async function handleOpenNodeChat(tree, nodeId) {
   const node = tree.nodes[nodeId]
-  if (!node?.chatId || !node.botName) {
-    showToast('该节点尚未绑定聊窗', true)
+  const nodeKind = getNodeSessionKindLocal(node, tree)
+  const effectiveChatId = getDispatchNodeEffectiveChatId(tree, node)
+  if (!isNodeBoundToSessionLocal(node, tree) || !effectiveChatId) {
+    showToast('该节点尚未绑定会话', true)
     return
   }
   const openKey = `${tree.id}::${node.id}`
@@ -4008,8 +4456,9 @@ async function handleOpenNodeChat(tree, nodeId) {
   try {
     const openRes = await apiRequest('/api/chats/open', {
       body: {
-        botName: node.botName,
-        chatId: node.chatId,
+        botName: nodeKind === 'bot' ? node.botName || tree.rootBotName || '' : '',
+        chatId: effectiveChatId,
+        sessionKind: nodeKind,
         focus: true,
         treeId: tree.id,
         nodeId: node.id
@@ -4017,19 +4466,44 @@ async function handleOpenNodeChat(tree, nodeId) {
     })
     if (openRes && openRes.state) {
       applyServerState(openRes.state)
-    } else if (node.chatClosed) {
+    } else if (nodeKind === 'bot' && node.chatClosed) {
       const res = await apiRequest('/api/nodes/update', {
         body: { treeId: tree.id, nodeId: node.id, patch: { chatClosed: false } }
       })
       applyServerState(res.state)
     }
+
+    if (nodeKind === 'project') {
+      const label = openRes?.workspaceName || getNodeTargetLabelLocal(node, tree) || '项目工作区'
+      const title = openRes?.title || node.chatTitle || node.title
+      if (openRes?.mode === 'terminal') {
+        showToast(`⌨️ 已切换到项目终端会话「${title}」`)
+      } else if (openRes?.mode === 'workspace_only') {
+        showToast(
+          openRes.message || `💻 已切到项目工作区「${label}」，请查看会话「${title}」`,
+          false,
+          4400
+        )
+      } else if (openRes?.mode === 'manual_guide' || openRes?.mode === 'unconfirmed') {
+        showToast(
+          openRes.message || `请在 Orca 左侧栏打开「${label}」并查看会话「${title}」`,
+          false,
+          5000
+        )
+      } else {
+        showToast(`💻 已定位项目会话「${title}」`)
+      }
+      return
+    }
+
+    const botLabel = node.botName || tree.rootBotName || 'Bot'
     showToast(
       openRes && openRes.healed
-        ? `已自动修复聊窗链接并切回「${node.botName}」原聊窗`
-        : `已切回「${node.botName}」原聊窗`
+        ? `已自动修复聊窗链接并切回「${botLabel}」原聊窗`
+        : `已切回「${botLabel}」原聊窗`
     )
   } catch (err) {
-    showToast(`进入原聊窗失败：${err.message}`, true)
+    showToast(`打开原会话失败：${err.message}`, true)
   } finally {
     openingChatKeys.delete(openKey)
   }
@@ -4048,7 +4522,7 @@ async function handleDistillConclusion() {
     const res = await apiRequest('/api/distill', {
       body: { treeId: tree.id, nodeId: node.id }
     })
-    const hasBoundChat = Boolean(node.chatId && node.botName)
+    const hasBoundChat = isNodeBoundToSessionLocal(node, tree)
     const hasOwnDialogue = hasBoundChat || Boolean(node.lastSaid && node.lastSaid.trim())
     const hasSubtree2B = countEligibleSubtreeConclusionsLocal(tree, node.id).total > 0
     if (typeof res.conclusion === 'string' && res.conclusion.trim()) {
@@ -4275,6 +4749,33 @@ async function openNewTreeModal() {
   wrap.style.flexDirection = 'column'
   wrap.style.gap = '12px'
 
+  // Top segmented switch: Bot Chat vs Project Session
+  const modeTabs = document.createElement('div')
+  modeTabs.className = 'mv-mode-tabs'
+  modeTabs.setAttribute('role', 'tablist')
+
+  const tabBot = document.createElement('button')
+  tabBot.type = 'button'
+  tabBot.className = 'mv-mode-tab is-active'
+  tabBot.setAttribute('role', 'tab')
+  tabBot.setAttribute('aria-selected', 'true')
+  tabBot.textContent = '🤖 Bot 聊窗'
+
+  const tabProject = document.createElement('button')
+  tabProject.type = 'button'
+  tabProject.className = 'mv-mode-tab'
+  tabProject.setAttribute('role', 'tab')
+  tabProject.setAttribute('aria-selected', 'false')
+  tabProject.textContent = '💻 项目会话'
+
+  modeTabs.append(tabBot, tabProject)
+
+  // Bot Pane
+  const botPane = document.createElement('div')
+  botPane.style.display = 'flex'
+  botPane.style.flexDirection = 'column'
+  botPane.style.gap = '12px'
+
   const botField = document.createElement('div')
   botField.className = 'mv-field'
   botField.innerHTML = `<label class="mv-label">选择主线 Bot</label>`
@@ -4291,6 +4792,48 @@ async function openNewTreeModal() {
   chatListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">请选择 Bot 以加载聊窗…</div>`
   chatField.appendChild(chatListEl)
 
+  botPane.append(botField, chatField)
+
+  // Project Session Pane
+  const projectPane = document.createElement('div')
+  projectPane.style.display = 'flex'
+  projectPane.style.flexDirection = 'column'
+  projectPane.style.gap = '8px'
+  projectPane.hidden = true
+
+  const projField = document.createElement('div')
+  projField.className = 'mv-field'
+  projField.innerHTML = `<label class="mv-label">选择已有项目会话（支持 Chat 与 Terminal）</label>`
+
+  const projSearchInput = document.createElement('input')
+  projSearchInput.type = 'search'
+  projSearchInput.className = 'mv-input'
+  projSearchInput.placeholder = '搜索仓库、分支/工作区、Agent 或会话标题…'
+  projSearchInput.autocomplete = 'off'
+
+  const projControls = document.createElement('div')
+  projControls.className = 'mv-proj-controls'
+  const childWorkerLabel = document.createElement('label')
+  childWorkerLabel.className = 'mv-proj-check'
+  const childWorkerChk = document.createElement('input')
+  childWorkerChk.type = 'checkbox'
+  const childWorkerSpan = document.createElement('span')
+  childWorkerSpan.textContent = '显示临时子 Worker'
+  childWorkerLabel.append(childWorkerChk, childWorkerSpan)
+
+  const btnProjRefresh = document.createElement('button')
+  btnProjRefresh.type = 'button'
+  btnProjRefresh.className = 'mv-link-btn'
+  btnProjRefresh.textContent = '↻ 刷新列表'
+  projControls.append(childWorkerLabel, btnProjRefresh)
+
+  const projListEl = document.createElement('div')
+  projListEl.className = 'mv-chat-list'
+  projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">切换到项目会话后自动扫描本地活跃会话…</div>`
+
+  projField.append(projSearchInput, projControls, projListEl)
+  projectPane.appendChild(projField)
+
   const titleField = document.createElement('div')
   titleField.className = 'mv-field'
   titleField.innerHTML = `<label class="mv-label">脉络主线主题</label>`
@@ -4299,9 +4842,125 @@ async function openNewTreeModal() {
   titleInput.placeholder = '输入本次要拆解拍板的方案主题…'
   titleField.appendChild(titleInput)
 
-  wrap.append(botField, chatField, titleField)
+  wrap.append(modeTabs, botPane, projectPane, titleField)
 
+  let activeMode = 'bot'
   let selectedChat = null
+  let selectedProjectSession = null
+  let loadedProjectSessions = []
+  let projectSessionsLoaded = false
+  let lastAutoTitle = ''
+
+  const autoFillTitle = (candidate) => {
+    const cur = titleInput.value.trim()
+    if (!cur || cur === lastAutoTitle) {
+      titleInput.value = candidate
+      lastAutoTitle = candidate
+    }
+  }
+
+  const renderProjectList = () => {
+    const q = projSearchInput.value.trim().toLowerCase()
+    const showWorkers = Boolean(childWorkerChk.checked)
+    const workerCount = loadedProjectSessions.filter((s) => s.isChildWorker).length
+    childWorkerSpan.textContent =
+      workerCount > 0 ? `显示临时子 Worker (${workerCount})` : '显示临时子 Worker'
+
+    const filtered = loadedProjectSessions.filter((s) => {
+      if (s.isChildWorker && !showWorkers) return false
+      if (!q) return true
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(s)).toLowerCase()
+      return (
+        (s.title || '').toLowerCase().includes(q) ||
+        loc.includes(q) ||
+        (s.repoName || '').toLowerCase().includes(q) ||
+        (s.workspaceName || '').toLowerCase().includes(q) ||
+        (s.agentType || '').toLowerCase().includes(q)
+      )
+    })
+
+    projListEl.innerHTML = ''
+    if (filtered.length === 0) {
+      const msg =
+        loadedProjectSessions.length === 0
+          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开至少一个会话）'
+          : !showWorkers && workerCount > 0
+            ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker，可勾选上方开关展开）`
+            : '没有匹配筛选条件的项目会话'
+      projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">${escapeHtml(msg)}</div>`
+      return
+    }
+
+    for (const session of filtered.slice(0, 45)) {
+      const opt = document.createElement('button')
+      opt.type = 'button'
+      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}`
+      const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
+      const stateBadge = formatProjectSessionStateBadgeLocal(session)
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(session)) || '项目工作区'
+      const summary =
+        formatReplyPreviewInline(session.lastSaid || session.lastAsked || '', 88) || '暂无摘要'
+      const metaBadges = [
+        `<span class="mv-pill mv-pill-muted">💻 ${escapeHtml(loc)}</span>`,
+        session.agentType
+          ? `<span class="mv-pill mv-pill-muted">${escapeHtml(session.agentType)}</span>`
+          : '',
+        session.isChildWorker
+          ? `<span class="mv-pill mv-pill-warn">子 Worker</span>`
+          : ''
+      ]
+        .filter(Boolean)
+        .join('')
+
+      opt.innerHTML =
+        `<div class="mv-chat-option-top">` +
+        `<span class="mv-chat-option-title">${surfaceIcon} ${escapeHtml(session.title)}</span>` +
+        `<span class="mv-pill mv-pill-muted">${escapeHtml(stateBadge)} · ${escapeHtml(formatRelativeTime(session.updatedAt))}</span>` +
+        `</div>` +
+        `<div class="mv-chat-option-meta">${metaBadges}</div>` +
+        `<div class="mv-chat-option-sub">${escapeHtml(summary)}</div>`
+      opt.addEventListener('click', () => {
+        selectedProjectSession = session
+        projListEl.querySelectorAll('.mv-chat-option').forEach((el) => el.classList.remove('is-selected'))
+        opt.classList.add('is-selected')
+        autoFillTitle(session.title)
+      })
+      projListEl.appendChild(opt)
+    }
+  }
+
+  const loadProjectSessions = async (force = false) => {
+    projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
+    loadedProjectSessions = await fetchProjectSessions(force)
+    projectSessionsLoaded = true
+    if (
+      selectedProjectSession &&
+      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
+    ) {
+      selectedProjectSession = null
+    }
+    renderProjectList()
+  }
+
+  const setActiveMode = (mode) => {
+    activeMode = mode
+    const isBot = mode === 'bot'
+    tabBot.classList.toggle('is-active', isBot)
+    tabBot.setAttribute('aria-selected', String(isBot))
+    tabProject.classList.toggle('is-active', !isBot)
+    tabProject.setAttribute('aria-selected', String(!isBot))
+    botPane.hidden = !isBot
+    projectPane.hidden = isBot
+    if (!isBot && !projectSessionsLoaded) {
+      void loadProjectSessions(true)
+    }
+  }
+
+  tabBot.addEventListener('click', () => setActiveMode('bot'))
+  tabProject.addEventListener('click', () => setActiveMode('project'))
+  projSearchInput.addEventListener('input', () => renderProjectList())
+  childWorkerChk.addEventListener('change', () => renderProjectList())
+  btnProjRefresh.addEventListener('click', () => void loadProjectSessions(true))
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -4314,6 +4973,36 @@ async function openNewTreeModal() {
   btnCreate.className = 'mv-btn mv-btn-primary'
   btnCreate.textContent = '创建脉络'
   btnCreate.addEventListener('click', async () => {
+    if (activeMode === 'project') {
+      if (!selectedProjectSession) {
+        showToast('请先选择一个已有项目会话', true)
+        return
+      }
+      const title = titleInput.value.trim() || selectedProjectSession.title || '未命名脉络'
+      btnCreate.disabled = true
+      try {
+        const res = await apiRequest('/api/trees/create', {
+          body: {
+            title,
+            rootBotName: '',
+            rootSessionKind: 'project',
+            rootProjectSession: toProjectSessionRefLocal(selectedProjectSession),
+            rootChatId: selectedProjectSession.sessionId,
+            rootChatTitle: selectedProjectSession.title,
+            rootLastSaid: selectedProjectSession.lastSaid,
+            rootLastActivityAt: selectedProjectSession.updatedAt
+          }
+        })
+        applyServerState(res.state, { forceTreeId: res.tree.id, autoFit: true })
+        closeModal()
+        showToast(`已创建项目脉络「${res.tree.title}」`)
+      } catch (err) {
+        showToast(`创建失败：${err.message}`, true)
+        btnCreate.disabled = false
+      }
+      return
+    }
+
     const rootBotName = botSelect.value.trim()
     const title = titleInput.value.trim() || selectedChat?.title || '未命名脉络'
     if (!rootBotName) {
@@ -4382,7 +5071,7 @@ async function openNewTreeModal() {
           selectedChat = chat
           chatListEl.querySelectorAll('.mv-chat-option').forEach((el) => el.classList.remove('is-selected'))
           opt.classList.add('is-selected')
-          if (!titleInput.value.trim()) titleInput.value = chat.title
+          autoFillTitle(chat.title)
         })
         chatListEl.appendChild(opt)
       }
@@ -4395,7 +5084,7 @@ async function openNewTreeModal() {
   botSelect.innerHTML = ''
   if (bots.length === 0) {
     botSelect.innerHTML = `<option value="">未检测到本地 Bot</option>`
-    chatListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">请先在 Orca 中创建一个 Bot，再绑定聊窗。</div>`
+    chatListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">请先在 Orca 中创建一个 Bot，或切换到上方「💻 项目会话」标签页。</div>`
   } else {
     for (const b of bots) {
       const opt = document.createElement('option')
@@ -4408,6 +5097,502 @@ async function openNewTreeModal() {
     if (botSelect.value) void loadChats(botSelect.value)
   })
   if (botSelect.value) void loadChats(botSelect.value)
+}
+
+async function openRebindProjectSessionModal(tree, node) {
+  if (!tree || !node) return
+  const wrap = document.createElement('div')
+  wrap.style.display = 'flex'
+  wrap.style.flexDirection = 'column'
+  wrap.style.gap = '10px'
+
+  const info = document.createElement('div')
+  info.className = 'mv-dispatch-notice is-warn'
+  info.textContent = node.sessionDisconnected
+    ? `节点「${node.title}」原绑定的项目会话已失联，请选择一个活跃项目会话重新绑定（原定论草稿与子节点完整保留）。`
+    : `为节点「${node.title}」重新绑定项目会话（原定论草稿与子节点完整保留）。`
+
+  const searchInput = document.createElement('input')
+  searchInput.type = 'search'
+  searchInput.className = 'mv-input'
+  searchInput.placeholder = '搜索仓库、分支/工作区、Agent 或会话标题…'
+  searchInput.autocomplete = 'off'
+
+  const controls = document.createElement('div')
+  controls.className = 'mv-proj-controls'
+  const chkLabel = document.createElement('label')
+  chkLabel.className = 'mv-proj-check'
+  const chkWorkers = document.createElement('input')
+  chkWorkers.type = 'checkbox'
+  const chkSpan = document.createElement('span')
+  chkSpan.textContent = '显示临时子 Worker'
+  chkLabel.append(chkWorkers, chkSpan)
+  const btnRefreshList = document.createElement('button')
+  btnRefreshList.type = 'button'
+  btnRefreshList.className = 'mv-link-btn'
+  btnRefreshList.textContent = '↻ 刷新列表'
+  controls.append(chkLabel, btnRefreshList)
+
+  const listEl = document.createElement('div')
+  listEl.className = 'mv-chat-list'
+  listEl.style.maxHeight = '260px'
+  listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
+
+  wrap.append(info, searchInput, controls, listEl)
+
+  let loadedSessions = []
+  let selectedSession = null
+  const occupiedMap = findOccupiedProjectSessionsInTree(tree, [node.id])
+
+  const btnCancel = document.createElement('button')
+  btnCancel.type = 'button'
+  btnCancel.className = 'mv-btn mv-btn-subtle'
+  btnCancel.textContent = '取消'
+  btnCancel.addEventListener('click', closeModal)
+
+  const btnSave = document.createElement('button')
+  btnSave.type = 'button'
+  btnSave.className = 'mv-btn mv-btn-primary'
+  btnSave.textContent = '🔄 确认重绑会话'
+  btnSave.disabled = true
+
+  const renderList = () => {
+    const q = searchInput.value.trim().toLowerCase()
+    const showWorkers = Boolean(chkWorkers.checked)
+    const workerCount = loadedSessions.filter((s) => s.isChildWorker).length
+    chkSpan.textContent =
+      workerCount > 0 ? `显示临时子 Worker (${workerCount})` : '显示临时子 Worker'
+
+    const filtered = loadedSessions.filter((s) => {
+      if (s.isChildWorker && !showWorkers) return false
+      if (!q) return true
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(s)).toLowerCase()
+      return (
+        (s.title || '').toLowerCase().includes(q) ||
+        loc.includes(q) ||
+        (s.repoName || '').toLowerCase().includes(q) ||
+        (s.workspaceName || '').toLowerCase().includes(q) ||
+        (s.agentType || '').toLowerCase().includes(q)
+      )
+    })
+
+    listEl.innerHTML = ''
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">没有可选的项目会话</div>`
+      return
+    }
+
+    for (const session of filtered.slice(0, 45)) {
+      const occupant = occupiedMap.get(normalizeDispatchChatId(session.sessionId))
+      const opt = document.createElement('button')
+      opt.type = 'button'
+      opt.className = `mv-chat-option${selectedSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.disabled = Boolean(occupant)
+      const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
+      const stateBadge = formatProjectSessionStateBadgeLocal(session)
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(session)) || '项目工作区'
+      const summary =
+        formatReplyPreviewInline(session.lastSaid || session.lastAsked || '', 84) || '暂无摘要'
+      const badges = [
+        `<span class="mv-pill mv-pill-muted">💻 ${escapeHtml(loc)}</span>`,
+        session.agentType
+          ? `<span class="mv-pill mv-pill-muted">${escapeHtml(session.agentType)}</span>`
+          : '',
+        session.isChildWorker ? `<span class="mv-pill mv-pill-warn">子 Worker</span>` : '',
+        occupant
+          ? `<span class="mv-pill mv-pill-danger">已被节点「${escapeHtml(occupant.title)}」占用</span>`
+          : ''
+      ]
+        .filter(Boolean)
+        .join('')
+
+      opt.innerHTML =
+        `<div class="mv-chat-option-top">` +
+        `<span class="mv-chat-option-title">${surfaceIcon} ${escapeHtml(session.title)}</span>` +
+        `<span class="mv-pill mv-pill-muted">${escapeHtml(stateBadge)} · ${escapeHtml(formatRelativeTime(session.updatedAt))}</span>` +
+        `</div>` +
+        `<div class="mv-chat-option-meta">${badges}</div>` +
+        `<div class="mv-chat-option-sub">${escapeHtml(summary)}</div>`
+      if (!occupant) {
+        opt.addEventListener('click', () => {
+          selectedSession = session
+          btnSave.disabled = false
+          listEl.querySelectorAll('.mv-chat-option').forEach((el) => el.classList.remove('is-selected'))
+          opt.classList.add('is-selected')
+        })
+      }
+      listEl.appendChild(opt)
+    }
+  }
+
+  const loadList = async () => {
+    listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
+    loadedSessions = await fetchProjectSessions(true)
+    if (selectedSession && !loadedSessions.some((s) => s.sessionId === selectedSession.sessionId)) {
+      selectedSession = null
+      btnSave.disabled = true
+    }
+    renderList()
+  }
+
+  searchInput.addEventListener('input', () => renderList())
+  chkWorkers.addEventListener('change', () => renderList())
+  btnRefreshList.addEventListener('click', () => void loadList())
+
+  btnSave.addEventListener('click', async () => {
+    if (!selectedSession) return
+    btnSave.disabled = true
+    btnSave.textContent = '⏳ 正在重绑…'
+    try {
+      const res = await apiRequest('/api/nodes/rebind-session', {
+        body: {
+          treeId: tree.id,
+          nodeId: node.id,
+          sessionId: selectedSession.sessionId,
+          projectSession: toProjectSessionRefLocal(selectedSession),
+          chatTitle: selectedSession.title,
+          lastSaid: selectedSession.lastSaid,
+          lastActivityAt: selectedSession.updatedAt
+        }
+      })
+      applyServerState(res.state)
+      closeModal()
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(selectedSession))
+      showToast(`🔄 已将「${node.title}」重绑到项目会话「${loc || selectedSession.title}」`)
+    } catch (err) {
+      showToast(`重绑失败：${err.message}`, true)
+      btnSave.disabled = false
+      btnSave.textContent = '🔄 确认重绑会话'
+    }
+  })
+
+  openModal('🔄 重绑项目会话', wrap, [btnCancel, btnSave])
+  void loadList()
+}
+
+async function openMergeToTrunkModal(tree) {
+  await flushPendingNodePatch()
+  const latestTree = getActiveTree() || tree
+  if (!latestTree) return
+
+  const rootNode = latestTree.nodes[latestTree.rootId]
+  const rootKind = getTreeRootSessionKindLocal(latestTree)
+  const rootLabel =
+    rootKind === 'project'
+      ? getNodeTargetLabelLocal(rootNode || { id: latestTree.rootId }, latestTree, {
+          withIcon: true,
+          withAgent: true
+        })
+      : `🤖 ${latestTree.rootBotName || '未指定 Bot'}`
+  const rootChatMissing =
+    rootKind === 'project'
+      ? !isValidDispatchChatId(latestTree.rootChatId || rootNode?.chatId || '')
+      : !latestTree.rootBotName?.trim()
+  const rootDisconnected = rootKind === 'project' && Boolean(rootNode?.sessionDisconnected)
+  const blockedReason = rootChatMissing
+    ? rootKind === 'project'
+      ? '主线项目会话尚未绑定有效会话 ID，请先在主线节点重绑项目会话后再合回主干。'
+      : '该脉络尚未指定主线 Bot，无法合回主干。'
+    : rootDisconnected
+      ? '主线项目会话当前已失联或关闭，请先在主线节点点击「重绑会话」后再合回主干。'
+      : ''
+
+  const wrap = document.createElement('div')
+  wrap.className = 'mv-merge-modal-wrap'
+
+  const targetBanner = document.createElement('div')
+  targetBanner.className = `mv-merge-target-banner${blockedReason ? ' is-blocked' : ''}`
+  const rootSubDesc =
+    rootKind === 'project'
+      ? latestTree.rootChatTitle
+        ? ` · 会话「${latestTree.rootChatTitle}」`
+        : ''
+      : latestTree.rootChatId
+        ? ` · 主聊窗「${latestTree.rootChatTitle || latestTree.title}」`
+        : ' · 发送时将自动开启新主聊窗'
+  const historyPill =
+    latestTree.merges.length > 0
+      ? `<span class="mv-pill mv-pill-muted">此前已合回 ${latestTree.merges.length} 次</span>`
+      : ''
+  targetBanner.innerHTML =
+    `<div class="mv-merge-target-row">` +
+    `<span><strong>🎯 合回目标：</strong>${escapeHtml(rootLabel)}${escapeHtml(rootSubDesc)}</span>` +
+    historyPill +
+    `</div>` +
+    (blockedReason ? `<div class="mv-merge-target-warn">❌ ${escapeHtml(blockedReason)}</div>` : '')
+
+  const grid = document.createElement('div')
+  grid.className = 'mv-dispatch-grid mv-merge-grid'
+
+  // Left: decided items checklist
+  const leftCol = document.createElement('div')
+  leftCol.className = 'mv-dispatch-col-left'
+
+  const listHead = document.createElement('div')
+  listHead.className = 'mv-dispatch-ref-head'
+  const listLabel = document.createElement('label')
+  listLabel.className = 'mv-label'
+  listLabel.textContent = '✅ 选择要合回的已锁定定案'
+  const listActions = document.createElement('div')
+  listActions.className = 'mv-dispatch-ref-actions'
+  const btnSelectAll = document.createElement('button')
+  btnSelectAll.type = 'button'
+  btnSelectAll.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnSelectAll.textContent = '全选'
+  const btnSelectDefault = document.createElement('button')
+  btnSelectDefault.type = 'button'
+  btnSelectDefault.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnSelectDefault.textContent = '默认推荐'
+  const btnSelectNone = document.createElement('button')
+  btnSelectNone.type = 'button'
+  btnSelectNone.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnSelectNone.textContent = '清空'
+  listActions.append(btnSelectAll, btnSelectDefault, btnSelectNone)
+  listHead.append(listLabel, listActions)
+
+  const itemsBox = document.createElement('div')
+  itemsBox.className = 'mv-merge-items-list'
+  itemsBox.innerHTML = `<div class="mv-muted" style="padding:12px;">正在整理已锁定定案…</div>`
+
+  leftCol.append(listHead, itemsBox)
+
+  // Right: editable summary preview
+  const rightCol = document.createElement('div')
+  rightCol.className = 'mv-dispatch-col-right'
+
+  const previewField = document.createElement('div')
+  previewField.className = 'mv-field mv-dispatch-preview-field'
+  const previewHead = document.createElement('div')
+  previewHead.className = 'mv-dispatch-preview-head'
+  const previewLabel = document.createElement('label')
+  previewLabel.className = 'mv-label'
+  previewLabel.textContent = '📦 合回主干汇总预览（发送前可微调）'
+  const previewHeadRight = document.createElement('div')
+  previewHeadRight.style.display = 'flex'
+  previewHeadRight.style.alignItems = 'center'
+  previewHeadRight.style.gap = '8px'
+  const btnResetSummary = document.createElement('button')
+  btnResetSummary.type = 'button'
+  btnResetSummary.className = 'mv-link-btn mv-dispatch-ref-btn'
+  btnResetSummary.textContent = '↺ 按勾选重新生成'
+  btnResetSummary.hidden = true
+  const previewStats = document.createElement('span')
+  previewStats.className = 'mv-dispatch-preview-stats'
+  previewStats.textContent = '0 项 · 0 字'
+  previewHeadRight.append(btnResetSummary, previewStats)
+  previewHead.append(previewLabel, previewHeadRight)
+
+  const summaryTextarea = document.createElement('textarea')
+  summaryTextarea.className = 'mv-textarea mv-merge-summary-textarea'
+  summaryTextarea.rows = 14
+  summaryTextarea.placeholder = '正在生成合回主干汇总文案…'
+
+  const confirmHint = document.createElement('div')
+  confirmHint.className = 'mv-dispatch-empty-guard'
+  confirmHint.hidden = true
+
+  previewField.append(previewHead, summaryTextarea, confirmHint)
+  rightCol.appendChild(previewField)
+
+  grid.append(leftCol, rightCol)
+  wrap.append(targetBanner, grid)
+
+  let mergeItems = []
+  const selectedIds = new Set()
+  let userEditedSummary = false
+  let confirmArmed = false
+  let modalClosed = false
+  let previewSeq = 0
+
+  const btnCancel = document.createElement('button')
+  btnCancel.type = 'button'
+  btnCancel.className = 'mv-btn mv-btn-subtle'
+  btnCancel.textContent = '取消'
+  btnCancel.addEventListener('click', closeModal)
+
+  const btnConfirm = document.createElement('button')
+  btnConfirm.type = 'button'
+  btnConfirm.className = 'mv-btn mv-btn-primary'
+  btnConfirm.textContent = '📦 发送并合回主干'
+  btnConfirm.disabled = Boolean(blockedReason)
+
+  const resetConfirmArm = () => {
+    confirmArmed = false
+    confirmHint.hidden = true
+    confirmHint.textContent = ''
+    if (!btnConfirm.dataset.sending) {
+      btnConfirm.textContent = '📦 发送并合回主干'
+      btnConfirm.disabled = Boolean(blockedReason)
+    }
+  }
+
+  const updateSummaryStats = () => {
+    previewStats.textContent = `${selectedIds.size} 项 · ${summaryTextarea.value.trim().length} 字`
+  }
+
+  const fetchPreview = async (forceReplace = false) => {
+    const mySeq = ++previewSeq
+    try {
+      const res = await apiRequest('/api/merge/preview', {
+        body: {
+          treeId: latestTree.id,
+          nodeIds: Array.from(selectedIds)
+        }
+      })
+      if (modalClosed || mySeq !== previewSeq) return
+      if (forceReplace || !userEditedSummary) {
+        summaryTextarea.value = res.summaryText || ''
+        if (forceReplace) {
+          userEditedSummary = false
+          btnResetSummary.hidden = true
+        }
+      }
+      updateSummaryStats()
+    } catch (err) {
+      if (modalClosed || mySeq !== previewSeq) return
+      showToast(`生成合回预览失败：${err.message}`, true)
+    }
+  }
+
+  const renderItemsChecklist = () => {
+    itemsBox.innerHTML = ''
+    if (mergeItems.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'mv-dispatch-ref-empty'
+      empty.textContent =
+        '当前脉络还没有「🟢 已定案」的分叉。可先锁定分叉定论后再合回，或直接在右侧编辑汇总内容发给主线。'
+      itemsBox.appendChild(empty)
+      return
+    }
+    for (const item of mergeItems) {
+      const row = document.createElement('label')
+      row.className = `mv-merge-item-row${selectedIds.has(item.nodeId) ? ' is-selected' : ''}`
+      const chk = document.createElement('input')
+      chk.type = 'checkbox'
+      chk.checked = selectedIds.has(item.nodeId)
+      chk.addEventListener('change', () => {
+        if (chk.checked) selectedIds.add(item.nodeId)
+        else selectedIds.delete(item.nodeId)
+        row.classList.toggle('is-selected', chk.checked)
+        resetConfirmArm()
+        void fetchPreview(false)
+      })
+      const roleMeta = getRoleMeta(item.role, false)
+      const body = document.createElement('div')
+      body.className = 'mv-merge-item-body'
+      const topicPrefix = item.parentTitle ? `【${item.parentTitle}】` : ''
+      body.innerHTML =
+        `<div class="mv-merge-item-head">` +
+        `<span class="mv-role-pill ${roleMeta.badgeClass}">${roleMeta.icon} ${roleMeta.shortLabel}</span>` +
+        `<span class="mv-merge-item-title">${escapeHtml(`${topicPrefix}${item.title}`)}</span>` +
+        `</div>` +
+        `<div class="mv-merge-item-conc">${escapeHtml(item.conclusion)}</div>`
+      row.append(chk, body)
+      itemsBox.appendChild(row)
+    }
+  }
+
+  btnSelectAll.addEventListener('click', () => {
+    for (const item of mergeItems) selectedIds.add(item.nodeId)
+    resetConfirmArm()
+    renderItemsChecklist()
+    void fetchPreview(false)
+  })
+  btnSelectDefault.addEventListener('click', () => {
+    selectedIds.clear()
+    for (const item of mergeItems) {
+      if (item.defaultChecked) selectedIds.add(item.nodeId)
+    }
+    resetConfirmArm()
+    renderItemsChecklist()
+    void fetchPreview(false)
+  })
+  btnSelectNone.addEventListener('click', () => {
+    selectedIds.clear()
+    resetConfirmArm()
+    renderItemsChecklist()
+    void fetchPreview(false)
+  })
+  btnResetSummary.addEventListener('click', () => {
+    resetConfirmArm()
+    void fetchPreview(true)
+  })
+  summaryTextarea.addEventListener('input', () => {
+    userEditedSummary = true
+    btnResetSummary.hidden = false
+    resetConfirmArm()
+    updateSummaryStats()
+  })
+
+  btnConfirm.addEventListener('click', async () => {
+    if (blockedReason) {
+      showToast(blockedReason, true)
+      return
+    }
+    const cleanText = summaryTextarea.value.trim()
+    if (!cleanText) {
+      showToast('汇总文案不能为空，请先填写要合回主干的内容', true)
+      return
+    }
+    if (!confirmArmed) {
+      confirmArmed = true
+      const itemDesc =
+        selectedIds.size > 0
+          ? `即将把 ${selectedIds.size} 项已锁定定案汇总发送到「${rootLabel}」`
+          : `当前未勾选具体定案条目，将直接把右侧自定义汇总发送到「${rootLabel}」`
+      confirmHint.textContent = `⚠️ 二次确认：${itemDesc}，请再次点击右下角按钮确认发送。`
+      confirmHint.hidden = false
+      btnConfirm.textContent = '✓ 确认发送到主线'
+      return
+    }
+
+    btnConfirm.dataset.sending = '1'
+    btnConfirm.disabled = true
+    btnConfirm.textContent = '⏳ 正在合回主干…'
+    try {
+      const res = await apiRequest('/api/merge', {
+        body: {
+          treeId: latestTree.id,
+          nodeIds: Array.from(selectedIds),
+          summaryText: cleanText
+        }
+      })
+      applyServerState(res.state)
+      closeModal()
+      const mergeCount = res.tree?.merges?.length || latestTree.merges.length + 1
+      const targetName = res.targetLabel || res.botName || rootLabel
+      showToast(`📦 已成功合回主干「${targetName}」（第 ${mergeCount} 次合回）`, false, 3600)
+    } catch (err) {
+      showToast(`合回主干失败：${err.message}`, true)
+      delete btnConfirm.dataset.sending
+      resetConfirmArm()
+    }
+  })
+
+  openModal('📦 预览并合回主干', wrap, [btnCancel, btnConfirm])
+  dom.modalDialog.classList.add('is-dispatch-wide')
+  activeModalCleanup = () => {
+    modalClosed = true
+    previewSeq += 1
+  }
+
+  try {
+    const initial = await apiRequest('/api/merge/preview', {
+      body: { treeId: latestTree.id }
+    })
+    if (modalClosed) return
+    mergeItems = Array.isArray(initial.items) ? initial.items : []
+    for (const id of Array.isArray(initial.selectedNodeIds) ? initial.selectedNodeIds : []) {
+      selectedIds.add(id)
+    }
+    summaryTextarea.value = initial.summaryText || ''
+    renderItemsChecklist()
+    updateSummaryStats()
+  } catch (err) {
+    if (!modalClosed) {
+      itemsBox.innerHTML = `<div class="mv-muted" style="padding:12px;color:var(--mv-danger);">加载合回预览失败：${escapeHtml(err.message)}</div>`
+    }
+  }
 }
 
 const DEFAULT_OPTION_FOLLOWUP_TEMPLATE =
@@ -5174,12 +6359,18 @@ function openAddChildModal(tree, parentId) {
 async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotName, options = {}) {
   const isSingle = targetNodes.length === 1
   const fixedNodeIds = targetNodes.map((n) => n.id)
-  const fallbackBot = defaultBotName || latestTree.rootBotName
+  const fallbackBot =
+    defaultBotName || (getTreeRootSessionKindLocal(latestTree) === 'bot' ? latestTree.rootBotName : '') || ''
   const {
     wrap,
     followupNotice,
+    targetModeTabs,
+    btnModeBot,
+    btnModeProject,
+    botField,
     botSelect,
     botHint,
+    projectPane,
     followupTextarea,
     refCountPill,
     refSearchInput,
@@ -5193,9 +6384,19 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     previewBox,
     emptyGuardHint,
     primaryNode,
+    primarySessionKind,
     isFollowUp,
     nextDispatchRound
   } = createDispatchModalElements(document, latestTree, targetNodes, fallbackBot, options)
+
+  const isProjectFollowUp = isFollowUp && primarySessionKind === 'project'
+  let activeTargetKind = isProjectFollowUp ? 'project' : 'bot'
+  let selectedProjectSession = null
+  let loadedProjectSessions = []
+  let projectSessionsLoaded = false
+  let projectSearchQuery = ''
+  let showProjectChildWorkers = false
+  const occupiedProjectSessions = findOccupiedProjectSessionsInTree(latestTree, fixedNodeIds)
 
   // Always start blank on every modal open (zero pre-selection)
   const selectedRefIds = []
@@ -5204,7 +6405,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   let onlyWithChat = false
   let loadedBots = Array.isArray(state.botsCache) ? [...state.botsCache] : []
   let botsLoadedFromServer = false
-  let botMissingBlocked = false
+  let targetBlocked = false
   let emptySendArmed = false
   let previewSeq = 0
   let previewDebounceTimer = null
@@ -5212,7 +6413,31 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   let lastExpandableIds = []
   let lastUpdatedSelectableIds = []
 
-  const getCurrentTargetBot = () => (isFollowUp ? fallbackBot : botSelect.value || fallbackBot)
+  const getCurrentTargetBot = () =>
+    activeTargetKind === 'bot' ? (isFollowUp ? fallbackBot : botSelect.value || fallbackBot) : ''
+  const getCurrentDispatchTarget = () => {
+    if (isProjectFollowUp) {
+      return {
+        kind: 'project',
+        sessionId: normalizeDispatchChatId(primaryNode.chatId || ''),
+        projectSession: primaryNode.projectSession || { worktreeId: 'unknown' },
+        chatTitle: primaryNode.chatTitle
+      }
+    }
+    if (activeTargetKind === 'project' && selectedProjectSession) {
+      return {
+        kind: 'project',
+        sessionId: selectedProjectSession.sessionId,
+        projectSession: toProjectSessionRefLocal(selectedProjectSession),
+        chatTitle: selectedProjectSession.title
+      }
+    }
+    if (activeTargetKind === 'bot') {
+      const bot = getCurrentTargetBot()
+      return bot ? { kind: 'bot', botName: bot } : null
+    }
+    return null
+  }
   const getFollowUpInstruction = () =>
     followupTextarea && typeof followupTextarea.value === 'string'
       ? followupTextarea.value.trim()
@@ -5226,47 +6451,81 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       emptyGuardHint.hidden = true
       emptyGuardHint.textContent = ''
     }
-    if (!botMissingBlocked && btnSend && !btnSend.dataset.sending) {
+    if (!targetBlocked && btnSend && !btnSend.dataset.sending) {
       btnSend.textContent = defaultSendLabel
     }
   }
 
-  const updateNoticeAndBotGuard = () => {
-    const selectedName = getCurrentTargetBot()
-    const botMeta =
-      loadedBots.find((b) => b.name === selectedName) ||
-      (isFollowUp && primaryNode?.botId
-        ? loadedBots.find((b) => b.id === primaryNode.botId)
-        : undefined)
-    const agent = botMeta && typeof botMeta.agent === 'string' ? botMeta.agent.trim() : ''
-    if (isNonCliReferenceBotAgent(agent)) {
-      botHint.textContent = `💡 提示：该 Bot（${agent}）可能不支持自动命令行读取参考会话。`
-      botHint.hidden = false
-    } else {
+  const updateNoticeAndTargetGuard = () => {
+    // Project session targets (initial or follow-up) NEVER trigger `isNonCliReferenceBotAgent` warning
+    if (activeTargetKind === 'project') {
       botHint.textContent = ''
       botHint.hidden = true
+    } else {
+      const selectedName = getCurrentTargetBot()
+      const botMeta =
+        loadedBots.find((b) => b.name === selectedName) ||
+        (isFollowUp && primaryNode?.botId
+          ? loadedBots.find((b) => b.id === primaryNode.botId)
+          : undefined)
+      const agent = botMeta && typeof botMeta.agent === 'string' ? botMeta.agent.trim() : ''
+      if (isNonCliReferenceBotAgent(agent)) {
+        botHint.textContent = `💡 提示：该 Bot（${agent}）可能不支持自动命令行读取参考会话。`
+        botHint.hidden = false
+      } else {
+        botHint.textContent = ''
+        botHint.hidden = true
+      }
     }
 
-    if (!isFollowUp || !followupNotice) {
-      botMissingBlocked = false
+    if (!isFollowUp) {
+      if (activeTargetKind === 'project') {
+        targetBlocked = !selectedProjectSession
+      } else {
+        targetBlocked = botsLoadedFromServer && !getCurrentTargetBot()
+      }
+      if (btnSend && !btnSend.dataset.sending) {
+        btnSend.disabled = targetBlocked
+      }
+      return
+    }
+
+    if (!followupNotice) {
+      targetBlocked = false
       return
     }
 
     const notices = []
-    const isMissingBot =
-      botsLoadedFromServer && loadedBots.length > 0 && Boolean(selectedName) && !botMeta
-    botMissingBlocked = isMissingBot
-
-    if (isMissingBot) {
-      notices.push({
-        tone: 'danger',
-        text: `❌ 原绑定 Bot「${selectedName}」已不存在或已改名，无法向原会话继续派发（已阻断，不会新开会话）。`
-      })
-    } else if (botMeta && botMeta.paused) {
-      notices.push({
-        tone: 'warn',
-        text: `⏸️ 原会话所属 Bot「${botMeta.name}」当前处于暂停状态，消息送达后可能暂不会自动执行。`
-      })
+    if (isProjectFollowUp) {
+      // Project follow-up skips knownBots; checks disconnected flag instead
+      const isDisconnected = Boolean(primaryNode.sessionDisconnected)
+      targetBlocked = isDisconnected
+      if (isDisconnected) {
+        notices.push({
+          tone: 'danger',
+          text: `❌ 原项目会话已失联或关闭（${primaryNode.sessionDisconnectedReason || '可能已关闭或执行了 /clear'}），请先点击下方按钮重绑会话。`,
+          withRebindAction: true
+        })
+      }
+    } else {
+      const selectedName = getCurrentTargetBot()
+      const botMeta =
+        loadedBots.find((b) => b.name === selectedName) ||
+        (primaryNode?.botId ? loadedBots.find((b) => b.id === primaryNode.botId) : undefined)
+      const isMissingBot =
+        botsLoadedFromServer && loadedBots.length > 0 && Boolean(selectedName) && !botMeta
+      targetBlocked = isMissingBot
+      if (isMissingBot) {
+        notices.push({
+          tone: 'danger',
+          text: `❌ 原绑定 Bot「${selectedName}」已不存在或已改名，无法向原会话继续派发（已阻断，不会新开会话）。`
+        })
+      } else if (botMeta && botMeta.paused) {
+        notices.push({
+          tone: 'warn',
+          text: `⏸️ 原会话所属 Bot「${botMeta.name}」当前处于暂停状态，消息送达后可能暂不会自动执行。`
+        })
+      }
     }
 
     if (primaryNode.status === 'decided' || primaryNode.status === 'rejected') {
@@ -5287,12 +6546,199 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     for (const item of notices) {
       const bar = document.createElement('div')
       bar.className = `mv-dispatch-notice is-${item.tone}`
-      bar.textContent = item.text
+      const textSpan = document.createElement('span')
+      textSpan.textContent = item.text
+      bar.appendChild(textSpan)
+      if (item.withRebindAction) {
+        const rebindLink = document.createElement('button')
+        rebindLink.type = 'button'
+        rebindLink.className = 'mv-btn mv-btn-subtle mv-btn-xs'
+        rebindLink.style.marginLeft = '8px'
+        rebindLink.textContent = '🔄 去重绑会话'
+        rebindLink.addEventListener('click', () => {
+          closeModal()
+          void openRebindProjectSessionModal(latestTree, primaryNode)
+        })
+        bar.appendChild(rebindLink)
+      }
       followupNotice.appendChild(bar)
     }
 
     if (btnSend && !btnSend.dataset.sending) {
-      btnSend.disabled = botMissingBlocked
+      btnSend.disabled = targetBlocked
+    }
+  }
+
+  // Hydrate initial Project Session Picker inside `projectPane` (only in browser initial single-node mode)
+  let projectPickerListEl = null
+  let projectWorkerChkLabel = null
+
+  const renderDispatchProjectList = () => {
+    if (!projectPickerListEl) return
+    const q = projectSearchQuery.trim().toLowerCase()
+    const workerCount = loadedProjectSessions.filter((s) => s.isChildWorker).length
+    if (projectWorkerChkLabel) {
+      projectWorkerChkLabel.textContent =
+        workerCount > 0 ? `显示临时子 Worker (${workerCount})` : '显示临时子 Worker'
+    }
+
+    const filtered = loadedProjectSessions.filter((s) => {
+      if (s.isChildWorker && !showProjectChildWorkers) return false
+      if (!q) return true
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(s)).toLowerCase()
+      return (
+        (s.title || '').toLowerCase().includes(q) ||
+        loc.includes(q) ||
+        (s.repoName || '').toLowerCase().includes(q) ||
+        (s.workspaceName || '').toLowerCase().includes(q) ||
+        (s.agentType || '').toLowerCase().includes(q)
+      )
+    })
+
+    projectPickerListEl.innerHTML = ''
+    if (filtered.length === 0) {
+      const msg =
+        loadedProjectSessions.length === 0
+          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开会话）'
+          : !showProjectChildWorkers && workerCount > 0
+            ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker）`
+            : '没有匹配筛选条件的项目会话'
+      projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">${escapeHtml(msg)}</div>`
+      return
+    }
+
+    for (const session of filtered.slice(0, 40)) {
+      const occupant = occupiedProjectSessions.get(normalizeDispatchChatId(session.sessionId))
+      const opt = document.createElement('button')
+      opt.type = 'button'
+      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.disabled = Boolean(occupant)
+      const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
+      const stateBadge = formatProjectSessionStateBadgeLocal(session)
+      const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(session)) || '项目工作区'
+      const badges = [
+        `<span class="mv-pill mv-pill-muted">💻 ${escapeHtml(loc)}</span>`,
+        session.agentType
+          ? `<span class="mv-pill mv-pill-muted">${escapeHtml(session.agentType)}</span>`
+          : '',
+        session.isChildWorker ? `<span class="mv-pill mv-pill-warn">子 Worker</span>` : '',
+        occupant
+          ? `<span class="mv-pill mv-pill-danger">已被节点「${escapeHtml(occupant.title)}」占用</span>`
+          : ''
+      ]
+        .filter(Boolean)
+        .join('')
+
+      opt.innerHTML =
+        `<div class="mv-chat-option-top">` +
+        `<span class="mv-chat-option-title">${surfaceIcon} ${escapeHtml(session.title)}</span>` +
+        `<span class="mv-pill mv-pill-muted">${escapeHtml(stateBadge)} · ${escapeHtml(formatRelativeTime(session.updatedAt))}</span>` +
+        `</div>` +
+        `<div class="mv-chat-option-meta">${badges}</div>`
+
+      if (!occupant) {
+        opt.addEventListener('click', () => {
+          selectedProjectSession = session
+          projectPickerListEl
+            .querySelectorAll('.mv-chat-option')
+            .forEach((el) => el.classList.remove('is-selected'))
+          opt.classList.add('is-selected')
+          updateNoticeAndTargetGuard()
+          syncRefTree()
+          void updatePreview()
+        })
+      }
+      projectPickerListEl.appendChild(opt)
+    }
+  }
+
+  const loadDispatchProjectSessions = async (force = false) => {
+    if (!projectPickerListEl) return
+    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在扫描本地项目会话…</div>`
+    loadedProjectSessions = await fetchProjectSessions(force)
+    if (modalClosed) return
+    projectSessionsLoaded = true
+    if (
+      selectedProjectSession &&
+      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
+    ) {
+      selectedProjectSession = null
+    }
+    renderDispatchProjectList()
+    updateNoticeAndTargetGuard()
+  }
+
+  if (!isFollowUp && projectPane) {
+    const pField = document.createElement('div')
+    pField.className = 'mv-field'
+    pField.innerHTML = `<label class="mv-label">选择目标项目会话（发往已有会话 · 自动记录基线防串台）</label>`
+
+    const pSearch = document.createElement('input')
+    pSearch.type = 'search'
+    pSearch.className = 'mv-input'
+    pSearch.placeholder = '搜索仓库、分支/工作区、Agent 或会话标题…'
+    pSearch.autocomplete = 'off'
+    pSearch.addEventListener('input', () => {
+      projectSearchQuery = pSearch.value || ''
+      renderDispatchProjectList()
+    })
+
+    const pControls = document.createElement('div')
+    pControls.className = 'mv-proj-controls'
+    const pChkWrap = document.createElement('label')
+    pChkWrap.className = 'mv-proj-check'
+    const pChk = document.createElement('input')
+    pChk.type = 'checkbox'
+    pChk.addEventListener('change', () => {
+      showProjectChildWorkers = Boolean(pChk.checked)
+      renderDispatchProjectList()
+    })
+    projectWorkerChkLabel = document.createElement('span')
+    projectWorkerChkLabel.textContent = '显示临时子 Worker'
+    pChkWrap.append(pChk, projectWorkerChkLabel)
+
+    const pRefresh = document.createElement('button')
+    pRefresh.type = 'button'
+    pRefresh.className = 'mv-link-btn'
+    pRefresh.textContent = '↻ 刷新'
+    pRefresh.addEventListener('click', () => void loadDispatchProjectSessions(true))
+    pControls.append(pChkWrap, pRefresh)
+
+    projectPickerListEl = document.createElement('div')
+    projectPickerListEl.className = 'mv-chat-list mv-dispatch-project-list'
+    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在加载本地项目会话…</div>`
+
+    pField.append(pSearch, pControls, projectPickerListEl)
+    projectPane.appendChild(pField)
+
+    const setDispatchTargetMode = (mode) => {
+      if (mode === 'project' && !isSingle) return
+      activeTargetKind = mode
+      const isBot = mode === 'bot'
+      if (btnModeBot) btnModeBot.classList.toggle('is-active', isBot)
+      if (btnModeProject) btnModeProject.classList.toggle('is-active', !isBot)
+      botField.hidden = !isBot
+      projectPane.hidden = isBot
+      if (!isBot && !projectSessionsLoaded) {
+        void loadDispatchProjectSessions(true)
+      }
+      updateNoticeAndTargetGuard()
+      syncRefTree()
+      void updatePreview()
+    }
+
+    if (btnModeBot) btnModeBot.addEventListener('click', () => setDispatchTargetMode('bot'))
+    if (btnModeProject) btnModeProject.addEventListener('click', () => setDispatchTargetMode('project'))
+
+    // When the tree itself is a project-root tree and dispatching a single unbound node,
+    // default to showing Project Session tab if user has no defaultBotName? Actually default to Bot or Project:
+    // if `!fallbackBot && isSingle && getTreeRootSessionKindLocal(latestTree) === 'project'`, start on Project tab!
+    if (!fallbackBot && isSingle && getTreeRootSessionKindLocal(latestTree) === 'project') {
+      activeTargetKind = 'project'
+      if (btnModeBot) btnModeBot.classList.remove('is-active')
+      if (btnModeProject) btnModeProject.classList.add('is-active')
+      botField.hidden = true
+      projectPane.hidden = false
     }
   }
 
@@ -5343,7 +6789,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       onlyWithChat,
       collapsedIds,
       selectedIds: new Set(selectedRefIds),
-      targetBotName: getCurrentTargetBot(),
+      targetBotName: activeTargetKind === 'bot' ? getCurrentTargetBot() : '',
       ...(isFollowUp
         ? {
             lastDispatchedAt: primaryNode?.dispatchedAt,
@@ -5386,6 +6832,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     const mySeq = ++previewSeq
     const refSnapshot = [...selectedRefIds]
     const targetBot = getCurrentTargetBot()
+    const dispatchTarget = getCurrentDispatchTarget()
     const instructionSnapshot = getFollowUpInstruction()
     try {
       const p = await apiRequest('/api/dispatch/preview', {
@@ -5393,6 +6840,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
           treeId: latestTree.id,
           nodeId: primaryNode.id,
           targetBotName: targetBot,
+          ...(dispatchTarget ? { target: dispatchTarget } : {}),
           mode: isFollowUp ? 'followup' : 'initial',
           ...(refSnapshot.length > 0 ? { referenceNodeIds: refSnapshot } : {}),
           ...(isFollowUp && instructionSnapshot
@@ -5591,7 +7039,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   }
 
   botSelect.addEventListener('change', () => {
-    updateNoticeAndBotGuard()
+    updateNoticeAndTargetGuard()
     syncRefTree()
     void updatePreview()
   })
@@ -5607,8 +7055,14 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   btnSend.className = 'mv-btn mv-btn-primary'
   btnSend.textContent = defaultSendLabel
   btnSend.addEventListener('click', async () => {
-    if (botMissingBlocked) {
-      showToast(`原绑定 Bot「${getCurrentTargetBot()}」已不存在或已改名，无法继续派发`, true)
+    if (targetBlocked) {
+      if (isProjectFollowUp) {
+        showToast('原项目会话已失联，请先点击「重绑会话」后再继续派发', true)
+      } else if (activeTargetKind === 'project') {
+        showToast('请先选择一个未被占用的已有项目会话', true)
+      } else {
+        showToast(`原绑定 Bot「${getCurrentTargetBot()}」不可用，无法继续派发`, true)
+      }
       return
     }
 
@@ -5628,11 +7082,22 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     btnSend.disabled = true
     btnSend.textContent = isFollowUp
       ? '⏳ 正在发送到原会话…'
-      : fixedNodeIds.length > 1
-        ? `⏳ 正在顺序派发 ${fixedNodeIds.length} 个子聊窗…`
-        : '派发中…'
+      : activeTargetKind === 'project'
+        ? '⏳ 正在派发给项目会话…'
+        : fixedNodeIds.length > 1
+          ? `⏳ 正在顺序派发 ${fixedNodeIds.length} 个子聊窗…`
+          : '派发中…'
     try {
       const targetBot = getCurrentTargetBot()
+      const explicitTarget =
+        !isFollowUp && activeTargetKind === 'project' && selectedProjectSession
+          ? {
+              kind: 'project',
+              sessionId: selectedProjectSession.sessionId,
+              projectSession: toProjectSessionRefLocal(selectedProjectSession),
+              chatTitle: selectedProjectSession.title
+            }
+          : undefined
       const attachedRefIds = sanitizeDispatchReferenceNodeIds(
         latestTree,
         fixedNodeIds,
@@ -5640,7 +7105,8 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       )
       const payload = isSingle
         ? buildDispatchRequestPayload(latestTree, primaryNode.id, targetBot, attachedRefIds, {
-            followUpInstruction: instruction
+            followUpInstruction: instruction,
+            ...(explicitTarget ? { target: explicitTarget } : {})
           })
         : {
             ok: true,
@@ -5654,7 +7120,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       if (!payload.ok) {
         showToast(payload.message, true)
         delete btnSend.dataset.sending
-        btnSend.disabled = botMissingBlocked
+        btnSend.disabled = targetBlocked
         btnSend.textContent = defaultSendLabel
         return
       }
@@ -5667,8 +7133,12 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       const refSuffix =
         attachedRefIds.length > 0 ? `（附带 ${attachedRefIds.length} 个参考会话）` : ''
       if (failItems.length === 0) {
+        const singleRes = okItems[0]
+        const displayTarget =
+          singleRes?.targetLabel ||
+          singleRes?.botName ||
+          (explicitTarget ? formatProjectSessionLocationLocal(explicitTarget.projectSession) : targetBot)
         if (isFollowUp && isSingle) {
-          const singleRes = okItems[0]
           const unlockedCount = Array.isArray(singleRes?.unlockedAncestorIds)
             ? singleRes.unlockedAncestorIds.length
             : 0
@@ -5676,24 +7146,24 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
             unlockedCount > 0 ? `，已自动解锁 ${unlockedCount} 个上级节点` : ''
           const roundLabel = singleRes?.dispatchCount || nextDispatchRound
           showToast(
-            `🔁 已在原会话继续派发「${primaryNode.title}」（第 ${roundLabel} 轮）给「${singleRes?.botName || targetBot}」${refSuffix}${unlockSuffix}`
+            `🔁 已在原会话继续派发「${primaryNode.title}」（第 ${roundLabel} 轮）给「${displayTarget}」${refSuffix}${unlockSuffix}`
           )
         } else {
           showToast(
             isSingle
-              ? `🚀 已派发「${primaryNode.title}」给「${targetBot}」${refSuffix}`
-              : `🚀 已派发 ${okCount} 个子聊窗给「${targetBot}」${refSuffix}`
+              ? `🚀 已派发「${primaryNode.title}」给「${displayTarget}」${refSuffix}`
+              : `🚀 已派发 ${okCount} 个子聊窗给「${displayTarget}」${refSuffix}`
           )
         }
       } else if (isSingle) {
-        showToast(`${isFollowUp ? '继续派发' : '派发'}失败：${failItems[0].error || '未知错误'}`, true)
+        showToast(`${isFollowUp ? '继续派发' : '派发'}失败：${failItems[0].error || '未知错误'}`, true, 5200)
       } else {
         showToast(`成功 ${okCount} 个，失败 ${failItems.length} 个：${failItems[0].error || ''}`, true)
       }
     } catch (err) {
       showToast(`${isFollowUp ? '继续派发' : '派发'}失败：${err.message}`, true)
       delete btnSend.dataset.sending
-      btnSend.disabled = botMissingBlocked
+      btnSend.disabled = targetBlocked
       btnSend.textContent = defaultSendLabel
     }
   })
@@ -5702,8 +7172,8 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     isFollowUp
       ? '🔁 继续派发当前节点（原会话）'
       : isSingle
-        ? '🚀 派发当前节点给 Bot'
-        : '🚀 派发新建子分叉到独立 Bot 聊窗',
+        ? '🚀 派发任务 / 派给会话'
+        : '🚀 派发新建子分叉到独立子聊窗',
     wrap,
     [btnCancel, btnSend]
   )
@@ -5719,43 +7189,53 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
 
   syncRefHeaderAndChips()
   syncRefTree()
-  updateNoticeAndBotGuard()
+  updateNoticeAndTargetGuard()
   void updatePreview()
 
-  const bots = await ensureBotsLoaded()
-  if (modalClosed) return
-  loadedBots = Array.isArray(bots) ? bots : []
-  botsLoadedFromServer = true
-  if (loadedBots.length > 0) {
-    if (isFollowUp) {
-      const matchedBot =
-        loadedBots.find((b) => b.name === fallbackBot) ||
-        (primaryNode?.botId ? loadedBots.find((b) => b.id === primaryNode.botId) : undefined)
-      botSelect.innerHTML = ''
-      const opt = document.createElement('option')
-      opt.value = matchedBot ? matchedBot.name : fallbackBot
-      opt.textContent = matchedBot
-        ? `${matchedBot.name}（原会话已锁定${matchedBot.paused ? ' · 已暂停' : ''}）`
-        : `${fallbackBot}（已不存在或已改名）`
-      opt.selected = true
-      botSelect.appendChild(opt)
-      botSelect.disabled = true
-    } else {
-      const preferredBot = loadedBots.some((b) => b.name === fallbackBot)
-        ? fallbackBot
-        : latestTree.rootBotName
-      botSelect.innerHTML = ''
-      for (const b of loadedBots) {
+  if (!isFollowUp && activeTargetKind === 'project') {
+    void loadDispatchProjectSessions(true)
+  }
+
+  // Only load Bot list when Bot target is applicable (skip knownBots completely on project follow-up!)
+  if (!isProjectFollowUp) {
+    const bots = await ensureBotsLoaded()
+    if (modalClosed) return
+    loadedBots = Array.isArray(bots) ? bots : []
+    botsLoadedFromServer = true
+    if (loadedBots.length > 0) {
+      if (isFollowUp) {
+        const matchedBot =
+          loadedBots.find((b) => b.name === fallbackBot) ||
+          (primaryNode?.botId ? loadedBots.find((b) => b.id === primaryNode.botId) : undefined)
+        botSelect.innerHTML = ''
         const opt = document.createElement('option')
-        opt.value = b.name
-        opt.textContent = b.name === latestTree.rootBotName ? `${b.name}（主线默认）` : b.name
-        if (b.name === preferredBot) opt.selected = true
+        opt.value = matchedBot ? matchedBot.name : fallbackBot
+        opt.textContent = matchedBot
+          ? `${matchedBot.name}（原会话已锁定${matchedBot.paused ? ' · 已暂停' : ''}）`
+          : `${fallbackBot}（已不存在或已改名）`
+        opt.selected = true
         botSelect.appendChild(opt)
+        botSelect.disabled = true
+      } else {
+        const preferredBot = loadedBots.some((b) => b.name === fallbackBot)
+          ? fallbackBot
+          : latestTree.rootBotName
+        botSelect.innerHTML = ''
+        for (const b of loadedBots) {
+          const opt = document.createElement('option')
+          opt.value = b.name
+          opt.textContent = b.name === latestTree.rootBotName ? `${b.name}（主线默认）` : b.name
+          if (b.name === preferredBot) opt.selected = true
+          botSelect.appendChild(opt)
+        }
       }
+      updateNoticeAndTargetGuard()
+      syncRefTree()
+      void updatePreview()
+    } else if (!isFollowUp) {
+      botSelect.innerHTML = `<option value="">未检测到本地 Bot（可切换项目会话）</option>`
+      updateNoticeAndTargetGuard()
     }
-    updateNoticeAndBotGuard()
-    syncRefTree()
-    void updatePreview()
   }
 }
 
@@ -5841,7 +7321,10 @@ function openRenameTreeModal(tree) {
 
 function openConfirmDeleteTreeModal(tree) {
   const msg = document.createElement('div')
-  msg.textContent = `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
+  msg.textContent =
+    getTreeRootSessionKindLocal(tree) === 'project'
+      ? `确定要删除脉络「${tree.title}」吗？原项目会话历史不会被删除。`
+      : `确定要删除脉络「${tree.title}」吗？原 Bot 聊窗历史不会被删除。`
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -6365,15 +7848,32 @@ function wireEvents() {
   }
 
   // Right Inspector Live Edits & Actions
+  dom.mergeRibbon.addEventListener('click', () => {
+    const tree = getActiveTree()
+    if (tree) void openMergeToTrunkModal(tree)
+  })
+  dom.btnOutlineMergeTrunk.addEventListener('click', () => {
+    const tree = getActiveTree()
+    if (tree) void openMergeToTrunkModal(tree)
+  })
   dom.btnInspJump.addEventListener('click', () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (tree && node) void handleOpenNodeChat(tree, node.id)
   })
+  dom.btnInspRebind.addEventListener('click', () => {
+    const tree = getActiveTree()
+    const node = getSelectedNode(tree)
+    if (tree && node) void openRebindProjectSessionModal(tree, node)
+  })
   dom.btnInspDispatch.addEventListener('click', () => {
     const tree = getActiveTree()
     const node = getSelectedNode(tree)
     if (tree && node) void openDispatchModal(tree, node.id)
+  })
+  dom.btnInspMergeTrunk.addEventListener('click', () => {
+    const tree = getActiveTree()
+    if (tree) void openMergeToTrunkModal(tree)
   })
 
   dom.inspTitle.addEventListener('input', () => {
@@ -6462,12 +7962,13 @@ function wireEvents() {
     closeDecisionMenu()
     await flushPendingNodePatch()
     try {
+      const isProjectNode = getNodeSessionKindLocal(node, tree) === 'project'
       const res = await apiRequest('/api/nodes/decide', {
         body: {
           treeId: tree.id,
           nodeId: node.id,
           conclusion: dom.inspConclusion.value,
-          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide)
+          closeChildChat: isProjectNode ? false : Boolean(state.prefs.closeChildChatOnDecide)
         }
       })
       applyServerState(res.state)
@@ -6515,12 +8016,13 @@ function wireEvents() {
     closeDecisionMenu()
     await flushPendingNodePatch()
     try {
+      const isProjectNode = getNodeSessionKindLocal(node, tree) === 'project'
       const res = await apiRequest('/api/nodes/reject', {
         body: {
           treeId: tree.id,
           nodeId: node.id,
           rejectReason: dom.inspRejectReason.value || '暂不采用',
-          closeChildChat: Boolean(state.prefs.closeChildChatOnDecide)
+          closeChildChat: isProjectNode ? false : Boolean(state.prefs.closeChildChatOnDecide)
         }
       })
       applyServerState(res.state)
