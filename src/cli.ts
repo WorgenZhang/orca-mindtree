@@ -8,6 +8,7 @@ import { sanitizeChatHistoryMessage } from './core/distill.ts'
 import {
   BRANCH_ROLE_ORDER,
   getRoleMeta,
+  isProjectEnvironment,
   isValidChatId,
   normalizeChatId,
   ROLE_META,
@@ -22,6 +23,8 @@ import {
   type ChatRuntimeState,
   type MindNode,
   type MindTree,
+  type ProjectEnvironment,
+  type ProjectSessionPage,
   type ProjectSessionInfo,
   type ProjectSessionSnapshot,
   type ProjectSessionSurface,
@@ -164,24 +167,25 @@ export interface OrcaCli {
   listBots(): Promise<BotInfo[]>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
   listChatRuntimeStates?(): Promise<Record<string, ChatRuntimeState>>
-  listWorktreeRuntimeSnapshot?(): Promise<{
+  listWorktreeRuntimeSnapshot?(environment?: ProjectEnvironment): Promise<{
     runtimeByChatId: Record<string, ChatRuntimeState>
     projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
   }>
-  listProjectSessions?(): Promise<ProjectSessionInfo[]>
-  inspectAgentSession?(sessionId: string): Promise<AgentSessionInspection>
+  listProjectSessions?(environment?: ProjectEnvironment): Promise<ProjectSessionInfo[]>
+  listProjectEnvironments?(): Promise<ProjectEnvironment[]>
+  inspectAgentSession?(sessionId: string, environment?: ProjectEnvironment): Promise<AgentSessionInspection>
   sendToProjectSession?(
     sessionId: string,
     subject: string,
     body: string,
-    options?: { terminalHandle?: string }
+    options?: { terminalHandle?: string; environment?: ProjectEnvironment }
   ): Promise<{ raw: unknown; recipient: string }>
   switchTerminal?(terminalHandle: string): Promise<{ navigated: boolean }>
   listAutomations?(): Promise<ChatAutomationInfo[]>
   listWaitingBotItems?(botName: string): Promise<WaitingBotItemInfo[]>
   readChatHistory?(
     chatId: string,
-    options?: { limit?: number; maxChars?: number }
+    options?: { limit?: number; maxChars?: number; environment?: ProjectEnvironment }
   ): Promise<ChatHistoryResult>
   openChat(botName: string, chatId: string, focus?: boolean): Promise<void>
   closeChat(botName: string, chatId: string): Promise<CloseChatResult>
@@ -1005,9 +1009,9 @@ export function parseWorktreeRow(row: Record<string, unknown>): ActiveWorktreeIn
  * Parses a single `orca worktree ps --json` response in one pass, producing:
  * - normalized `worktrees`
  * - `runtimeByChatId` (including cross-worktree active child worker tracking)
- * - `projectSnapshotsBySessionId` for all local, non-Bot-Home (`wt.botHome !== true`) workspaces
+ * - `projectSnapshotsBySessionId` for non-Bot-Home workspaces of the selected runtime
  */
-export function parseWorktreePsSnapshot(parsed: unknown): WorktreeRuntimeSnapshot {
+export function parseWorktreePsSnapshot(parsed: unknown, environment?: ProjectEnvironment): WorktreeRuntimeSnapshot {
   if (!parsed || typeof parsed !== 'object') {
     return { worktrees: [], runtimeByChatId: {}, projectSnapshotsBySessionId: {} }
   }
@@ -1033,6 +1037,7 @@ export function parseWorktreePsSnapshot(parsed: unknown): WorktreeRuntimeSnapsho
     if (!row || typeof row !== 'object') continue
     const wt = parseWorktreeRow(row)
     if (wt) worktrees.push(wt)
+    if (wt && !matchesProjectEnvironment(wt, environment)) continue
 
     const agents = Array.isArray(row.agents) ? row.agents : []
     for (const item of agents) {
@@ -1063,7 +1068,6 @@ export function parseWorktreePsSnapshot(parsed: unknown): WorktreeRuntimeSnapsho
       if (
         wt &&
         wt.botHome !== true &&
-        !wt.isPairedServer &&
         !wt.isArchived &&
         sessionId
       ) {
@@ -1162,16 +1166,29 @@ export function parseWorktreePsSnapshot(parsed: unknown): WorktreeRuntimeSnapsho
   return { worktrees, runtimeByChatId, projectSnapshotsBySessionId }
 }
 
+// A scoped response may label its rows as local or echo the pairing ID.
+function matchesProjectEnvironment(
+  row: { hostId?: string; environmentId?: string },
+  environment?: ProjectEnvironment
+): boolean {
+  if (!isPairedServerWorktree(row)) return true
+  if (!environment) return false
+  const { hostId, environmentId } = row
+  return (!environmentId || environmentId === 'local' || environmentId === environment.id) &&
+    (!hostId || hostId === 'local' || hostId.startsWith('ssh:') || hostId === `runtime:${environment.id}`)
+}
+
 /**
- * Merges `orca agent list --json` and `orca worktree ps --json` into deduplicated local
- * project sessions (`wt.botHome !== true` && `!isPairedServer`) covering both `chat` and `terminal`
+ * Merges `orca agent list --json` and `orca worktree ps --json` for one runtime,
+ * excluding Bot Home and archived workspaces, covering both `chat` and `terminal`
  * surfaces, annotating `isChildWorker = Boolean(parentPaneKey)` and sorted by `updatedAt` desc.
  */
 export function parseProjectSessions(
   agentListParsed: unknown,
-  worktreePsParsed: unknown
+  worktreePsParsed: unknown,
+  environment?: ProjectEnvironment
 ): ProjectSessionInfo[] {
-  const psSnap = parseWorktreePsSnapshot(worktreePsParsed)
+  const psSnap = parseWorktreePsSnapshot(worktreePsParsed, environment)
   const worktreeById = new Map<string, ActiveWorktreeInfo>()
   for (const wt of psSnap.worktrees) {
     worktreeById.set(wt.worktreeId, wt)
@@ -1238,7 +1255,7 @@ export function parseProjectSessions(
         : raw.environment && typeof raw.environment === 'object'
           ? pickNonEmptyString((raw.environment as Record<string, unknown>).id)
           : undefined
-    if (isPairedServerWorktree({ hostId, environmentId: envId })) continue
+    if (!matchesProjectEnvironment({ hostId, environmentId: envId }, environment)) continue
 
     const worktreeId = pickNonEmptyString(raw.worktreeId)
     const psAgent = psSnap.projectSnapshotsBySessionId[sessionId]
@@ -1246,7 +1263,7 @@ export function parseProjectSessions(
     const wt = resolvedWorktreeId ? worktreeById.get(resolvedWorktreeId) : undefined
 
     if (wt) {
-      if (wt.botHome === true || wt.isPairedServer || wt.isArchived) continue
+      if (wt.botHome === true || !matchesProjectEnvironment(wt, environment) || wt.isArchived) continue
     } else if (raw.botHome === true) {
       continue
     }
@@ -1332,7 +1349,8 @@ export function parseProjectSessions(
     })
   }
 
-  return Array.from(bySessionId.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+  const sessions = Array.from(bySessionId.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+  return environment ? sessions.map((session) => ({ ...session, environment })) : sessions
 }
 
 function parseSingleAgentPlace(raw: Record<string, unknown>): AgentSessionPlace {
@@ -1586,6 +1604,36 @@ export const CHAT_NOT_FOUND_REASON_RE =
 export const TRANSIENT_CLOSE_REFUSAL_RE =
   /\btry again\.?$|cannot tell yet whether it is working|changed while it was being closed|could not read its items|agent stopped, but orca could not close/i
 
+function environmentArgs(environment?: ProjectEnvironment, flag = '--environment'): string[] {
+  if (environment === undefined) return []
+  if (!isProjectEnvironment(environment)) throw new Error('配对设备信息无效，请重新选择设备')
+  return [flag, environment.id]
+}
+
+// Discover pairings locally. Only query a remote when the user selects it or “all”.
+export async function listProjectSessionPage(cli: OrcaCli, scope = 'local'): Promise<ProjectSessionPage> {
+  const unavailable: string[] = []
+  const environments = await cli.listProjectEnvironments?.().catch(() => {
+    unavailable.push('配对设备列表')
+    return []
+  }) ?? []
+  const targets: (ProjectEnvironment | undefined)[] = environments.filter(
+    (env) => scope === 'all' || scope === env.id
+  )
+  if (scope === 'local' || scope === 'all') targets.unshift(undefined)
+  if (!targets.length) unavailable.push('所选设备')
+  const groups = await Promise.all(targets.map(async (env) => {
+    try {
+      return await cli.listProjectSessions?.(env) ?? []
+    } catch {
+      unavailable.push(env?.name ?? '本机')
+      return []
+    }
+  }))
+  const sessions = groups.flat().sort((a, b) => b.updatedAt - a.updatedAt)
+  return { sessions, environments, unavailable }
+}
+
 export function createOrcaCli(options?: {
   binary?: string
   execFile?: ExecFileFn
@@ -1617,9 +1665,16 @@ export function createOrcaCli(options?: {
     opts?: { allowNonZeroOkJson?: boolean }
   ): Promise<unknown> {
     const env = buildAugmentedEnv()
+    // The desktop worker is the routing origin. Never inherit a parent shell's
+    // pairing selector, including for --on and the local-only host list.
+    delete env.ORCA_ENVIRONMENT
+    delete env.ORCA_PAIRING_CODE
     try {
       const { stdout, stderr } = await runExec(binary, args, {
-        timeout: timeoutMs,
+        // A sleeping peer should not block local rows for the full command timeout.
+        timeout: args.includes('--environment') &&
+          ((args[0] === 'agent' && args[1] === 'list') || (args[0] === 'worktree' && args[1] === 'ps'))
+          ? Math.min(timeoutMs, 8_000) : timeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
         env,
         windowsHide: true
@@ -1735,12 +1790,12 @@ export function createOrcaCli(options?: {
     return chats.sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }
 
-  async function listWorktreeRuntimeSnapshot(): Promise<{
+  async function listWorktreeRuntimeSnapshot(environment?: ProjectEnvironment): Promise<{
     runtimeByChatId: Record<string, ChatRuntimeState>
     projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
   }> {
-    const parsed = await callOrcaJson(['worktree', 'ps', '--json'])
-    const snap = parseWorktreePsSnapshot(parsed)
+    const parsed = await callOrcaJson(['worktree', 'ps', ...environmentArgs(environment), '--json'])
+    const snap = parseWorktreePsSnapshot(parsed, environment)
     return {
       runtimeByChatId: snap.runtimeByChatId,
       projectSnapshotsBySessionId: snap.projectSnapshotsBySessionId
@@ -1752,17 +1807,31 @@ export function createOrcaCli(options?: {
     return snap.runtimeByChatId
   }
 
-  async function listProjectSessions(): Promise<ProjectSessionInfo[]> {
+  async function listProjectEnvironments(): Promise<ProjectEnvironment[]> {
+    const data = await callOrcaJson(['host', 'list', '--json']) as {
+      result?: { hosts?: Array<{ kind: string; id: string; name: string }> }
+    }
+    const paired = new Map<string, ProjectEnvironment>()
+    for (const host of data.result?.hosts ?? []) {
+      if (host.kind === 'environment' && isProjectEnvironment(host)) {
+        paired.set(host.id, { id: host.id, name: host.name })
+      }
+    }
+    return [...paired.values()]
+  }
+
+  async function listProjectSessions(environment?: ProjectEnvironment): Promise<ProjectSessionInfo[]> {
+    const args = environmentArgs(environment)
     const [agentListParsed, worktreePsParsed] = await Promise.all([
-      callOrcaJson(['agent', 'list', '--json']),
-      callOrcaJson(['worktree', 'ps', '--json'])
+      callOrcaJson(['agent', 'list', ...args, '--json']),
+      callOrcaJson(['worktree', 'ps', ...args, '--json'])
     ])
-    return parseProjectSessions(agentListParsed, worktreePsParsed)
+    return parseProjectSessions(agentListParsed, worktreePsParsed, environment)
   }
 
   const AGENT_UNKNOWN_ERR_RE = /\bagent_unknown\b|\bno agent\b|\bunknown agent\b|\bnot found\b/i
 
-  async function inspectAgentSession(sessionId: string): Promise<AgentSessionInspection> {
+  async function inspectAgentSession(sessionId: string, environment?: ProjectEnvironment): Promise<AgentSessionInspection> {
     if (!isValidChatId(sessionId)) {
       return { found: false, sessionId: String(sessionId ?? '').trim(), places: [], activePlaces: [] }
     }
@@ -1772,6 +1841,7 @@ export function createOrcaCli(options?: {
         'agent',
         'show',
         `orca_session_id:${cleanId}`,
+        ...environmentArgs(environment),
         '--json'
       ])
       return parseAgentShowOutput(cleanId, parsed)
@@ -1788,7 +1858,7 @@ export function createOrcaCli(options?: {
     sessionId: string,
     subject: string,
     body: string,
-    opts?: { terminalHandle?: string }
+    opts?: { terminalHandle?: string; environment?: ProjectEnvironment }
   ): Promise<{ raw: unknown; recipient: string }> {
     if (!isValidChatId(sessionId)) {
       throw new Error(`无效的项目会话 ID（${sessionId}），无法投递消息。`)
@@ -1804,6 +1874,8 @@ export function createOrcaCli(options?: {
         'send',
         '--from',
         senderHandle,
+        // Mail is relayed by the local runtime. --environment would run on the peer.
+        ...environmentArgs(opts?.environment, '--on'),
         '--to',
         recipient,
         '--type',
@@ -1867,7 +1939,7 @@ export function createOrcaCli(options?: {
 
   async function readChatHistory(
     chatId: string,
-    opts?: { limit?: number; maxChars?: number }
+    opts?: { limit?: number; maxChars?: number; environment?: ProjectEnvironment }
   ): Promise<ChatHistoryResult> {
     if (!isValidChatId(chatId)) {
       throw new Error(`无效的聊窗 ID（${chatId}），无法读取对话历史。`)
@@ -1879,6 +1951,7 @@ export function createOrcaCli(options?: {
       'agent',
       'read',
       `orca_session_id:${cleanId}`,
+      ...environmentArgs(opts?.environment),
       '--limit',
       String(limit),
       '--json'
@@ -2402,6 +2475,7 @@ export function createOrcaCli(options?: {
     listChatRuntimeStates,
     listWorktreeRuntimeSnapshot,
     listProjectSessions,
+    listProjectEnvironments,
     inspectAgentSession,
     sendToProjectSession,
     switchTerminal,

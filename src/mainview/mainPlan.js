@@ -79,7 +79,8 @@ function isProjectRoot(tree) {
 }
 function projectRootLabel(tree) {
   const ref = tree.rootProjectSession || tree.nodes[tree.rootId]?.projectSession
-  return [ref?.repoName, ref?.workspaceName].filter(Boolean).join('/') || tree.rootChatTitle || tree.rootChatId || '项目会话'
+  const location = [ref?.repoName, ref?.workspaceName].filter(Boolean).join('/') || tree.rootChatTitle || tree.rootChatId || '项目会话'
+  return ref?.environment ? `${ref.environment.name} · ${location}` : location
 }
 function isProjectNode(node) {
   return node.sessionKind === 'project' || (!node.sessionKind && Boolean(node.projectSession?.worktreeId))

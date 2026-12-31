@@ -1,3 +1,4 @@
+import { createProjectPicker, sameSession } from './projectPicker.js'
 import { formatReplyPreviewInline, renderReplyPreviewHtml } from './replyPreview.js'
 import { getMainPlanDisplayConclusion, hasMainPlanContent, openMainPlanEditor, openMainExecutionModal } from './mainPlan.js'
 
@@ -100,7 +101,6 @@ const state = {
   decisionActionBusy: false,
   searchQuery: '',
   botsCache: [],
-  projectSessionsCache: [],
   pollingBusy: false,
   lastInteractionAt: Date.now()
 }
@@ -947,6 +947,11 @@ function getNodeSessionKindLocal(node, tree) {
 
 function formatProjectSessionLocationLocal(ref) {
   if (!ref) return ''
+  const location = formatWorkspaceLocationLocal(ref)
+  return ref.environment ? `${ref.environment.name} · ${location}` : location
+}
+
+function formatWorkspaceLocationLocal(ref) {
   const repo = typeof ref.repoName === 'string' ? ref.repoName.trim() : ''
   const ws = typeof ref.workspaceName === 'string' ? ref.workspaceName.trim() : ''
   if (repo && ws) return repo === ws ? repo : `${repo}/${ws}`
@@ -993,7 +998,10 @@ function getNodeTargetLabelLocal(node, tree, options = {}) {
       options.withAgent && ref && typeof ref.agentType === 'string' && ref.agentType.trim()
         ? `（${ref.agentType.trim()}）`
         : ''
-    const base = `${loc}${agent}`
+    const runtime = isRoot && ref?.environment && ref.runtimeState
+      ? `${formatProjectSessionStateBadgeLocal({ state: ref.runtimeState, sleeping: ref.runtimeState === 'sleeping' })} · `
+      : ''
+    const base = `${runtime}${loc}${agent}`
     return options.withIcon ? `💻 ${base}` : base
   }
   const botName = (
@@ -1004,6 +1012,16 @@ function getNodeTargetLabelLocal(node, tree, options = {}) {
   return options.withIcon ? `🤖 ${botName}` : botName
 }
 
+function projectKey(id, ref) {
+  const sid = normalizeDispatchChatId(id)
+  return ref?.environment ? `${ref.environment.id}:${sid}` : sid
+}
+
+function nodeProjectKey(tree, node) {
+  const ref = node.projectSession || (node.id === tree.rootId ? tree.rootProjectSession : undefined)
+  return projectKey(getDispatchNodeEffectiveChatId(tree, node), ref)
+}
+
 export function findOccupiedProjectSessionsInTree(tree, excludeNodeIds = []) {
   const occupied = new Map()
   if (!tree || !tree.nodes) return occupied
@@ -1012,7 +1030,7 @@ export function findOccupiedProjectSessionsInTree(tree, excludeNodeIds = []) {
     if (!node || excludeSet.has(node.id)) continue
     const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
     if (!isValidDispatchChatId(rawChatId)) continue
-    const cleanId = normalizeDispatchChatId(rawChatId)
+    const cleanId = nodeProjectKey(tree, node)
     if (!occupied.has(cleanId)) {
       occupied.set(cleanId, { nodeId: node.id, title: node.title || '未命名节点' })
     }
@@ -1304,7 +1322,7 @@ export function sanitizeDispatchReferenceNodeIds(tree, excludeNodeIds, reference
     if (!node) continue
     const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
     if (!isValidDispatchChatId(rawChatId)) continue
-    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    const cleanChatId = nodeProjectKey(tree, node)
     if (seenChatIds.has(cleanChatId)) continue
     seenChatIds.add(cleanChatId)
     out.push(id)
@@ -2320,11 +2338,12 @@ function getChattingNodes(tree) {
 
 function getSyncableNodes(tree) {
   return Object.values(tree.nodes).filter(
-    (n) =>
-      n.id !== tree.rootId &&
-      Boolean(n.chatId) &&
-      (getNodeSessionKindLocal(n, tree) === 'project' || Boolean(n.botName)) &&
-      (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
+    (n) => {
+      if (!n.chatId) return false
+      if (n.id === tree.rootId) return Boolean((n.projectSession || tree.rootProjectSession)?.environment)
+      return (getNodeSessionKindLocal(n, tree) === 'project' || Boolean(n.botName)) &&
+        (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
+    }
   )
 }
 
@@ -2336,7 +2355,7 @@ function getGlobalSyncDemand() {
     for (const node of getSyncableNodes(tree)) {
       if (node.status === 'chatting') hasChatting = true
       else if (node.status === 'queued') hasQueued = true
-      else if (node.status === 'waiting') hasWaiting = true
+      else if (node.status === 'waiting' || node.id === tree.rootId) hasWaiting = true
     }
   }
   return { hasChatting, hasQueued, hasWaiting, hasAny: hasChatting || hasQueued || hasWaiting }
@@ -2349,6 +2368,7 @@ function searchTreesLocal(trees, query) {
   const matchesProjRef = (ref) => {
     if (!ref) return false
     return (
+      (ref.environment?.name || '').toLowerCase().includes(q) ||
       (ref.repoName || '').toLowerCase().includes(q) ||
       (ref.workspaceName || '').toLowerCase().includes(q) ||
       (ref.agentType || '').toLowerCase().includes(q)
@@ -4816,16 +4836,10 @@ async function ensureBotsLoaded() {
   }
 }
 
-async function fetchProjectSessions(force = false) {
-  if (!force && state.projectSessionsCache.length > 0) return state.projectSessionsCache
-  try {
-    const res = await apiRequest('/api/project-sessions')
-    state.projectSessionsCache = Array.isArray(res.sessions) ? res.sessions : []
-    return state.projectSessionsCache
-  } catch (err) {
-    showToast(`获取项目会话列表失败：${err.message}`, true)
-    return []
-  }
+function projectPicker(input, onChange) {
+  return createProjectPicker(input,
+    (scope) => apiRequest('/api/project-sessions?scope=' + encodeURIComponent(scope)),
+    onChange, (message) => showToast(message, true))
 }
 
 function toProjectSessionRefLocal(session) {
@@ -4836,6 +4850,9 @@ function toProjectSessionRefLocal(session) {
     ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
     ...(session.agentType ? { agentType: session.agentType } : {}),
     surface: session.surface,
+    ...(session.environment ? {
+      environment: session.environment, runtimeState: session.sleeping ? 'sleeping' : session.state
+    } : {}),
     ...(session.hostId ? { hostId: session.hostId } : {}),
     ...(session.terminalHandle ? { terminalHandle: session.terminalHandle } : {})
   }
@@ -5132,8 +5149,10 @@ async function handleRefresh(silent = false) {
     if (demand.hasAny || !silent) {
       const res = await apiRequest('/api/refresh', { body: { all: true } })
       lastRefreshFinishedAt = Date.now()
-      dom.syncDot.classList.remove('is-offline')
-      dom.syncText.textContent = '已实时同步'
+      const unavailable = res.unavailableDevices ?? []
+      dom.syncDot.classList.toggle('is-offline', unavailable.length > 0)
+      dom.syncText.textContent = unavailable.length ? '部分设备未同步' : '已实时同步'
+      dom.syncText.title = unavailable.join('、')
       applyServerState(res.state)
       const waitingIds = Array.isArray(res.waitingNodeIds) ? res.waitingNodeIds : []
       const queuedIds = Array.isArray(res.queuedNodeIds) ? res.queuedNodeIds : []
@@ -5141,7 +5160,9 @@ async function handleRefresh(silent = false) {
       const autoClosedIds = Array.isArray(res.autoClosedNodeIds) ? res.autoClosedNodeIds : []
       const chattingIds = Array.isArray(res.chattingNodeIds) ? res.chattingNodeIds : []
       const changedIds = Array.isArray(res.changedNodeIds) ? res.changedNodeIds : []
-      if (waitingIds.length > 0) {
+      if (unavailable.length && !silent) {
+        showToast(`未能同步 ${unavailable.join('、')}，已保留上次状态`, true)
+      } else if (waitingIds.length > 0) {
         showToast(
           autoClosedIds.length > 0
             ? `🟡 ${waitingIds.length} 个分叉已回复完成，等你拍板（已自动收起 ${autoClosedIds.length} 个子聊窗）`
@@ -5358,7 +5379,7 @@ async function openNewTreeModal() {
 
   const projListEl = document.createElement('div')
   projListEl.className = 'mv-chat-list'
-  projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">切换到项目会话后自动扫描本地活跃会话…</div>`
+  projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">切换到项目会话后自动扫描活跃会话…</div>`
 
   projField.append(projSearchInput, projControls, projListEl)
   projectPane.appendChild(projField)
@@ -5412,7 +5433,7 @@ async function openNewTreeModal() {
     if (filtered.length === 0) {
       const msg =
         loadedProjectSessions.length === 0
-          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开至少一个会话）'
+          ? '当前未检测到项目会话（请先在 Orca 项目工作区打开至少一个会话）'
           : !showWorkers && workerCount > 0
             ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker，可勾选上方开关展开）`
             : '没有匹配筛选条件的项目会话'
@@ -5423,7 +5444,7 @@ async function openNewTreeModal() {
     for (const session of filtered.slice(0, 45)) {
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedProjectSession, session) ? ' is-selected' : ''}`
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
       const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(session)) || '项目工作区'
@@ -5458,16 +5479,15 @@ async function openNewTreeModal() {
     }
   }
 
-  const loadProjectSessions = async (force = false) => {
-    projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
-    loadedProjectSessions = await fetchProjectSessions(force)
+  const fetchSessions = projectPicker(projSearchInput, () => void loadProjectSessions())
+  const loadProjectSessions = async () => {
+    selectedProjectSession = null
+    loadedProjectSessions = []
+    projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描项目会话…</div>`
+    const sessions = await fetchSessions()
+    if (!sessions) return
+    loadedProjectSessions = sessions
     projectSessionsLoaded = true
-    if (
-      selectedProjectSession &&
-      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
-    ) {
-      selectedProjectSession = null
-    }
     renderProjectList()
   }
 
@@ -5481,7 +5501,7 @@ async function openNewTreeModal() {
     botPane.hidden = !isBot
     projectPane.hidden = isBot
     if (!isBot && !projectSessionsLoaded) {
-      void loadProjectSessions(true)
+      void loadProjectSessions()
     }
   }
 
@@ -5489,7 +5509,7 @@ async function openNewTreeModal() {
   tabProject.addEventListener('click', () => setActiveMode('project'))
   projSearchInput.addEventListener('input', () => renderProjectList())
   childWorkerChk.addEventListener('change', () => renderProjectList())
-  btnProjRefresh.addEventListener('click', () => void loadProjectSessions(true))
+  btnProjRefresh.addEventListener('click', () => void loadProjectSessions())
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -5665,7 +5685,7 @@ async function openRebindProjectSessionModal(tree, node) {
   const listEl = document.createElement('div')
   listEl.className = 'mv-chat-list'
   listEl.style.maxHeight = '260px'
-  listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
+  listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描项目会话…</div>`
 
   wrap.append(info, searchInput, controls, listEl)
 
@@ -5712,10 +5732,10 @@ async function openRebindProjectSessionModal(tree, node) {
     }
 
     for (const session of filtered.slice(0, 45)) {
-      const occupant = occupiedMap.get(normalizeDispatchChatId(session.sessionId))
+      const occupant = occupiedMap.get(projectKey(session.sessionId, session))
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedSession, session) ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
       opt.disabled = Boolean(occupant)
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
@@ -5754,13 +5774,15 @@ async function openRebindProjectSessionModal(tree, node) {
     }
   }
 
+  const fetchSessions = projectPicker(searchInput, () => void loadList())
   const loadList = async () => {
-    listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
-    loadedSessions = await fetchProjectSessions(true)
-    if (selectedSession && !loadedSessions.some((s) => s.sessionId === selectedSession.sessionId)) {
-      selectedSession = null
-      btnSave.disabled = true
-    }
+    selectedSession = null
+    loadedSessions = []
+    btnSave.disabled = true
+    listEl.textContent = '正在扫描项目会话…'
+    const sessions = await fetchSessions()
+    if (!sessions) return
+    loadedSessions = sessions
     renderList()
   }
 
@@ -6817,7 +6839,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     if (filtered.length === 0) {
       const msg =
         loadedProjectSessions.length === 0
-          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开会话）'
+          ? '当前未检测到项目会话（请先在 Orca 项目工作区打开会话）'
           : !showProjectChildWorkers && workerCount > 0
             ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker）`
             : '没有匹配筛选条件的项目会话'
@@ -6826,10 +6848,10 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     }
 
     for (const session of filtered.slice(0, 40)) {
-      const occupant = occupiedProjectSessions.get(normalizeDispatchChatId(session.sessionId))
+      const occupant = occupiedProjectSessions.get(projectKey(session.sessionId, session))
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedProjectSession, session) ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
       opt.disabled = Boolean(occupant)
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
@@ -6870,18 +6892,17 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     }
   }
 
-  const loadDispatchProjectSessions = async (force = false) => {
-    if (!projectPickerListEl) return
-    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在扫描本地项目会话…</div>`
-    loadedProjectSessions = await fetchProjectSessions(force)
-    if (modalClosed) return
+  let fetchSessions
+  const loadDispatchProjectSessions = async () => {
+    if (!projectPickerListEl || !fetchSessions) return
+    selectedProjectSession = null
+    loadedProjectSessions = []
+    updateNoticeAndTargetGuard()
+    projectPickerListEl.textContent = '正在扫描项目会话…'
+    const sessions = await fetchSessions()
+    if (modalClosed || !sessions) return
+    loadedProjectSessions = sessions
     projectSessionsLoaded = true
-    if (
-      selectedProjectSession &&
-      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
-    ) {
-      selectedProjectSession = null
-    }
     renderDispatchProjectList()
     updateNoticeAndTargetGuard()
   }
@@ -6919,14 +6940,15 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     pRefresh.type = 'button'
     pRefresh.className = 'mv-link-btn'
     pRefresh.textContent = '↻ 刷新'
-    pRefresh.addEventListener('click', () => void loadDispatchProjectSessions(true))
+    pRefresh.addEventListener('click', () => void loadDispatchProjectSessions())
     pControls.append(pChkWrap, pRefresh)
 
     projectPickerListEl = document.createElement('div')
     projectPickerListEl.className = 'mv-chat-list mv-dispatch-project-list'
-    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在加载本地项目会话…</div>`
+    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在加载项目会话…</div>`
 
     pField.append(pSearch, pControls, projectPickerListEl)
+    fetchSessions = projectPicker(pSearch, () => void loadDispatchProjectSessions())
     projectPane.appendChild(pField)
 
     const setDispatchTargetMode = (mode) => {
@@ -6938,7 +6960,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       botField.hidden = !isBot
       projectPane.hidden = isBot
       if (!isBot && !projectSessionsLoaded) {
-        void loadDispatchProjectSessions(true)
+        void loadDispatchProjectSessions()
       }
       updateNoticeAndTargetGuard()
       syncRefTree()
@@ -7113,11 +7135,11 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       return false
     }
 
-    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    const cleanChatId = nodeProjectKey(latestTree, refNode)
     const duplicateNodeId = selectedRefIds.find((id) => {
       const n = latestTree.nodes[id]
       const cid = getDispatchNodeEffectiveChatId(latestTree, n)
-      return isValidDispatchChatId(cid) && normalizeDispatchChatId(cid) === cleanChatId
+      return isValidDispatchChatId(cid) && nodeProjectKey(latestTree, n) === cleanChatId
     })
     if (duplicateNodeId) {
       if (!opts.silent) {
@@ -7411,7 +7433,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   void updatePreview()
 
   if (!isFollowUp && activeTargetKind === 'project') {
-    void loadDispatchProjectSessions(true)
+    void loadDispatchProjectSessions()
   }
 
   // Only load Bot list when Bot target is applicable (skip knownBots completely on project follow-up!)

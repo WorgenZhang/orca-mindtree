@@ -2292,6 +2292,42 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
     }
   })
 
+  test('配对设备选择与建树保留来源，错误的设备参数不能静默绑定本机', async () => {
+    const { backend } = createInMemoryBackend([])
+    const environment = { id: 'peer-a', name: '开发机' }
+    backend.listProjectSessionPage = async (scope) => {
+      assert.equal(scope, environment.id)
+      return { environments: [environment], sessions: [], unavailable: [] }
+    }
+    const server = await startMainViewServer(backend)
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${server.token}`,
+      Origin: server.baseUrl
+    }
+    try {
+      const asset = await fetch(`${server.baseUrl}/assets/projectPicker.js`, { headers })
+      assert.ok(asset.ok && (await asset.text()).includes('createProjectPicker'))
+      const page = await fetch(`${server.baseUrl}/api/project-sessions?scope=peer-a`, { headers })
+      assert.deepEqual((await page.json()).environments, [environment])
+      const create = (env: unknown) => fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST', headers,
+        body: JSON.stringify({
+          title: '远端主线', rootSessionKind: 'project', rootChatId: 'project-1',
+          rootProjectSession: { environment: env, worktreeId: 'wt-one' }
+        })
+      })
+      assert.equal((await create({ id: 'local', name: '错误设备' })).status, 400)
+      assert.equal((await create(environment)).status, 200)
+      const { trees } = await backend.loadState()
+      assert.equal(trees.length, 1)
+      assert.deepEqual(trees[0].rootProjectSession?.environment, environment)
+      assert.deepEqual(trees[0].nodes[trees[0].rootId].projectSession?.environment, environment)
+    } finally {
+      await server.close()
+    }
+  })
+
   test('Issue #4 HTTP 路由全覆盖：GET /api/project-sessions、项目根建树、重绑会话、项目节点定案严格跳过关窗、分层打开与合回主干 UI 入口', async () => {
     const closeCalls: Array<{ botName: string; chatId: string }> = []
     const openCalls: Array<{ botName: string; chatId: string; sessionKind?: string }> = []

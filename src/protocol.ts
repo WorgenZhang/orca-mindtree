@@ -5,7 +5,7 @@ import type {
   ExtractParentOptionsResult,
   MindTree,
   MindTreeSettings,
-  ProjectSessionInfo,
+  ProjectSessionPage,
   ProjectSessionRef,
   SessionKind,
   SplitCandidate,
@@ -77,7 +77,8 @@ declare module 'orca' {
       output: { bots: BotInfo[] }
     }
     'mindtree.listProjectSessions': {
-      output: { sessions: ProjectSessionInfo[] }
+      input: { scope: string }
+      output: ProjectSessionPage
     }
     'mindtree.listChats': {
       input: { botName: string; includeClosed?: boolean }
@@ -170,6 +171,7 @@ declare module 'orca' {
         queuedNodeIds?: string[]
         timedOutNodeIds?: string[]
         chattingNodeIds?: string[]
+        unavailableDevices?: string[]
         autoClosedNodeIds?: string[]
       }
     }
