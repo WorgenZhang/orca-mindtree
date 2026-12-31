@@ -1,3 +1,4 @@
+import { createProjectPicker, sameSession } from './mainview/projectPicker.js'
 import type { JsonValue } from 'orca/host'
 import { normalizeRevision } from './core/concurrency.ts'
 import { buildDemoTrees } from './core/sample.ts'
@@ -34,7 +35,6 @@ interface SidebarState {
   activeTreeId: string | null
   searchQuery: string
   botsCache: BotInfo[]
-  projectSessionsCache: ProjectSessionInfo[]
   mainViewConnected: number
   openingMainView: boolean
   activeConflict: SidebarConflictState | null
@@ -55,7 +55,6 @@ const state: SidebarState = {
   activeTreeId: null,
   searchQuery: '',
   botsCache: [],
-  projectSessionsCache: [],
   mainViewConnected: 0,
   openingMainView: false,
   activeConflict: null
@@ -318,18 +317,6 @@ async function ensureBotsLoaded(): Promise<BotInfo[]> {
   }
 }
 
-async function fetchProjectSessions(force = false): Promise<ProjectSessionInfo[]> {
-  if (!force && state.projectSessionsCache.length > 0) return state.projectSessionsCache
-  try {
-    const res = await orca.plugin.request('mindtree.listProjectSessions')
-    state.projectSessionsCache = Array.isArray(res.sessions) ? res.sessions : []
-    return state.projectSessionsCache
-  } catch (err) {
-    showToast(`获取项目会话列表失败：${err instanceof Error ? err.message : String(err)}`, true)
-    return []
-  }
-}
-
 function toProjectSessionRef(session: ProjectSessionInfo): ProjectSessionRef {
   return {
     worktreeId: session.worktreeId,
@@ -338,6 +325,9 @@ function toProjectSessionRef(session: ProjectSessionInfo): ProjectSessionRef {
     ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
     ...(session.agentType ? { agentType: session.agentType } : {}),
     surface: session.surface,
+    ...(session.environment ? {
+      environment: session.environment, runtimeState: session.sleeping ? 'sleeping' : session.state
+    } : {}),
     ...(session.hostId ? { hostId: session.hostId } : {}),
     ...(session.terminalHandle ? { terminalHandle: session.terminalHandle } : {})
   }
@@ -359,7 +349,7 @@ function getSidebarSyncDemand(): { hasChatting: boolean; hasQueued: boolean; has
     for (const node of getSyncableNodes(tree)) {
       if (node.status === 'chatting') hasChatting = true
       else if (node.status === 'queued') hasQueued = true
-      else if (node.status === 'waiting') hasWaiting = true
+      else if (node.status === 'waiting' || node.id === tree.rootId) hasWaiting = true
     }
   }
   return { hasChatting, hasQueued, hasWaiting }
@@ -776,7 +766,7 @@ async function openNewTreeModal(): Promise<void> {
     if (filtered.length === 0) {
       const hint =
         loadedProjectSessions.length === 0
-          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区中打开一个会话）'
+          ? '当前未检测到项目会话（请先在 Orca 项目工作区中打开一个会话）'
           : !showWorkers && workerCount > 0
             ? `没有匹配的非子 Worker 会话（已隐藏 ${workerCount} 个临时子 Worker，可勾选上方开关展开）`
             : '没有匹配筛选条件的项目会话'
@@ -787,7 +777,7 @@ async function openNewTreeModal(): Promise<void> {
     for (const session of filtered.slice(0, 40)) {
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mt-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}`
+      opt.className = `mt-chat-option${sameSession(selectedProjectSession, session) ? ' is-selected' : ''}`
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadge(session)
       const loc = formatProjectSessionLocation(toProjectSessionRef(session)) || '项目工作区'
@@ -822,16 +812,20 @@ async function openNewTreeModal(): Promise<void> {
     }
   }
 
-  const loadProjectSessions = async (force = false) => {
-    projListEl.innerHTML = `<div class="mt-muted-text" style="padding:8px;">正在扫描本地项目会话…</div>`
-    loadedProjectSessions = await fetchProjectSessions(force)
+  const fetchSessions = createProjectPicker(
+    projSearchInput,
+    (scope) => orca.plugin.request('mindtree.listProjectSessions', { scope }),
+    () => { void loadProjectSessions() },
+    (message) => showToast(message, true)
+  )
+  const loadProjectSessions = async () => {
+    selectedProjectSession = null
+    loadedProjectSessions = []
+    projListEl.innerHTML = `<div class="mt-muted-text" style="padding:8px;">正在扫描项目会话…</div>`
+    const sessions = await fetchSessions()
+    if (!sessions) return
+    loadedProjectSessions = sessions
     projectSessionsLoaded = true
-    if (
-      selectedProjectSession &&
-      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
-    ) {
-      selectedProjectSession = null
-    }
     renderProjectSessionList()
   }
 
@@ -845,7 +839,7 @@ async function openNewTreeModal(): Promise<void> {
     botPane.hidden = !isBot
     projectPane.hidden = isBot
     if (!isBot && !projectSessionsLoaded) {
-      void loadProjectSessions(true)
+      void loadProjectSessions()
     }
   }
 
@@ -853,7 +847,7 @@ async function openNewTreeModal(): Promise<void> {
   tabProject.addEventListener('click', () => setActiveMode('project'))
   projSearchInput.addEventListener('input', () => renderProjectSessionList())
   childWorkerChk.addEventListener('change', () => renderProjectSessionList())
-  btnProjRefresh.addEventListener('click', () => void loadProjectSessions(true))
+  btnProjRefresh.addEventListener('click', () => void loadProjectSessions())
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'

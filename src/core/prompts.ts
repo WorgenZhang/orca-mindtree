@@ -12,6 +12,10 @@ import {
   isValidChatId,
   normalizeChatId,
   normalizeNodeRole,
+  nodeEnvironment,
+  projectSessionKey,
+  referenceReadCommand,
+  type ProjectEnvironment,
   ROLE_META,
   type MergeDraftItem,
   type MindNode,
@@ -456,7 +460,7 @@ function getExpectedReplyGuidance(
 /**
  * Resolves valid, deduplicated reference sessions attached to a dispatch (Scheme T1):
  * - Drops missing nodes, the dispatched node itself, and nodes without a valid `chatId`
- * - Deduplicates by `normalizeChatId(chatId)` preserving caller selection order
+ * - Deduplicates by runtime and chat ID preserving caller selection order
  * - Caps at `MAX_DISPATCH_REFERENCE_SESSIONS` (8)
  */
 export function resolveDispatchReferenceNodes(
@@ -479,8 +483,9 @@ export function resolveDispatchReferenceNodes(
       refNode.chatId || (refNode.id === tree.rootId ? tree.rootChatId : undefined)
     if (!isValidChatId(rawChatId)) continue
     const cleanChatId = normalizeChatId(rawChatId)
-    if (seenChatIds.has(cleanChatId)) continue
-    seenChatIds.add(cleanChatId)
+    const key = projectSessionKey(cleanChatId, nodeEnvironment(refNode, tree))
+    if (seenChatIds.has(key)) continue
+    seenChatIds.add(key)
 
     const refAncestors = getAncestors(tree, refNode.id)
     const lineagePath = [...refAncestors.map((a) => a.title), refNode.title].join(' → ')
@@ -514,7 +519,7 @@ export function resolveDispatchReferenceNodes(
 
 function buildReferenceSessionsSection(
   refs: readonly DispatchReferenceSession[],
-  options?: { lastDispatchedAt?: number }
+  options?: { lastDispatchedAt?: number; recipient?: ProjectEnvironment }
 ): string {
   const lastDispatchedAt =
     typeof options?.lastDispatchedAt === 'number' && options.lastDispatchedAt > 0
@@ -548,7 +553,8 @@ function buildReferenceSessionsSection(
     }
     metaParts.push(`会话 ID：\`orca_session_id:${ref.chatId}\``)
     lines.push(`- **${ref.node.title}**（${metaParts.join('｜')}）`)
-    lines.push(`  - 读取命令：\`orca agent read orca_session_id:${ref.chatId} --limit 60 --json\``)
+    const command = referenceReadCommand(ref.chatId, ref.projectSession?.environment, options?.recipient)
+    lines.push(command.startsWith('orca ') ? `  - 读取命令：\`${command}\`` : `  - ${command}`)
   }
   return lines.join('\n')
 }
@@ -726,7 +732,9 @@ export function buildDispatchPayload(
 
   const referenceSessions = resolveDispatchReferenceNodes(tree, nodeId, referenceNodeIds)
   if (referenceSessions.length > 0) {
-    sections.push(buildReferenceSessionsSection(referenceSessions))
+    const recipient = typeof target === 'object' && target.kind === 'project'
+      ? target.projectSession?.environment : nodeEnvironment(node, tree)
+    sections.push(buildReferenceSessionsSection(referenceSessions, { recipient }))
   }
 
   sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus, isProjectTarget }))
@@ -802,6 +810,7 @@ export function buildFollowUpDispatchPayload(
   if (referenceSessions.length > 0) {
     sections.push(
       buildReferenceSessionsSection(referenceSessions, {
+        recipient: nodeEnvironment(node, tree),
         lastDispatchedAt: node.dispatchedAt
       })
     )

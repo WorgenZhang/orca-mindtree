@@ -60,7 +60,50 @@ export type SessionKind = 'bot' | 'project'
 
 export type ProjectSessionSurface = 'chat' | 'terminal'
 
+// An execution host (including SSH) belongs to one Orca runtime. Its hostId can
+// be 'local' even on a paired machine. Route by pairing ID, never by display name.
+export interface ProjectEnvironment {
+  id: string
+  name: string
+}
+
+export interface ProjectSessionPage {
+  sessions: ProjectSessionInfo[]
+  environments: ProjectEnvironment[]
+  unavailable: string[]
+}
+
+export function isProjectEnvironment(value: unknown): value is ProjectEnvironment {
+  const env = value as ProjectEnvironment | undefined
+  return typeof env?.id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(env.id) &&
+    env.id !== 'local' && env.id !== 'all' && typeof env.name === 'string' && !!env.name.trim()
+}
+
+export function projectSessionKey(id: string, environment?: ProjectEnvironment): string {
+  const sid = normalizeChatId(id)
+  return environment ? `${environment.id}:${sid}` : sid
+}
+
+// Pairing IDs are relative to the desktop running MindTree. Never give a
+// remote recipient a pointer that would resolve against the wrong runtime.
+export function referenceReadCommand(
+  chatId: string, source?: ProjectEnvironment, recipient?: ProjectEnvironment
+): string {
+  if (recipient && recipient.id !== source?.id) return '跨设备参考，请在来源设备查看该会话。'
+  if ((source && !isProjectEnvironment(source)) || !/^[a-zA-Z0-9_.-]+$/.test(chatId)) {
+    return '请在来源设备查看该会话。'
+  }
+  const flag = source && !recipient ? ` --environment ${source.id}` : ''
+  return `orca agent read orca_session_id:${chatId}${flag} --limit 60 --json`
+}
+
+export function nodeEnvironment(node: MindNode, tree: MindTree): ProjectEnvironment | undefined {
+  return (node.projectSession ?? (node.id === tree.rootId ? tree.rootProjectSession : undefined))?.environment
+}
+
 export interface ProjectSessionRef {
+  environment?: ProjectEnvironment
+  runtimeState?: string
   worktreeId: string
   worktreeSelector?: string
   repoName?: string
@@ -72,6 +115,7 @@ export interface ProjectSessionRef {
 }
 
 export interface ProjectSessionInfo {
+  environment?: ProjectEnvironment
   sessionId: string
   title: string
   state: string
@@ -620,6 +664,11 @@ export function isNodeBoundToSession(
  */
 export function formatProjectSessionLocation(ref?: ProjectSessionRef | null): string {
   if (!ref) return ''
+  const location = formatWorkspaceLocation(ref)
+  return ref.environment ? `${ref.environment.name} · ${location}` : location
+}
+
+function formatWorkspaceLocation(ref: ProjectSessionRef): string {
   const repo = ref.repoName?.trim() || ''
   const workspace = ref.workspaceName?.trim() || ''
   if (repo && workspace) {

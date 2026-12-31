@@ -7,6 +7,7 @@ import {
   formatWorktreeSelector,
   isPairedServerBrowserError,
   isValidChatId,
+  listProjectSessionPage,
   matchChatForNode,
   normalizeChatId,
   rankLocalFallbackWorktrees,
@@ -84,6 +85,8 @@ import {
   getNodeSessionKind,
   getNodeTargetLabel,
   getTreeRootSessionKind,
+  nodeEnvironment,
+  projectSessionKey,
   normalizeUserPrefs,
   type AgentSessionInspection,
   type BotChatInfo,
@@ -98,6 +101,7 @@ import {
   type MindTreeSettings,
   type NodeDistillMeta,
   type OptionExtractSourceType,
+  type ProjectEnvironment,
   type ProjectSessionInfo,
   type ProjectSessionRef,
   type ProjectSessionSnapshot,
@@ -180,14 +184,15 @@ function findTargetNodeRef(
 function findSessionOccupantNode(
   tree: MindTree,
   sessionId: string,
+  environment?: ProjectEnvironment,
   excludeNodeId?: string
 ): { nodeId: string; title: string } | null {
-  const needle = normalizeChatId(sessionId)
+  const needle = projectSessionKey(sessionId, environment)
   if (!needle) return null
   for (const node of Object.values(tree.nodes)) {
     if (!node || node.id === excludeNodeId) continue
     const rawId = node.chatId || (node.id === tree.rootId ? tree.rootChatId : undefined)
-    if (rawId && isValidChatId(rawId) && normalizeChatId(rawId) === needle) {
+    if (rawId && isValidChatId(rawId) && projectSessionKey(rawId, nodeEnvironment(node, tree)) === needle) {
       return { nodeId: node.id, title: node.title || '未命名节点' }
     }
   }
@@ -234,6 +239,7 @@ export interface RefreshChattingResult {
   timedOutNodeIds?: string[]
   chattingNodeIds: string[]
   distillQueuedNodeIds?: string[]
+  unavailableDevices?: string[]
   autoClosedNodeIds?: string[]
 }
 
@@ -380,7 +386,8 @@ export function registerWorkerHandlers(
 
   async function readHistorySilently(
     chatId: string | undefined,
-    nodeTitle: string
+    nodeTitle: string,
+    environment?: ProjectEnvironment
   ): Promise<{ messages?: ChatHistoryMessage[]; limited: boolean }> {
     if (!chatId || !isValidChatId(chatId) || !cli.readChatHistory) {
       return { limited: false }
@@ -388,6 +395,7 @@ export function registerWorkerHandlers(
     try {
       const history = await cli.readChatHistory(chatId, {
         limit: 100,
+        ...(environment ? { environment } : {}),
         maxChars: Number.POSITIVE_INFINITY
       })
       return { messages: history.messages, limited: history.limited }
@@ -419,7 +427,9 @@ export function registerWorkerHandlers(
     allowHeuristicFallback: boolean
     shouldAbort?: () => boolean
   }): Promise<AiDistillResult | null> {
-    const { messages, limited } = await readHistorySilently(params.chatId, params.nodeTitle)
+    const { messages, limited } = await readHistorySilently(
+      params.chatId, params.nodeTitle, nodeEnvironment(params.tree.nodes[params.nodeId], params.tree)
+    )
     if (disposed || params.shouldAbort?.()) {
       return null
     }
@@ -938,7 +948,7 @@ export function registerWorkerHandlers(
       for (const node of getSyncableNodes(tree)) {
         if (node.status === 'chatting') return bgChattingIntervalMs
         if (node.status === 'queued') hasQueued = true
-        if (node.status === 'waiting') hasWaiting = true
+        if (node.status === 'waiting' || node.id === tree.rootId) hasWaiting = true
       }
     }
     if (hasQueued) return bgQueuedIntervalMs
@@ -979,23 +989,24 @@ export function registerWorkerHandlers(
     bgSyncTimer.unref?.()
   }
 
-  async function safeListWorktreeRuntimeSnapshot(): Promise<{
+  async function safeListWorktreeRuntimeSnapshot(environment?: ProjectEnvironment): Promise<{
+    unavailable?: boolean
     runtimeByChatId: Record<string, ChatRuntimeState>
     projectSnapshotsBySessionId: Record<string, ProjectSessionSnapshot>
   }> {
     if (cli.listWorktreeRuntimeSnapshot) {
       try {
-        return await cli.listWorktreeRuntimeSnapshot()
+        return await cli.listWorktreeRuntimeSnapshot(environment)
       } catch (err) {
         if (!disposed) {
           orca.log(
             `读取 worktree 运行态失败，降级为仅依据聊窗快照判定：${err instanceof Error ? err.message : String(err)}`
           )
         }
-        return { runtimeByChatId: {}, projectSnapshotsBySessionId: {} }
+        return { runtimeByChatId: {}, projectSnapshotsBySessionId: {}, unavailable: true }
       }
     }
-    if (!cli.listChatRuntimeStates) {
+    if (environment || !cli.listChatRuntimeStates) {
       return { runtimeByChatId: {}, projectSnapshotsBySessionId: {} }
     }
     try {
@@ -1337,7 +1348,7 @@ export function registerWorkerHandlers(
     let inspection: AgentSessionInspection | null = null
     if (cli.inspectAgentSession) {
       try {
-        inspection = await cli.inspectAgentSession(cleanId)
+        inspection = await cli.inspectAgentSession(cleanId, storedProjectRef?.environment)
       } catch (err) {
         orca.log(
           `查询项目会话 ${cleanId} 位置失败，将使用缓存元数据尝试定位：${err instanceof Error ? err.message : String(err)}`
@@ -1361,6 +1372,16 @@ export function registerWorkerHandlers(
       storedProjectRef?.workspaceName ||
       resolvedWorktreeId ||
       '项目工作区'
+
+    // A paired terminal handle only belongs to its own runtime. Never focus a
+    // local tab or take over the other desktop on behalf of this window.
+    if (storedProjectRef?.environment) {
+      return {
+        chatId: cleanId, healed: false, mode: 'manual_guide' as OpenChatMode,
+        title: sessionTitle, workspaceName: locLabel,
+        message: `请在 Orca 侧栏选择「${storedProjectRef.environment.name}」，打开「${locLabel}」中的会话「${sessionTitle}」。`
+      }
+    }
 
     // Layer 1: Live terminal handle -> `orca terminal switch --terminal <handle> --json` + verify `focus.navigated`
     const liveTerminalHandle =
@@ -1580,7 +1601,7 @@ export function registerWorkerHandlers(
         throw new Error('找不到要重绑会话的节点。')
       }
 
-      const occupant = findSessionOccupantNode(tree, cleanSessionId, input.nodeId)
+      const occupant = findSessionOccupantNode(tree, cleanSessionId, input.projectSession.environment, input.nodeId)
       if (occupant) {
         throw new Error(
           `该项目会话已被节点「${occupant.title}」占用，请选择其他项目会话避免多分支回复串台。`
@@ -1717,12 +1738,14 @@ export function registerWorkerHandlers(
     if (!textToAnalyze && tree.rootChatId) {
       const rootKind = getTreeRootSessionKind(tree)
       if (rootKind === 'project') {
+        const environment = nodeEnvironment(tree.nodes[tree.rootId], tree)
         const cleanRootChatId = isValidChatId(tree.rootChatId)
           ? normalizeChatId(tree.rootChatId)
           : undefined
         if (cleanRootChatId && cli.readChatHistory) {
           try {
             const history = await cli.readChatHistory(cleanRootChatId, {
+              ...(environment ? { environment } : {}),
               limit: 20,
               maxChars: OPTION_EXTRACT_MESSAGE_MAX_CHARS
             })
@@ -1742,7 +1765,7 @@ export function registerWorkerHandlers(
           }
         }
         if (!textToAnalyze && cleanRootChatId) {
-          const psSnap = await safeListWorktreeRuntimeSnapshot()
+          const psSnap = await safeListWorktreeRuntimeSnapshot(environment)
           const liveSaid = psSnap.projectSnapshotsBySessionId[cleanRootChatId]?.lastSaid?.trim()
           if (liveSaid) {
             textToAnalyze = liveSaid
@@ -1868,6 +1891,7 @@ export function registerWorkerHandlers(
       if (effectiveChatId && cli.readChatHistory) {
         try {
           const history = await cli.readChatHistory(effectiveChatId, {
+            environment: nodeEnvironment(parent, tree),
             limit: 20,
             maxChars: OPTION_EXTRACT_MESSAGE_MAX_CHARS
           })
@@ -1893,7 +1917,7 @@ export function registerWorkerHandlers(
       // Priority 2: Live snapshot (`worktree ps` for project sessions, `listChats` for Bot chats)
       if (!sourceText && effectiveChatId && getNodeSessionKind(parent, tree) === 'project') {
         try {
-          const psSnap = await safeListWorktreeRuntimeSnapshot()
+          const psSnap = await safeListWorktreeRuntimeSnapshot(nodeEnvironment(parent, tree))
           const projSnap = psSnap.projectSnapshotsBySessionId[effectiveChatId]
           if (projSnap?.lastSaid?.trim()) {
             const cleaned = cleanAssistantMessageForDistill(projSnap.lastSaid)
@@ -2171,7 +2195,8 @@ export function registerWorkerHandlers(
         }
         if (
           explicitTarget?.kind === 'project' &&
-          normalizeChatId(explicitTarget.sessionId) !== boundSessionId
+          projectSessionKey(explicitTarget.sessionId, explicitTarget.projectSession.environment) !==
+            projectSessionKey(boundSessionId, nodeEnvironment(node, baseTree))
         ) {
           resultByNodeId.set(nodeId, {
             nodeId,
@@ -2187,7 +2212,7 @@ export function registerWorkerHandlers(
         const projectRef: ProjectSessionRef = node.projectSession ?? {
           worktreeId: 'unknown'
         }
-        addEntry(`session:${boundSessionId}`, {
+        addEntry(`session:${projectSessionKey(boundSessionId, projectRef.environment)}`, {
           kind: 'project',
           nodeId,
           sessionId: boundSessionId,
@@ -2277,7 +2302,7 @@ export function registerWorkerHandlers(
           continue
         }
         const cleanSessionId = normalizeChatId(explicitTarget.sessionId)
-        const occupant = findSessionOccupantNode(baseTree, cleanSessionId, nodeId)
+        const occupant = findSessionOccupantNode(baseTree, cleanSessionId, explicitTarget.projectSession.environment, nodeId)
         if (occupant) {
           resultByNodeId.set(nodeId, {
             nodeId,
@@ -2289,7 +2314,7 @@ export function registerWorkerHandlers(
           })
           continue
         }
-        addEntry(`session:${cleanSessionId}`, {
+        addEntry(`session:${projectSessionKey(cleanSessionId, explicitTarget.projectSession.environment)}`, {
           kind: 'project',
           nodeId,
           sessionId: cleanSessionId,
@@ -2340,7 +2365,7 @@ export function registerWorkerHandlers(
 
                 let inspection: AgentSessionInspection | null = null
                 if (cli.inspectAgentSession) {
-                  inspection = await cli.inspectAgentSession(sessionId)
+                  inspection = await cli.inspectAgentSession(sessionId, entry.projectSession.environment)
                   if (!inspection.found || inspection.activePlaces.length === 0) {
                     const reason = isFollowUp
                       ? inspection.sleeping
@@ -2395,7 +2420,7 @@ export function registerWorkerHandlers(
                       })
                     : '') || ''
                 if (!baselineVersion) {
-                  const psSnap = await safeListWorktreeRuntimeSnapshot()
+                  const psSnap = await safeListWorktreeRuntimeSnapshot(entry.projectSession.environment)
                   const liveProjSnap = psSnap.projectSnapshotsBySessionId[sessionId]
                   if (liveProjSnap) {
                     baselineVersion = computeChatSourceVersion({
@@ -2433,6 +2458,7 @@ export function registerWorkerHandlers(
                     )
 
                 await cli.sendToProjectSession(sessionId, payload.subject, payload.body, {
+                  ...(mergedProjectSession.environment ? { environment: mergedProjectSession.environment } : {}),
                   terminalHandle: liveTerminalHandle
                 })
 
@@ -2767,6 +2793,7 @@ export function registerWorkerHandlers(
     }
 
     const botNameSet = new Set<string>()
+    const environments = new Map<string, ProjectEnvironment>()
     const indicesWithWork: number[] = []
     for (const idx of targetIndices) {
       const tree = state.trees[idx]
@@ -2774,6 +2801,8 @@ export function registerWorkerHandlers(
       if (syncable.length === 0) continue
       indicesWithWork.push(idx)
       for (const n of syncable) {
+        const env = nodeEnvironment(n, tree)
+        if (env) environments.set(env.id, env)
         if (getNodeSessionKind(n, tree) === 'bot' && n.botName) {
           botNameSet.add(n.botName)
         }
@@ -2794,9 +2823,12 @@ export function registerWorkerHandlers(
     const chatsByBot: Record<string, BotChatInfo[]> = {}
     const waitingItemsByBot: Record<string, WaitingBotItemInfo[]> = {}
     const uniqueBots = Array.from(botNameSet)
-    const [worktreeSnap, automations] = await Promise.all([
+    const [worktreeSnap, automations, paired] = await Promise.all([
       safeListWorktreeRuntimeSnapshot(),
       uniqueBots.length > 0 ? safeListAutomations() : Promise.resolve([] as ChatAutomationInfo[]),
+      Promise.all([...environments.values()].map(async (environment) => ({
+        environment, snapshot: await safeListWorktreeRuntimeSnapshot(environment)
+      }))),
       ...uniqueBots.map(async (botName) => {
         try {
           chatsByBot[botName] = await cli.listChats(botName, true)
@@ -2817,14 +2849,26 @@ export function registerWorkerHandlers(
       return { trees: state.trees, changedNodeIds: [], waitingNodeIds: [], chattingNodeIds: [] }
     }
 
-    const runtimeMap = worktreeSnap.runtimeByChatId
+    const runtimeMap = { ...worktreeSnap.runtimeByChatId }
     const effectiveProjectSnapshots: Record<string, ProjectSessionSnapshot> = {
       ...worktreeSnap.projectSnapshotsBySessionId
     }
 
+    // One ps per bound pairing, independent of the number of trees/nodes.
+    const unavailable = new Set<string>()
+    for (const { environment, snapshot } of paired) {
+      if (snapshot.unavailable) unavailable.add(environment.id)
+      for (const [id, snap] of Object.entries(snapshot.projectSnapshotsBySessionId)) {
+        effectiveProjectSnapshots[projectSessionKey(id, environment)] = snap
+      }
+      for (const [id, runtime] of Object.entries(snapshot.runtimeByChatId)) {
+        runtimeMap[projectSessionKey(id, environment)] = runtime
+      }
+    }
+
     // On-demand single fallback (`agent show` + `agent read --limit 5`) ONLY for `chatting`
     // project nodes that disappeared from `worktree ps`, preventing infinite spinner & N+1 polling.
-    const disappearedSessionIds = new Set<string>()
+    const disappearedSessionIds = new Map<string, { sid: string; environment?: ProjectEnvironment }>()
     for (const idx of indicesWithWork) {
       const tree = state.trees[idx]
       for (const n of Object.values(tree.nodes)) {
@@ -2836,8 +2880,11 @@ export function registerWorkerHandlers(
           isValidChatId(n.chatId)
         ) {
           const cleanId = normalizeChatId(n.chatId)
-          if (!effectiveProjectSnapshots[cleanId]) {
-            disappearedSessionIds.add(cleanId)
+          const environment = nodeEnvironment(n, tree)
+          if (environment && unavailable.has(environment.id)) continue
+          const key = projectSessionKey(cleanId, environment)
+          if (!effectiveProjectSnapshots[key]) {
+            disappearedSessionIds.set(key, { sid: cleanId, environment })
           }
         }
       }
@@ -2854,7 +2901,7 @@ export function registerWorkerHandlers(
 
     if (disappearedSessionIds.size > 0) {
       await Promise.all(
-        Array.from(disappearedSessionIds).map(async (sid) => {
+        Array.from(disappearedSessionIds).map(async ([key, { sid, environment }]) => {
           let inspection: AgentSessionInspection | null = null
           let inspectionFailed = false
           let latestAssistantText: string | undefined
@@ -2863,7 +2910,7 @@ export function registerWorkerHandlers(
           await Promise.all([
             cli.inspectAgentSession
               ? cli
-                  .inspectAgentSession(sid)
+                  .inspectAgentSession(sid, environment)
                   .then((res) => {
                     inspection = res
                   })
@@ -2878,7 +2925,7 @@ export function registerWorkerHandlers(
               : Promise.resolve(),
             cli.readChatHistory
               ? cli
-                  .readChatHistory(sid, { limit: 5 })
+                  .readChatHistory(sid, { limit: 5, ...(environment ? { environment } : {}) })
                   .then((hist) => {
                     historyState = hist.state
                     for (let i = hist.messages.length - 1; i >= 0; i -= 1) {
@@ -2895,7 +2942,7 @@ export function registerWorkerHandlers(
 
           const inspected = inspection as AgentSessionInspection | null
           if (inspected && inspected.found && inspected.activePlaces.length > 0) {
-            effectiveProjectSnapshots[sid] = {
+            effectiveProjectSnapshots[key] = {
               sessionId: sid,
               state: inspected.state || historyState || 'done',
               surface: inspected.kind,
@@ -2921,7 +2968,7 @@ export function registerWorkerHandlers(
               : inspected.found
                 ? '项目会话窗口已关闭（无活跃窗口），如需继续对话请点击「重绑会话」'
                 : '项目会话已失联（可能已关闭或执行了 /clear），如需继续对话请点击「重绑会话」'
-            disappearedOutcomes.set(sid, {
+            disappearedOutcomes.set(key, {
               disconnectedReason,
               latestAssistantText: inspected.lastSaid || latestAssistantText,
               historyState: historyState || inspected.state,
@@ -2933,7 +2980,7 @@ export function registerWorkerHandlers(
 
           // Fallback when `inspectAgentSession` is unavailable (e.g. minimal mock) but `readChatHistory` returned a terminal state
           if (!inspectionFailed && !cli.inspectAgentSession && latestAssistantText) {
-            disappearedOutcomes.set(sid, {
+            disappearedOutcomes.set(key, {
               disconnectedReason: '项目会话已不在活跃工作区列表中，已读取最新回复；如需继续请重绑会话',
               latestAssistantText,
               historyState
@@ -3031,7 +3078,7 @@ export function registerWorkerHandlers(
               continue
             }
             const cleanId = normalizeChatId(node.chatId)
-            const outcome = disappearedOutcomes.get(cleanId)
+            const outcome = disappearedOutcomes.get(projectSessionKey(cleanId, nodeEnvironment(node, stagedTree)))
             if (!outcome) continue
 
             const incomingSaid = outcome.latestAssistantText?.trim() ?? ''
@@ -3260,6 +3307,9 @@ export function registerWorkerHandlers(
     return toCleanJson({
       ...(resolvedTree ? { tree: resolvedTree } : {}),
       trees: finalTrees,
+      ...(unavailable.size
+        ? { unavailableDevices: paired.filter(({ snapshot }) => snapshot.unavailable).map(({ environment }) => environment.name) }
+        : {}),
       changedNodeIds: allChanged,
       waitingNodeIds: allWaiting,
       ...(allQueued.length > 0 ? { queuedNodeIds: allQueued } : {}),
@@ -3313,7 +3363,8 @@ export function registerWorkerHandlers(
 
     if (nodeKind === 'project' && effectiveChatId) {
       try {
-        const psSnap = await safeListWorktreeRuntimeSnapshot()
+        const environment = nodeEnvironment(node, tree)
+        const psSnap = await safeListWorktreeRuntimeSnapshot(environment)
         const snap = psSnap.projectSnapshotsBySessionId[effectiveChatId]
         if (snap) {
           const computedVer = computeChatSourceVersion({
@@ -3325,7 +3376,7 @@ export function registerWorkerHandlers(
             lastSaid = snap.lastSaid.trim()
           }
           const now = nowFn()
-          const snapChatId = effectiveChatId
+          const snapChatId = projectSessionKey(effectiveChatId, environment)
           const updatedWorking = await writeQueue.run(async () => {
             const latestSettings = await readSettings(orca)
             const latestState = await loadStoredState(orca, latestSettings)
@@ -3336,7 +3387,7 @@ export function registerWorkerHandlers(
               liveTree,
               {},
               now,
-              psSnap.runtimeByChatId,
+              environment ? undefined : psSnap.runtimeByChatId,
               undefined,
               { [snapChatId]: snap }
             )
@@ -3513,7 +3564,7 @@ export function registerWorkerHandlers(
 
       let inspection: AgentSessionInspection | null = null
       if (cli.inspectAgentSession) {
-        inspection = await cli.inspectAgentSession(cleanSessionId)
+        inspection = await cli.inspectAgentSession(cleanSessionId, rootRef?.environment)
         if (!inspection.found || inspection.activePlaces.length === 0) {
           const reason = inspection.sleeping
             ? `主线项目会话「${targetLabel}」已休眠（工作区已关闭），无法合回主干；请重新打开工作区或在主线节点点击「重绑会话」后再合回。`
@@ -3539,8 +3590,9 @@ export function registerWorkerHandlers(
       const liveTerminalHandle =
         inspection !== null ? inspection.terminalHandle : rootRef?.terminalHandle
 
-      await enqueueForTarget(`session:${cleanSessionId}`, () =>
+      await enqueueForTarget(`session:${projectSessionKey(cleanSessionId, rootRef?.environment)}`, () =>
         cli.sendToProjectSession!(cleanSessionId, subject, cleanSummary, {
+          ...(rootRef?.environment ? { environment: rootRef.environment } : {}),
           terminalHandle: liveTerminalHandle
         })
       )
@@ -3798,7 +3850,7 @@ export function registerWorkerHandlers(
     const selectedNodeChatIds = new Set<string>()
 
     const registerChatItem = (rawChatId: string, item: PlanBranchSourceItem, ref: PlanChatReference) => {
-      const cleanId = normalizeChatId(rawChatId)
+      const cleanId = projectSessionKey(rawChatId, ref.environment)
       chatReadRefs.push(ref)
       const list = chatItemsById.get(cleanId) ?? []
       list.push(item)
@@ -3829,15 +3881,15 @@ export function registerWorkerHandlers(
       }
       branchSources.push(item)
       if (wantsChat && rawChatId) {
-        const cleanId = normalizeChatId(rawChatId)
-        selectedNodeChatIds.add(cleanId)
-        registerChatItem(rawChatId, item, { chatId: rawChatId, botName: node.botName, title: node.title })
+        const environment = nodeEnvironment(node, tree)
+        selectedNodeChatIds.add(projectSessionKey(rawChatId, environment))
+        registerChatItem(rawChatId, item, { chatId: rawChatId, environment, botName: node.botName, title: node.title })
       }
     }
 
     const validatedExternal = normalizePlanChatReferences(input.externalChats)
     for (const ref of validatedExternal.chats) {
-      if (selectedNodeChatIds.has(ref.chatId)) continue
+      if (selectedNodeChatIds.has(projectSessionKey(ref.chatId, ref.environment))) continue
       const title = (ref.title?.trim() || ref.chatId).replace(/[\r\n]/g, ' ').slice(0, 120)
       const item: PlanBranchSourceItem = {
         sourceKey: `chat:${ref.chatId}`,
@@ -3860,7 +3912,7 @@ export function registerWorkerHandlers(
       warnings.push(`会话读取上限为 ${MAX_MAIN_PLAN_SESSIONS} 个，已跳过 ${omittedChats} 个额外会话的聊天记录。`)
     }
 
-    const allowedChatIds = new Set(normalizedChats.chats.map((ref) => ref.chatId))
+    const allowedChatIds = new Set(normalizedChats.chats.map((ref) => projectSessionKey(ref.chatId, ref.environment)))
     for (const [chatId, items] of chatItemsById.entries()) {
       if (!allowedChatIds.has(chatId)) {
         for (const item of items) {
@@ -3888,12 +3940,14 @@ export function registerWorkerHandlers(
         break
       }
       try {
-        const history = await cli.readChatHistory(ref.chatId, { limit: 60, maxChars: MAIN_PLAN_CHAT_CHARS })
+        const history = await cli.readChatHistory(ref.chatId, {
+          limit: 60, maxChars: MAIN_PLAN_CHAT_CHARS, ...(ref.environment ? { environment: ref.environment } : {})
+        })
         const messages = filterDistillMessages(history.messages, MAIN_PLAN_CHAT_CHARS)
         const rawText = messages.map((message) => `${message.role}: ${message.text}`).join('\n')
         const text = rawText.slice(-budget)
         historyChars += text.length
-        for (const item of chatItemsById.get(ref.chatId) ?? []) {
+        for (const item of chatItemsById.get(projectSessionKey(ref.chatId, ref.environment)) ?? []) {
           if (text.trim()) item.chatExcerpt = text
         }
         if (rawText.length > budget && fairPerChatBudget < MAIN_PLAN_CHAT_CHARS && !emittedFairBudgetWarning) {
@@ -3907,7 +3961,7 @@ export function registerWorkerHandlers(
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
         warnings.push(`读取「${ref.title || ref.chatId}」失败：${errMsg}`)
-        for (const item of chatItemsById.get(ref.chatId) ?? []) {
+        for (const item of chatItemsById.get(projectSessionKey(ref.chatId, ref.environment)) ?? []) {
           item.readError = errMsg
         }
       }
@@ -3997,13 +4051,17 @@ export function registerWorkerHandlers(
       if (payload.sessionKind === 'project') {
         if (!chatId || !cli.sendToProjectSession) throw new MainPlanInputError('当前环境无法发回该主线项目会话，请确认绑定与官方接口可用。')
         const rootRef = tree.rootProjectSession ?? tree.nodes[tree.rootId]?.projectSession
-        const inspection = cli.inspectAgentSession ? await cli.inspectAgentSession(chatId) : null
+        const inspection = cli.inspectAgentSession ? await cli.inspectAgentSession(chatId, rootRef?.environment) : null
         if (inspection && (!inspection.found || !inspection.activePlaces.length)) {
           throw new MainPlanInputError(`主线项目会话「${payload.targetLabel}」${inspection.sleeping ? '已休眠' : '已失联或关闭'}，请重新打开工作区或重绑会话；不会新建 Bot 聊窗。`)
         }
         const terminalHandle = inspection !== null ? inspection.terminalHandle : rootRef?.terminalHandle
         const sessionId = chatId
-        await enqueueForTarget(`session:${sessionId}`, () => cli.sendToProjectSession!(sessionId, payload.subject, payload.body, { terminalHandle }))
+        await enqueueForTarget(`session:${projectSessionKey(sessionId, rootRef?.environment)}`, () =>
+          cli.sendToProjectSession!(sessionId, payload.subject, payload.body, {
+            terminalHandle, ...(rootRef?.environment ? { environment: rootRef.environment } : {})
+          })
+        )
         chatTitle = inspection?.title || chatTitle
       } else if (chatId) await cli.sendToExistingChat(payload.botName, chatId, payload.subject, payload.body)
       else {
@@ -4080,6 +4138,7 @@ export function registerWorkerHandlers(
       ),
     listBots: () => cli.listBots(),
     listProjectSessions,
+    listProjectSessionPage: (scope) => listProjectSessionPage(cli, scope),
     listChats: (botName, includeClosed) => cli.listChats(botName, includeClosed ?? true),
     openChat: (botName, chatId, focus, context) =>
       openChatWithHeal(botName, chatId, focus ?? true, context),
@@ -4595,10 +4654,9 @@ export function registerWorkerHandlers(
       const bots = await cli.listBots()
       return toCleanJson({ bots })
     }),
-    orca.panels.handle('mindtree.listProjectSessions', async () => {
-      const sessions = await listProjectSessions()
-      return toCleanJson({ sessions })
-    }),
+    orca.panels.handle('mindtree.listProjectSessions', async (input) =>
+      toCleanJson(await listProjectSessionPage(cli, input?.scope))
+    ),
     orca.panels.handle('mindtree.listChats', async ({ botName, includeClosed }) => {
       const chats = await cli.listChats(botName, includeClosed ?? true)
       return toCleanJson({ botName, chats })

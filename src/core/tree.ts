@@ -5,6 +5,8 @@ import {
   normalizeBranchRole,
   normalizeChatId,
   normalizeNodeRole,
+  nodeEnvironment,
+  projectSessionKey,
   type BotChatInfo,
   type BotItemLinkInfo,
   type BranchNodeRole,
@@ -1375,6 +1377,7 @@ function mergeProjectSessionSnapshotRef(
     ...(snap.workspaceName ? { workspaceName: snap.workspaceName } : {}),
     ...(snap.agentType ? { agentType: snap.agentType } : {}),
     ...(snap.surface ? { surface: snap.surface } : {}),
+    ...(existing?.environment && snap.state ? { runtimeState: snap.sleeping ? 'sleeping' : snap.state } : {}),
     ...(snap.hostId ? { hostId: snap.hostId } : {}),
     ...(snap.terminalHandle ? { terminalHandle: snap.terminalHandle } : {})
   }
@@ -1386,6 +1389,7 @@ function mergeProjectSessionSnapshotRef(
     existing.workspaceName !== next.workspaceName ||
     existing.agentType !== next.agentType ||
     existing.surface !== next.surface ||
+    existing.runtimeState !== next.runtimeState ||
     existing.hostId !== next.hostId ||
     existing.terminalHandle !== next.terminalHandle
   return { ref: next, changed }
@@ -1414,9 +1418,10 @@ export function applyChatStatusRefresh(
 
     // Project session branch: driven by single `orca worktree ps` snapshot, skipping Bot-specific queue signals
     if (getNodeSessionKind(node, tree) === 'project') {
-      const snap =
-        projectSnapshotsBySessionId?.[cleanNodeChatId] ??
-        projectSnapshotsBySessionId?.[node.chatId]
+      const environment = nodeEnvironment(node, tree)
+      const key = projectSessionKey(cleanNodeChatId, environment)
+      const snap = projectSnapshotsBySessionId?.[key] ??
+        (environment ? undefined : projectSnapshotsBySessionId?.[node.chatId])
       if (!snap) continue
 
       const incomingSaid = snap.lastSaid?.trim() ?? ''
@@ -1429,7 +1434,7 @@ export function applyChatStatusRefresh(
         (node.status === 'chatting' || node.status === 'queued' || node.status === 'waiting')
 
       const rawState = (snap.state ?? '').trim().toLowerCase()
-      const runtime = runtimeByChatId?.[cleanNodeChatId]
+      const runtime = runtimeByChatId?.[key]
       const isWorking = ACTIVE_PROJECT_STATES.has(rawState)
       const hasActiveChild = Boolean(snap.hasActiveChildWorker || runtime?.hasActiveChildWorker)
       const isBusy = isWorking || hasActiveChild
@@ -1891,6 +1896,7 @@ export function searchTrees(trees: readonly MindTree[], query: string): TreeSear
     const matchesProjectRef = (ref?: ProjectSessionRef): boolean => {
       if (!ref) return false
       return (
+        (ref.environment?.name ?? '').toLowerCase().includes(q) ||
         (ref.repoName ?? '').toLowerCase().includes(q) ||
         (ref.workspaceName ?? '').toLowerCase().includes(q) ||
         (ref.agentType ?? '').toLowerCase().includes(q)
@@ -1983,10 +1989,11 @@ export function getChattingNodes(tree: MindTree): MindNode[] {
 
 export function getSyncableNodes(tree: MindTree): MindNode[] {
   return Object.values(tree.nodes).filter(
-    (n) =>
-      n.id !== tree.rootId &&
-      Boolean(n.chatId) &&
-      (getNodeSessionKind(n, tree) === 'project' || Boolean(n.botName)) &&
-      (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
+    (n) => {
+      if (!n.chatId) return false
+      if (n.id === tree.rootId) return Boolean(nodeEnvironment(n, tree))
+      return (getNodeSessionKind(n, tree) === 'project' || Boolean(n.botName)) &&
+        (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
+    }
   )
 }
