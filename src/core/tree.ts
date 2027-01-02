@@ -2009,13 +2009,19 @@ export function getSyncableNodes(tree: MindTree, options?: GetSyncableNodesOptio
       (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
   const root = tree.nodes[tree.rootId]
-  const hasBoundRemoteRoot = Boolean(
+  const rootEnv =
+    root && (root.chatId || tree.rootChatId) && getNodeSessionKind(root, tree) === 'project'
+      ? nodeEnvironment(root, tree)
+      : undefined
+  // Only include a bound remote root on explicit refresh (`includeIdleRemoteRoot`) or
+  // when the tree already has an active branch on the exact same remote environment
+  // (piggybacking on that peer's `worktree ps` at zero extra CLI cost).
+  if (
     root &&
-      (root.chatId || tree.rootChatId) &&
-      getNodeSessionKind(root, tree) === 'project' &&
-      nodeEnvironment(root, tree)
-  )
-  if (hasBoundRemoteRoot && (branches.length > 0 || options?.includeIdleRemoteRoot === true)) {
+    rootEnv &&
+    (options?.includeIdleRemoteRoot === true ||
+      branches.some((branch) => nodeEnvironment(branch, tree)?.id === rootEnv.id))
+  ) {
     return [root, ...branches]
   }
   return branches

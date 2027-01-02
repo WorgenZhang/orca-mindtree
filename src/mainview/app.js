@@ -167,6 +167,7 @@ let pollIntervalMs = null
 let lastRefreshFinishedAt = 0
 const REMOTE_ROOT_OPPORTUNISTIC_COOLDOWN_MS = 60_000
 const lastRemoteRootRefreshByTreeId = new Map()
+let lastUnavailableDevices = { names: [], envIds: [] }
 let nodePatchTimer = null
 let pendingNodePatch = null
 let eventSource = null
@@ -2338,13 +2339,17 @@ function getChattingNodes(tree) {
   )
 }
 
-function hasBoundRemoteRootLocal(tree) {
-  if (!tree || !tree.nodes) return false
+function getRemoteRootEnvironmentLocal(tree) {
+  if (!tree || !tree.nodes) return null
   const root = tree.nodes[tree.rootId]
-  if (!root) return false
-  if (!(root.chatId || tree.rootChatId)) return false
-  if (getNodeSessionKindLocal(root, tree) !== 'project') return false
-  return Boolean((root.projectSession || tree.rootProjectSession)?.environment)
+  if (!root) return null
+  if (!(root.chatId || tree.rootChatId)) return null
+  if (getNodeSessionKindLocal(root, tree) !== 'project') return null
+  return (root.projectSession || tree.rootProjectSession)?.environment || null
+}
+
+function hasBoundRemoteRootLocal(tree) {
+  return Boolean(getRemoteRootEnvironmentLocal(tree))
 }
 
 export function getSyncableNodes(tree, options = {}) {
@@ -2357,9 +2362,12 @@ export function getSyncableNodes(tree, options = {}) {
       (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
   const root = tree.nodes[tree.rootId]
+  const rootEnv = getRemoteRootEnvironmentLocal(tree)
   if (
-    hasBoundRemoteRootLocal(tree) &&
-    (branches.length > 0 || options.includeIdleRemoteRoot === true)
+    root &&
+    rootEnv &&
+    (options.includeIdleRemoteRoot === true ||
+      branches.some((branch) => branch?.projectSession?.environment?.id === rootEnv.id))
   ) {
     return [root, ...branches]
   }
@@ -2385,19 +2393,81 @@ function getGlobalSyncDemand() {
   return computeGlobalSyncDemand(state.trees)
 }
 
-function getTreeRemoteEnvironmentsLocal(tree) {
+export function getTreeRemoteEnvironmentsLocal(tree) {
   const envs = new Map()
-  if (!tree) return envs
+  if (!tree || !tree.nodes) return envs
   const add = (env) => {
     if (env && typeof env.id === 'string' && env.id) {
       envs.set(env.id, typeof env.name === 'string' && env.name.trim() ? env.name.trim() : env.id)
     }
   }
-  add(tree.rootProjectSession?.environment)
-  for (const node of Object.values(tree.nodes || {})) {
-    add(node?.projectSession?.environment)
+  add(getRemoteRootEnvironmentLocal(tree))
+  for (const node of Object.values(tree.nodes)) {
+    if (!node || node.id === tree.rootId) continue
+    // Exclude terminal (decided/rejected) and un-dispatched (todo) historical remote branches
+    if (node.status !== 'chatting' && node.status !== 'queued' && node.status !== 'waiting') continue
+    if (!node.chatId) continue
+    if (getNodeSessionKindLocal(node, tree) !== 'project') continue
+    add(node.projectSession?.environment)
   }
   return envs
+}
+
+export function computeActiveTreeSyncStatus(activeTree, unavailableState = {}) {
+  const names = Array.isArray(unavailableState?.names)
+    ? unavailableState.names.filter(Boolean)
+    : []
+  const envIds = Array.isArray(unavailableState?.envIds)
+    ? unavailableState.envIds.filter(Boolean)
+    : []
+  const activeEnvs = getTreeRemoteEnvironmentsLocal(activeTree)
+
+  // Only mark the top sync indicator red when the currently viewed tree actually
+  // relies on one of the unavailable paired devices.
+  let activeUnavailable = []
+  if (activeEnvs.size > 0 && (names.length > 0 || envIds.length > 0)) {
+    if (envIds.length > 0) {
+      activeUnavailable = Array.from(
+        new Set(
+          envIds
+            .filter((id) => activeEnvs.has(id))
+            .map((id) => activeEnvs.get(id))
+        )
+      )
+    } else {
+      const activeNames = new Set(activeEnvs.values())
+      activeUnavailable = names.filter((name) => activeNames.has(name))
+    }
+  }
+
+  const syncStatus =
+    activeUnavailable.length > 0
+      ? { offline: true, text: '部分设备未同步', title: activeUnavailable.join('、') }
+      : { offline: false, text: '已实时同步', title: '' }
+
+  return { syncStatus, activeUnavailable }
+}
+
+export function reconcileSyncIndicatorElement(syncDot, syncText, activeTree, unavailableState) {
+  if (!syncDot || !syncText) return { offline: false, text: '', title: '' }
+  if (syncText.textContent === '后台已断开' || syncText.textContent === '等待重连…') {
+    return {
+      offline: syncDot.classList.contains('is-offline'),
+      text: syncText.textContent,
+      title: syncText.title || ''
+    }
+  }
+  const { syncStatus } = computeActiveTreeSyncStatus(activeTree, unavailableState)
+  if (syncStatus.offline) {
+    syncDot.classList.add('is-offline')
+    syncText.textContent = syncStatus.text
+    syncText.title = syncStatus.title
+  } else if (syncText.textContent === '部分设备未同步') {
+    syncDot.classList.remove('is-offline')
+    syncText.textContent = '已实时同步'
+    syncText.title = ''
+  }
+  return syncStatus
 }
 
 export function evaluateRefreshFeedback({
@@ -2412,30 +2482,10 @@ export function evaluateRefreshFeedback({
   const unavailableEnvIds = Array.isArray(res.unavailableEnvironmentIds)
     ? res.unavailableEnvironmentIds.filter(Boolean)
     : []
-  const activeEnvs = getTreeRemoteEnvironmentsLocal(activeTree)
-
-  // Only mark the top sync indicator red when the currently viewed tree actually
-  // relies on one of the unavailable paired devices.
-  let activeUnavailable = []
-  if (activeEnvs.size > 0 && unavailable.length > 0) {
-    if (unavailableEnvIds.length > 0) {
-      activeUnavailable = Array.from(
-        new Set(
-          unavailableEnvIds
-            .filter((id) => activeEnvs.has(id))
-            .map((id) => activeEnvs.get(id))
-        )
-      )
-    } else {
-      const activeNames = new Set(activeEnvs.values())
-      activeUnavailable = unavailable.filter((name) => activeNames.has(name))
-    }
-  }
-
-  const syncStatus =
-    activeUnavailable.length > 0
-      ? { offline: true, text: '部分设备未同步', title: activeUnavailable.join('、') }
-      : { offline: false, text: '已实时同步', title: '' }
+  const { syncStatus, activeUnavailable } = computeActiveTreeSyncStatus(activeTree, {
+    names: unavailable,
+    envIds: unavailableEnvIds
+  })
 
   const waitingIds = Array.isArray(res.waitingNodeIds) ? res.waitingNodeIds : []
   const queuedIds = Array.isArray(res.queuedNodeIds) ? res.queuedNodeIds : []
@@ -2476,18 +2526,22 @@ export function evaluateRefreshFeedback({
     }
   }
 
+  // Only surface offline-peer warnings for devices relevant to the currently viewed tree
+  // so viewing a pure local tree stays completely free of unrelated historical peer errors.
+  const relevantUnavailable = activeUnavailable
+
   let toast = null
-  if (progressToast && unavailable.length > 0 && !silent) {
+  if (progressToast && relevantUnavailable.length > 0 && !silent) {
     toast = {
-      message: `${progressToast.message}；未能同步 ${unavailable.join('、')}（已保留上次状态）`,
+      message: `${progressToast.message}；未能同步 ${relevantUnavailable.join('、')}（已保留上次状态）`,
       isError: false,
       durationMs: Math.max(progressToast.durationMs || 0, 5200)
     }
   } else if (progressToast) {
     toast = progressToast
-  } else if (unavailable.length > 0 && !silent) {
+  } else if (relevantUnavailable.length > 0 && !silent) {
     toast = {
-      message: `未能同步 ${unavailable.join('、')}，已保留上次状态`,
+      message: `未能同步 ${relevantUnavailable.join('、')}，已保留上次状态`,
       isError: true
     }
   } else if (!silent) {
@@ -2736,6 +2790,7 @@ function applyServerState(payload, opts = {}) {
     state.revision = Math.floor(payload.revision)
   }
   state.trees = [...payload.trees].sort((a, b) => b.updatedAt - a.updatedAt)
+  pruneUnavailableDevicesForTrees(state.trees)
   if (payload.layouts && typeof payload.layouts === 'object') {
     state.layouts = payload.layouts
   }
@@ -2749,6 +2804,7 @@ function applyServerState(payload, opts = {}) {
   if (state.trees.length === 0) {
     state.activeTreeId = null
     state.selectedNodeId = null
+    reconcilePartialSyncIndicator(null)
     requestTreeAutoFit()
     render()
     ensurePollingState()
@@ -2761,6 +2817,7 @@ function applyServerState(payload, opts = {}) {
   const treeSwitched = state.activeTreeId !== target.id
   state.activeTreeId = target.id
   syncUrlActiveTree(target.id)
+  reconcilePartialSyncIndicator(target)
 
   if (opts.selectNodeId && target.nodes[opts.selectNodeId]) {
     state.selectedNodeId = opts.selectNodeId
@@ -3539,7 +3596,7 @@ function renderTreePopover() {
       state.selectedNodeId = tree.rootId
       syncUrlActiveTree(tree.id)
       if (switched) {
-        clearPartialSyncIndicatorOnSwitch()
+        reconcilePartialSyncIndicator(tree)
         requestTreeAutoFit()
       }
       render()
@@ -5280,17 +5337,29 @@ async function handlePendingConclusionAction(action, { force = false } = {}) {
   }
 }
 
-function clearPartialSyncIndicatorOnSwitch() {
-  if (dom.syncText.textContent === '部分设备未同步') {
-    dom.syncDot.classList.remove('is-offline')
-    dom.syncText.textContent = '已实时同步'
-    dom.syncText.title = ''
+function pruneUnavailableDevicesForTrees(trees) {
+  if (lastUnavailableDevices.envIds.length === 0 && lastUnavailableDevices.names.length === 0) return
+  const knownIds = new Set()
+  const knownNames = new Set()
+  for (const t of trees || []) {
+    for (const [id, name] of getTreeRemoteEnvironmentsLocal(t).entries()) {
+      knownIds.add(id)
+      knownNames.add(name)
+    }
   }
+  lastUnavailableDevices = {
+    envIds: lastUnavailableDevices.envIds.filter((id) => knownIds.has(id)),
+    names: lastUnavailableDevices.names.filter((name) => knownNames.has(name))
+  }
+}
+
+function reconcilePartialSyncIndicator(activeTree) {
+  reconcileSyncIndicatorElement(dom.syncDot, dom.syncText, activeTree, lastUnavailableDevices)
 }
 
 function shouldRefreshActiveIdleRemoteRoot(tree, now = Date.now()) {
   if (!hasBoundRemoteRootLocal(tree)) return false
-  if (getSyncableNodes(tree).length > 0) return false
+  if (getSyncableNodes(tree).some((n) => n.id === tree.rootId)) return false
   const lastAt = lastRemoteRootRefreshByTreeId.get(tree.id) ?? 0
   return now - lastAt >= REMOTE_ROOT_OPPORTUNISTIC_COOLDOWN_MS
 }
@@ -5301,10 +5370,11 @@ async function handleRefresh(silent = false, options = {}) {
   const activeTree = getActiveTree()
   const singleTreeId =
     typeof options.treeId === 'string' && options.treeId.trim() ? options.treeId.trim() : null
+  const activeHasRemoteEnv = getTreeRemoteEnvironmentsLocal(activeTree).size > 0
   const includeRemoteRootTreeId =
     typeof options.includeRemoteRootTreeId === 'string' && options.includeRemoteRootTreeId.trim()
       ? options.includeRemoteRootTreeId.trim()
-      : !silent && !singleTreeId && hasBoundRemoteRootLocal(activeTree)
+      : !silent && !singleTreeId && activeHasRemoteEnv && activeTree
         ? activeTree.id
         : undefined
   if (!demand.hasAny && silent && !singleTreeId && !includeRemoteRootTreeId) return
@@ -5321,8 +5391,14 @@ async function handleRefresh(silent = false, options = {}) {
     lastRefreshFinishedAt = Date.now()
     if (singleTreeId) {
       lastRemoteRootRefreshByTreeId.set(singleTreeId, lastRefreshFinishedAt)
-    } else if (includeRemoteRootTreeId) {
+    } else if (includeRemoteRootTreeId && hasBoundRemoteRootLocal(activeTree)) {
       lastRemoteRootRefreshByTreeId.set(includeRemoteRootTreeId, lastRefreshFinishedAt)
+    }
+    lastUnavailableDevices = {
+      names: Array.isArray(res.unavailableDevices) ? res.unavailableDevices.filter(Boolean) : [],
+      envIds: Array.isArray(res.unavailableEnvironmentIds)
+        ? res.unavailableEnvironmentIds.filter(Boolean)
+        : []
     }
     applyServerState(res.state)
     const feedback = evaluateRefreshFeedback({
@@ -7906,6 +7982,7 @@ function connectSse() {
   eventSource = es
 
   es.addEventListener('connected', (evt) => {
+    lastUnavailableDevices = { names: [], envIds: [] }
     dom.syncDot.classList.remove('is-offline')
     dom.syncText.textContent = '已实时同步'
     dom.syncText.title = ''
@@ -7940,8 +8017,8 @@ function connectSse() {
         state.activeTreeId = payload.treeId
         syncUrlActiveTree(payload.treeId)
         if (switched) {
-          clearPartialSyncIndicatorOnSwitch()
           const target = state.trees.find((t) => t.id === payload.treeId)
+          reconcilePartialSyncIndicator(target || null)
           state.selectedNodeId = target?.rootId || null
           requestTreeAutoFit()
         }

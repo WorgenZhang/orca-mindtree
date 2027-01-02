@@ -480,6 +480,38 @@ export interface RefreshFeedbackResult {
   activeUnavailable: string[]
 }
 
+export function getTreeRemoteEnvironmentsLocal(
+  tree: MindTree | null | undefined
+): Map<string, string>
+
+export interface UnavailableDevicesState {
+  names?: string[]
+  envIds?: string[]
+}
+
+export function computeActiveTreeSyncStatus(
+  activeTree: MindTree | null | undefined,
+  unavailableState?: UnavailableDevicesState
+): {
+  syncStatus: {
+    offline: boolean
+    text: string
+    title: string
+  }
+  activeUnavailable: string[]
+}
+
+export function reconcileSyncIndicatorElement(
+  syncDot: { classList: { add(c: string): void; remove(c: string): void; contains(c: string): boolean } } | null | undefined,
+  syncText: { textContent: string | null; title: string } | null | undefined,
+  activeTree: MindTree | null | undefined,
+  unavailableState?: UnavailableDevicesState
+): {
+  offline: boolean
+  text: string
+  title: string
+}
+
 export function evaluateRefreshFeedback(input?: {
   res?: {
     unavailableDevices?: string[]

@@ -338,6 +338,11 @@ export function registerWorkerHandlers(
   let bgSyncTimer: ReturnType<typeof setTimeout> | null = null
   let bgSyncCurrentIntervalMs: number | null = null
   let activeAllRefresh: Promise<RefreshChattingResult> | null = null
+  const REMOTE_ENV_BACKOFF_STEPS_MS = [30_000, 60_000, 120_000, 300_000] as const
+  const remoteEnvBackoffById = new Map<
+    string,
+    { consecutiveFailures: number; nextRetryAt: number }
+  >()
 
   interface AutoDistillTask {
     treeId: string
@@ -2820,16 +2825,19 @@ export function registerWorkerHandlers(
 
     const includeRemoteRootTreeId = options?.includeRemoteRootTreeId?.trim() || undefined
     const shouldIncludeIdleRemoteRoot = (treeId: string): boolean =>
-      Boolean(targetTreeId) || Boolean(includeRemoteRootTreeId && treeId === includeRemoteRootTreeId)
+      Boolean(targetTreeId && treeId === targetTreeId) ||
+      Boolean(includeRemoteRootTreeId && treeId === includeRemoteRootTreeId)
 
     const botNameSet = new Set<string>()
     const environments = new Map<string, ProjectEnvironment>()
+    const forcedEnvironmentIds = new Set<string>()
     const indicesWithWork: number[] = []
     let needsLocalWorktreeSnapshot = false
     for (const idx of targetIndices) {
       const tree = state.trees[idx]
+      const explicitTree = shouldIncludeIdleRemoteRoot(tree.id)
       const syncable = getSyncableNodes(tree, {
-        includeIdleRemoteRoot: shouldIncludeIdleRemoteRoot(tree.id)
+        includeIdleRemoteRoot: explicitTree
       })
       if (syncable.length === 0) continue
       indicesWithWork.push(idx)
@@ -2845,6 +2853,9 @@ export function registerWorkerHandlers(
         const env = nodeEnvironment(n, tree)
         if (env) {
           environments.set(env.id, env)
+          if (explicitTree) {
+            forcedEnvironmentIds.add(env.id)
+          }
         } else {
           needsLocalWorktreeSnapshot = true
         }
@@ -2869,6 +2880,7 @@ export function registerWorkerHandlers(
     const chatsByBot: Record<string, BotChatInfo[]> = {}
     const waitingItemsByBot: Record<string, WaitingBotItemInfo[]> = {}
     const uniqueBots = Array.from(botNameSet)
+    const pollStartedAt = nowFn()
     const [worktreeSnap, automations, paired] = await Promise.all([
       needsLocalWorktreeSnapshot
         ? safeListWorktreeRuntimeSnapshot()
@@ -2877,9 +2889,39 @@ export function registerWorkerHandlers(
             projectSnapshotsBySessionId: {} as Record<string, ProjectSessionSnapshot>
           }),
       uniqueBots.length > 0 ? safeListAutomations() : Promise.resolve([] as ChatAutomationInfo[]),
-      Promise.all([...environments.values()].map(async (environment) => ({
-        environment, snapshot: await safeListWorktreeRuntimeSnapshot(environment)
-      }))),
+      Promise.all([...environments.values()].map(async (environment) => {
+        const isForced = forcedEnvironmentIds.has(environment.id)
+        if (isForced) {
+          remoteEnvBackoffById.delete(environment.id)
+        } else {
+          const existingBackoff = remoteEnvBackoffById.get(environment.id)
+          if (existingBackoff && pollStartedAt < existingBackoff.nextRetryAt) {
+            return {
+              environment,
+              snapshot: {
+                unavailable: true,
+                runtimeByChatId: {} as Record<string, ChatRuntimeState>,
+                projectSnapshotsBySessionId: {} as Record<string, ProjectSessionSnapshot>
+              }
+            }
+          }
+        }
+        const snapshot = await safeListWorktreeRuntimeSnapshot(environment)
+        if (snapshot.unavailable) {
+          const prevFailures = isForced
+            ? 0
+            : (remoteEnvBackoffById.get(environment.id)?.consecutiveFailures ?? 0)
+          const consecutiveFailures = prevFailures + 1
+          const stepIdx = Math.min(consecutiveFailures - 1, REMOTE_ENV_BACKOFF_STEPS_MS.length - 1)
+          remoteEnvBackoffById.set(environment.id, {
+            consecutiveFailures,
+            nextRetryAt: nowFn() + REMOTE_ENV_BACKOFF_STEPS_MS[stepIdx]
+          })
+        } else {
+          remoteEnvBackoffById.delete(environment.id)
+        }
+        return { environment, snapshot }
+      })),
       ...uniqueBots.map(async (botName) => {
         try {
           chatsByBot[botName] = await cli.listChats(botName, true)
@@ -4825,6 +4867,7 @@ export function registerWorkerHandlers(
       inFlightDistillVersions.clear()
       runningDistillKeys.clear()
       failedDistillVersions.clear()
+      remoteEnvBackoffById.clear()
       resolveIdleDistillWaitersIfDone()
       clearBackgroundSyncTimer()
       storageSub.dispose()
