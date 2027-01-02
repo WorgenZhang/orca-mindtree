@@ -347,9 +347,10 @@ function getSidebarSyncDemand(): { hasChatting: boolean; hasQueued: boolean; has
   let hasWaiting = false
   for (const tree of state.trees) {
     for (const node of getSyncableNodes(tree)) {
+      if (node.id === tree.rootId) continue
       if (node.status === 'chatting') hasChatting = true
       else if (node.status === 'queued') hasQueued = true
-      else if (node.status === 'waiting' || node.id === tree.rootId) hasWaiting = true
+      else if (node.status === 'waiting') hasWaiting = true
     }
   }
   return { hasChatting, hasQueued, hasWaiting }
@@ -559,12 +560,28 @@ function render(): void {
 
 /* ---------------- Modals ---------------- */
 
+let activeModalCleanup: (() => void) | null = null
+
+function runActiveModalCleanup(): void {
+  if (typeof activeModalCleanup === 'function') {
+    const fn = activeModalCleanup
+    activeModalCleanup = null
+    try {
+      fn()
+    } catch {
+      // ignore modal cleanup error
+    }
+  }
+}
+
 function closeModal(): void {
+  runActiveModalCleanup()
   dom.modalBackdrop.hidden = true
   dom.modalDialog.innerHTML = ''
 }
 
 function openModal(title: string, bodyNode: HTMLElement, footerNodes: HTMLElement[]): void {
+  runActiveModalCleanup()
   dom.modalDialog.innerHTML = ''
 
   const head = document.createElement('div')
@@ -938,6 +955,9 @@ async function openNewTreeModal(): Promise<void> {
   btnCreate.addEventListener('click', () => void submitCreate(false))
 
   openModal('新建决策脉络', wrap, [btnCancel, btnCreate])
+  activeModalCleanup = () => {
+    fetchSessions.dispose()
+  }
 
   const loadChatsForBot = async (botName: string) => {
     selectedChat = null

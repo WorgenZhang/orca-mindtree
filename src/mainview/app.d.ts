@@ -454,3 +454,45 @@ export function formatConflictServerPreview(
 ): string
 export function createWriteConflictGuard(): WriteConflictGuard
 
+export function getSyncableNodes(
+  tree: MindTree | null | undefined,
+  options?: { includeIdleRemoteRoot?: boolean }
+): MindNode[]
+
+export function computeGlobalSyncDemand(trees: readonly MindTree[]): {
+  hasChatting: boolean
+  hasQueued: boolean
+  hasWaiting: boolean
+  hasAny: boolean
+}
+
+export interface RefreshFeedbackResult {
+  syncStatus: {
+    offline: boolean
+    text: string
+    title: string
+  }
+  toast: {
+    message: string
+    isError: boolean
+    durationMs?: number
+  } | null
+  activeUnavailable: string[]
+}
+
+export function evaluateRefreshFeedback(input?: {
+  res?: {
+    unavailableDevices?: string[]
+    unavailableEnvironmentIds?: string[]
+    waitingNodeIds?: string[]
+    queuedNodeIds?: string[]
+    timedOutNodeIds?: string[]
+    autoClosedNodeIds?: string[]
+    chattingNodeIds?: string[]
+    changedNodeIds?: string[]
+  }
+  silent?: boolean
+  hasSyncDemand?: boolean
+  activeTree?: MindTree | null
+}): RefreshFeedbackResult
+

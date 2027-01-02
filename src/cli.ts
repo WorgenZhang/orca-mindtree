@@ -1604,6 +1604,19 @@ export const CHAT_NOT_FOUND_REASON_RE =
 export const TRANSIENT_CLOSE_REFUSAL_RE =
   /\btry again\.?$|cannot tell yet whether it is working|changed while it was being closed|could not read its items|agent stopped, but orca could not close/i
 
+export const UNSUPPORTED_HOST_LIST_ERR_RE =
+  /\b(?:unknown|unrecognized|unsupported|invalid)\s+(?:sub)?command\b|\bno such (?:sub)?command\b|\b(?:unknown|unrecognized|unexpected)\s+(?:argument|option)\b|\busage:\s*orca\b/i
+
+export function stripRoutingEnvVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  for (const key of Object.keys(env)) {
+    const lower = key.toLowerCase()
+    if (lower === 'orca_environment' || lower === 'orca_pairing_code') {
+      delete env[key]
+    }
+  }
+  return env
+}
+
 function environmentArgs(environment?: ProjectEnvironment, flag = '--environment'): string[] {
   if (environment === undefined) return []
   if (!isProjectEnvironment(environment)) throw new Error('配对设备信息无效，请重新选择设备')
@@ -1612,25 +1625,52 @@ function environmentArgs(environment?: ProjectEnvironment, flag = '--environment
 
 // Discover pairings locally. Only query a remote when the user selects it or “all”.
 export async function listProjectSessionPage(cli: OrcaCli, scope = 'local'): Promise<ProjectSessionPage> {
-  const unavailable: string[] = []
-  const environments = await cli.listProjectEnvironments?.().catch(() => {
-    unavailable.push('配对设备列表')
-    return []
-  }) ?? []
-  const targets: (ProjectEnvironment | undefined)[] = environments.filter(
-    (env) => scope === 'all' || scope === env.id
-  )
-  if (scope === 'local' || scope === 'all') targets.unshift(undefined)
-  if (!targets.length) unavailable.push('所选设备')
-  const groups = await Promise.all(targets.map(async (env) => {
-    try {
-      return await cli.listProjectSessions?.(env) ?? []
-    } catch {
-      unavailable.push(env?.name ?? '本机')
-      return []
+  const wantsLocal = scope === 'local' || scope === 'all'
+  // Start local session query in parallel with host discovery so single-machine users
+  // never pay a sequential `orca host list` round-trip before seeing local sessions.
+  const localQuery: Promise<{ sessions: ProjectSessionInfo[]; failed: boolean }> = wantsLocal
+    ? (cli.listProjectSessions?.(undefined) ?? Promise.resolve([])).then(
+        (sessions) => ({ sessions, failed: false }),
+        () => ({ sessions: [], failed: true })
+      )
+    : Promise.resolve({ sessions: [], failed: false })
+
+  let envLookupFailed = false
+  const environments = await (cli.listProjectEnvironments?.() ?? Promise.resolve([])).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err ?? '')
+    if (!UNSUPPORTED_HOST_LIST_ERR_RE.test(msg)) {
+      envLookupFailed = true
     }
-  }))
-  const sessions = groups.flat().sort((a, b) => b.updatedAt - a.updatedAt)
+    return [] as ProjectEnvironment[]
+  })
+
+  const remoteTargets = environments.filter((env) => scope === 'all' || scope === env.id)
+  const [localResult, ...remoteResults] = await Promise.all([
+    localQuery,
+    ...remoteTargets.map(async (env) => {
+      try {
+        return { name: env.name, sessions: await cli.listProjectSessions?.(env) ?? [], failed: false }
+      } catch {
+        return { name: env.name, sessions: [] as ProjectSessionInfo[], failed: true }
+      }
+    })
+  ])
+
+  const unavailable: string[] = []
+  if (localResult.failed) unavailable.push('本机')
+  if (envLookupFailed && (!localResult.failed || scope !== 'local')) {
+    unavailable.push('配对设备列表')
+  }
+  if (scope !== 'local' && scope !== 'all' && remoteTargets.length === 0 && !envLookupFailed) {
+    unavailable.push('所选设备')
+  }
+  for (const remote of remoteResults) {
+    if (remote.failed) unavailable.push(remote.name)
+  }
+
+  const sessions = [localResult.sessions, ...remoteResults.map((r) => r.sessions)]
+    .flat()
+    .sort((a, b) => b.updatedAt - a.updatedAt)
   return { sessions, environments, unavailable }
 }
 
@@ -1660,21 +1700,29 @@ export function createOrcaCli(options?: {
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
     })
 
+  let hostListUnsupported = false
+
   async function callOrcaJson(
     args: readonly string[],
     opts?: { allowNonZeroOkJson?: boolean }
   ): Promise<unknown> {
-    const env = buildAugmentedEnv()
     // The desktop worker is the routing origin. Never inherit a parent shell's
     // pairing selector, including for --on and the local-only host list.
-    delete env.ORCA_ENVIRONMENT
-    delete env.ORCA_PAIRING_CODE
+    const env = stripRoutingEnvVars(buildAugmentedEnv())
+    const isHostList = args[0] === 'host' && args[1] === 'list'
+    const isRemoteMetadataQuery =
+      args.includes('--environment') &&
+      ((args[0] === 'agent' && (args[1] === 'list' || args[1] === 'show')) ||
+        (args[0] === 'worktree' && args[1] === 'ps'))
+    const effectiveTimeout = isHostList
+      ? Math.min(timeoutMs, 3_000)
+      : isRemoteMetadataQuery
+        ? Math.min(timeoutMs, 8_000)
+        : timeoutMs
     try {
       const { stdout, stderr } = await runExec(binary, args, {
-        // A sleeping peer should not block local rows for the full command timeout.
-        timeout: args.includes('--environment') &&
-          ((args[0] === 'agent' && args[1] === 'list') || (args[0] === 'worktree' && args[1] === 'ps'))
-          ? Math.min(timeoutMs, 8_000) : timeoutMs,
+        // Keep local host discovery and sleeping-peer queries bounded so they never stall local rows.
+        timeout: effectiveTimeout,
         maxBuffer: DEFAULT_MAX_BUFFER,
         env,
         windowsHide: true
@@ -1808,11 +1856,22 @@ export function createOrcaCli(options?: {
   }
 
   async function listProjectEnvironments(): Promise<ProjectEnvironment[]> {
-    const data = await callOrcaJson(['host', 'list', '--json']) as {
-      result?: { hosts?: Array<{ kind: string; id: string; name: string }> }
+    if (hostListUnsupported) return []
+    let data: { result?: { hosts?: Array<{ kind: string; id: string; name: string }> } }
+    try {
+      data = await callOrcaJson(['host', 'list', '--json']) as {
+        result?: { hosts?: Array<{ kind: string; id: string; name: string }> }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '')
+      if (UNSUPPORTED_HOST_LIST_ERR_RE.test(msg)) {
+        hostListUnsupported = true
+        return []
+      }
+      throw err
     }
     const paired = new Map<string, ProjectEnvironment>()
-    for (const host of data.result?.hosts ?? []) {
+    for (const host of data?.result?.hosts ?? []) {
       if (host.kind === 'environment' && isProjectEnvironment(host)) {
         paired.set(host.id, { id: host.id, name: host.name })
       }

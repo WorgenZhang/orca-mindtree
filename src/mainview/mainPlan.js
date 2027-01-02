@@ -85,6 +85,33 @@ function projectRootLabel(tree) {
 function isProjectNode(node) {
   return node.sessionKind === 'project' || (!node.sessionKind && Boolean(node.projectSession?.worktreeId))
 }
+function formatOpenMainSessionFeedback(tree, openRes) {
+  const isProject = isProjectRoot(tree)
+  const label = openRes?.workspaceName || projectRootLabel(tree) || '项目工作区'
+  const title = openRes?.title || tree.rootChatTitle || tree.title || '主线会话'
+  if (openRes?.mode === 'manual_guide' || openRes?.mode === 'unconfirmed') {
+    const text = openRes.message || `请在 Orca 左侧栏打开「${label}」并查看会话「${title}」`
+    return { statusText: text, toastText: text, durationMs: 5000 }
+  }
+  if (openRes?.mode === 'workspace_only') {
+    const text = openRes.message || `💻 已切到项目工作区「${label}」，请查看会话「${title}」`
+    return { statusText: text, toastText: text, durationMs: 4400 }
+  }
+  if (openRes?.message) {
+    return { statusText: openRes.message, toastText: openRes.message, durationMs: 4400 }
+  }
+  if (isProject) {
+    const text = openRes?.mode === 'terminal'
+      ? `⌨️ 已切换到项目终端会话「${title}」`
+      : `💻 已定位项目会话「${title}」`
+    return { statusText: text, toastText: text }
+  }
+  const botLabel = tree.rootBotName || 'Bot'
+  const text = openRes?.healed
+    ? `已自动修复聊窗链接并切回「${botLabel}」原聊窗`
+    : `已切回「${botLabel}」原聊窗`
+  return { statusText: text, toastText: text }
+}
 
 function treeSelection(doc, tree, mode, onChange) {
   const wrap = el(doc, 'div', 'mv-plan-tree')
@@ -850,9 +877,20 @@ export function openMainExecutionModal(tree, host) {
     if (sending) return
     if (sent) {
       try {
-        await host.api('/api/chats/open', {
-          body: { botName: tree.rootBotName, chatId: tree.rootChatId, treeId: tree.id, nodeId: tree.rootId, sessionKind: isProjectRoot(tree) ? 'project' : 'bot' }
+        const isProject = isProjectRoot(tree)
+        const openRes = await host.api('/api/chats/open', {
+          body: {
+            botName: isProject ? '' : tree.rootBotName,
+            chatId: tree.rootChatId,
+            treeId: tree.id,
+            nodeId: tree.rootId,
+            sessionKind: isProject ? 'project' : 'bot'
+          }
         })
+        if (openRes?.state) host.applyState?.(openRes.state)
+        const feedback = formatOpenMainSessionFeedback(tree, openRes)
+        if (active && feedback.statusText) message.textContent = feedback.statusText
+        if (feedback.toastText) host.toast?.(feedback.toastText, false, feedback.durationMs)
       } catch (error) {
         if (active) message.textContent = `打开主线原窗失败：${error.message}`
       }

@@ -77,7 +77,7 @@ declare module 'orca' {
       output: { bots: BotInfo[] }
     }
     'mindtree.listProjectSessions': {
-      input: { scope: string }
+      input: { scope?: string } | undefined
       output: ProjectSessionPage
     }
     'mindtree.listChats': {
@@ -162,7 +162,7 @@ declare module 'orca' {
       }
     }
     'mindtree.refreshChatting': {
-      input: { treeId?: string }
+      input: { treeId?: string; includeRemoteRootTreeId?: string }
       output: {
         tree?: MindTree
         trees?: MindTree[]
@@ -172,6 +172,7 @@ declare module 'orca' {
         timedOutNodeIds?: string[]
         chattingNodeIds?: string[]
         unavailableDevices?: string[]
+        unavailableEnvironmentIds?: string[]
         autoClosedNodeIds?: string[]
       }
     }

@@ -85,6 +85,7 @@ import {
   getNodeSessionKind,
   getNodeTargetLabel,
   getTreeRootSessionKind,
+  isProjectEnvironment,
   nodeEnvironment,
   projectSessionKey,
   normalizeUserPrefs,
@@ -240,6 +241,7 @@ export interface RefreshChattingResult {
   chattingNodeIds: string[]
   distillQueuedNodeIds?: string[]
   unavailableDevices?: string[]
+  unavailableEnvironmentIds?: string[]
   autoClosedNodeIds?: string[]
 }
 
@@ -946,9 +948,10 @@ export function registerWorkerHandlers(
     let hasWaiting = false
     for (const tree of trees) {
       for (const node of getSyncableNodes(tree)) {
+        if (node.id === tree.rootId) continue
         if (node.status === 'chatting') return bgChattingIntervalMs
         if (node.status === 'queued') hasQueued = true
-        if (node.status === 'waiting' || node.id === tree.rootId) hasWaiting = true
+        if (node.status === 'waiting') hasWaiting = true
       }
     }
     if (hasQueued) return bgQueuedIntervalMs
@@ -1586,6 +1589,12 @@ export function registerWorkerHandlers(
     }
     if (!input.projectSession?.worktreeId?.trim()) {
       throw new Error('缺少项目会话工作区信息，无法重绑会话。')
+    }
+    if (
+      input.projectSession.environment !== undefined &&
+      !isProjectEnvironment(input.projectSession.environment)
+    ) {
+      throw new Error('配对设备信息无效，请重新选择设备。')
     }
     const cleanSessionId = normalizeChatId(input.sessionId)
     return serializeStatePatch(async () => {
@@ -2290,6 +2299,20 @@ export function registerWorkerHandlers(
           botId: resolvedBotInfo?.id ?? node.botId
         })
       } else if (explicitTarget?.kind === 'project') {
+        if (
+          explicitTarget.projectSession.environment !== undefined &&
+          !isProjectEnvironment(explicitTarget.projectSession.environment)
+        ) {
+          resultByNodeId.set(nodeId, {
+            nodeId,
+            ok: false,
+            botName: '',
+            sessionKind: 'project',
+            isFollowUp: false,
+            error: '配对设备信息无效，请重新选择设备。'
+          })
+          continue
+        }
         if (!isValidChatId(explicitTarget.sessionId)) {
           resultByNodeId.set(nodeId, {
             nodeId,
@@ -2774,7 +2797,10 @@ export function registerWorkerHandlers(
     return healedTree
   }
 
-  async function executeRefreshTrees(targetTreeId?: string): Promise<RefreshChattingResult> {
+  async function executeRefreshTrees(
+    targetTreeId?: string,
+    options?: { includeRemoteRootTreeId?: string }
+  ): Promise<RefreshChattingResult> {
     const settings = await readSettings(orca)
     const state = await loadStoredState(orca, settings)
     if (disposed) {
@@ -2792,19 +2818,39 @@ export function registerWorkerHandlers(
       targetIndices = state.trees.map((_t, idx) => idx)
     }
 
+    const includeRemoteRootTreeId = options?.includeRemoteRootTreeId?.trim() || undefined
+    const shouldIncludeIdleRemoteRoot = (treeId: string): boolean =>
+      Boolean(targetTreeId) || Boolean(includeRemoteRootTreeId && treeId === includeRemoteRootTreeId)
+
     const botNameSet = new Set<string>()
     const environments = new Map<string, ProjectEnvironment>()
     const indicesWithWork: number[] = []
+    let needsLocalWorktreeSnapshot = false
     for (const idx of targetIndices) {
       const tree = state.trees[idx]
-      const syncable = getSyncableNodes(tree)
+      const syncable = getSyncableNodes(tree, {
+        includeIdleRemoteRoot: shouldIncludeIdleRemoteRoot(tree.id)
+      })
       if (syncable.length === 0) continue
       indicesWithWork.push(idx)
+      const rootNode = tree.nodes[tree.rootId]
+      if (
+        getTreeRootSessionKind(tree) === 'project' &&
+        (rootNode?.chatId || tree.rootChatId) &&
+        !nodeEnvironment(rootNode, tree)
+      ) {
+        needsLocalWorktreeSnapshot = true
+      }
       for (const n of syncable) {
         const env = nodeEnvironment(n, tree)
-        if (env) environments.set(env.id, env)
+        if (env) {
+          environments.set(env.id, env)
+        } else {
+          needsLocalWorktreeSnapshot = true
+        }
         if (getNodeSessionKind(n, tree) === 'bot' && n.botName) {
           botNameSet.add(n.botName)
+          needsLocalWorktreeSnapshot = true
         }
       }
     }
@@ -2824,7 +2870,12 @@ export function registerWorkerHandlers(
     const waitingItemsByBot: Record<string, WaitingBotItemInfo[]> = {}
     const uniqueBots = Array.from(botNameSet)
     const [worktreeSnap, automations, paired] = await Promise.all([
-      safeListWorktreeRuntimeSnapshot(),
+      needsLocalWorktreeSnapshot
+        ? safeListWorktreeRuntimeSnapshot()
+        : Promise.resolve({
+            runtimeByChatId: {} as Record<string, ChatRuntimeState>,
+            projectSnapshotsBySessionId: {} as Record<string, ProjectSessionSnapshot>
+          }),
       uniqueBots.length > 0 ? safeListAutomations() : Promise.resolve([] as ChatAutomationInfo[]),
       Promise.all([...environments.values()].map(async (environment) => ({
         environment, snapshot: await safeListWorktreeRuntimeSnapshot(environment)
@@ -3028,7 +3079,11 @@ export function registerWorkerHandlers(
 
       for (const idx of liveIndices) {
         const origTree = latestState.trees[idx]
-        if (getSyncableNodes(origTree).length === 0) continue
+        if (
+          getSyncableNodes(origTree, {
+            includeIdleRemoteRoot: shouldIncludeIdleRemoteRoot(origTree.id)
+          }).length === 0
+        ) continue
 
         let workingTree = healDirtyNodeChatIds(origTree, chatsByBot, now)
 
@@ -3304,11 +3359,16 @@ export function registerWorkerHandlers(
     }
 
     const resolvedTree = targetTreeId ? finalTrees.find((t) => t.id === targetTreeId) : undefined
+    const unavailableEntries = paired.filter(({ snapshot }) => snapshot.unavailable)
+    const unavailableDevices = Array.from(
+      new Set(unavailableEntries.map(({ environment }) => environment.name))
+    )
+    const unavailableEnvironmentIds = unavailableEntries.map(({ environment }) => environment.id)
     return toCleanJson({
       ...(resolvedTree ? { tree: resolvedTree } : {}),
       trees: finalTrees,
-      ...(unavailable.size
-        ? { unavailableDevices: paired.filter(({ snapshot }) => snapshot.unavailable).map(({ environment }) => environment.name) }
+      ...(unavailableDevices.length > 0
+        ? { unavailableDevices, unavailableEnvironmentIds }
         : {}),
       changedNodeIds: allChanged,
       waitingNodeIds: allWaiting,
@@ -3320,9 +3380,13 @@ export function registerWorkerHandlers(
     })
   }
 
-  async function refreshChatting(treeId?: string): Promise<RefreshChattingResult> {
+  async function refreshChatting(
+    treeId?: string,
+    options?: { includeRemoteRootTreeId?: string }
+  ): Promise<RefreshChattingResult> {
     const cleanTreeId = treeId?.trim() || undefined
-    if (!cleanTreeId) {
+    const includeRemoteRootTreeId = options?.includeRemoteRootTreeId?.trim() || undefined
+    if (!cleanTreeId && !includeRemoteRootTreeId) {
       if (activeAllRefresh) return activeAllRefresh
       const p = executeRefreshTrees(undefined).finally(() => {
         if (activeAllRefresh === p) activeAllRefresh = null
@@ -3333,7 +3397,10 @@ export function registerWorkerHandlers(
     if (activeAllRefresh) {
       await activeAllRefresh.catch(() => undefined)
     }
-    return executeRefreshTrees(cleanTreeId)
+    return executeRefreshTrees(
+      cleanTreeId,
+      includeRemoteRootTreeId ? { includeRemoteRootTreeId } : undefined
+    )
   }
 
   async function distillConclusion(treeId: string, nodeId: string) {
@@ -3377,6 +3444,7 @@ export function registerWorkerHandlers(
           }
           const now = nowFn()
           const snapChatId = projectSessionKey(effectiveChatId, environment)
+          const remoteRuntime = environment ? psSnap.runtimeByChatId[effectiveChatId] : undefined
           const updatedWorking = await writeQueue.run(async () => {
             const latestSettings = await readSettings(orca)
             const latestState = await loadStoredState(orca, latestSettings)
@@ -3387,7 +3455,11 @@ export function registerWorkerHandlers(
               liveTree,
               {},
               now,
-              environment ? undefined : psSnap.runtimeByChatId,
+              environment
+                ? remoteRuntime
+                  ? { [snapChatId]: remoteRuntime }
+                  : undefined
+                : psSnap.runtimeByChatId,
               undefined,
               { [snapChatId]: snap }
             )
@@ -4077,11 +4149,18 @@ export function registerWorkerHandlers(
           const index = latest.trees.findIndex((entry) => entry.id === input.treeId)
           if (index < 0) throw new Error('发送期间决策树被删除。')
           const live = latest.trees[index], now = nowFn()
+          const preservedRootRef =
+            payload.sessionKind === 'project'
+              ? live.rootProjectSession ??
+                live.nodes[live.rootId]?.projectSession ??
+                tree.rootProjectSession ??
+                tree.nodes[tree.rootId]?.projectSession
+              : undefined
           const updatedTree: MindTree = {
             ...live, rootBotName: payload.botName, rootChatId: resolvedChatId, rootChatTitle: chatTitle,
             rootSessionKind: payload.sessionKind,
-            rootProjectSession: payload.sessionKind === 'project' ? live.rootProjectSession ?? tree.rootProjectSession : undefined,
-            nodes: { ...live.nodes, [live.rootId]: { ...live.nodes[live.rootId], botName: payload.botName, chatId: resolvedChatId, chatTitle, sessionKind: payload.sessionKind, projectSession: payload.sessionKind === 'project' ? live.nodes[live.rootId].projectSession ?? tree.rootProjectSession : undefined, chatClosed: false, sessionDisconnected: undefined, sessionDisconnectedReason: undefined, updatedAt: now } },
+            rootProjectSession: preservedRootRef,
+            nodes: { ...live.nodes, [live.rootId]: { ...live.nodes[live.rootId], botName: payload.botName, chatId: resolvedChatId, chatTitle, sessionKind: payload.sessionKind, projectSession: preservedRootRef, chatClosed: false, sessionDisconnected: undefined, sessionDisconnectedReason: undefined, updatedAt: now } },
             merges: [...live.merges, { kind: 'main-execution', planRevision: payload.planRevision, mergedAt: now, summary: payload.body, nodeIds: payload.nodeIds, chatId: resolvedChatId, botName: payload.botName, sessionKind: payload.sessionKind, targetLabel: payload.targetLabel }], updatedAt: now
           }
           const nextTrees = [...latest.trees]
@@ -4554,13 +4633,16 @@ export function registerWorkerHandlers(
       }
     }
 
+    const localPreferredWorktreeId = resolvedTree?.rootProjectSession?.environment
+      ? undefined
+      : resolvedTree?.rootProjectSession?.worktreeId
     if (activeIsPairedServer) {
       return openMainViewInLocalFallback({
         targetUrl,
         activeWs,
         initialWorktrees: allWorktrees,
         preferredBotName: resolvedTree?.rootBotName,
-        preferredWorktreeId: resolvedTree?.rootProjectSession?.worktreeId
+        preferredWorktreeId: localPreferredWorktreeId
       })
     }
 
@@ -4582,7 +4664,7 @@ export function registerWorkerHandlers(
           activeWs,
           initialWorktrees: allWorktrees,
           preferredBotName: resolvedTree?.rootBotName,
-          preferredWorktreeId: resolvedTree?.rootProjectSession?.worktreeId
+          preferredWorktreeId: localPreferredWorktreeId
         })
       }
       throw err
@@ -4703,7 +4785,14 @@ export function registerWorkerHandlers(
           : dispatchNodes(treeId, nodeIds, targetBotName ?? '', referenceNodeIds)
       }
     ),
-    orca.panels.handle('mindtree.refreshChatting', (input) => refreshChatting(input?.treeId)),
+    orca.panels.handle('mindtree.refreshChatting', (input) =>
+      refreshChatting(
+        input?.treeId,
+        input?.includeRemoteRootTreeId
+          ? { includeRemoteRootTreeId: input.includeRemoteRootTreeId }
+          : undefined
+      )
+    ),
     orca.panels.handle('mindtree.distillConclusion', ({ treeId, nodeId }) =>
       distillConclusion(treeId, nodeId)
     ),

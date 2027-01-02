@@ -160,7 +160,10 @@ export interface MainViewBackend {
     referenceNodeIds?: string[],
     options?: { followUpInstruction?: string; target?: DispatchTarget }
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
-  refreshChatting(treeId?: string): Promise<{
+  refreshChatting(
+    treeId?: string,
+    options?: { includeRemoteRootTreeId?: string }
+  ): Promise<{
     tree?: MindTree
     trees?: MindTree[]
     changedNodeIds: string[]
@@ -169,6 +172,7 @@ export interface MainViewBackend {
     timedOutNodeIds?: string[]
     chattingNodeIds?: string[]
     unavailableDevices?: string[]
+    unavailableEnvironmentIds?: string[]
     autoClosedNodeIds?: string[]
   }>
   distillConclusion(
@@ -1913,7 +1917,13 @@ export async function startMainViewServer(
             : typeof body.treeId === 'string' && body.treeId.trim()
               ? body.treeId.trim()
               : undefined
-        const result = await backend.refreshChatting(treeId)
+        const includeRemoteRootTreeId =
+          typeof body.includeRemoteRootTreeId === 'string' && body.includeRemoteRootTreeId.trim()
+            ? body.includeRemoteRootTreeId.trim()
+            : undefined
+        const result = includeRemoteRootTreeId
+          ? await backend.refreshChatting(treeId, { includeRemoteRootTreeId })
+          : await backend.refreshChatting(treeId)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return

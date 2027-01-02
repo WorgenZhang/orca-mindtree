@@ -97,7 +97,8 @@ export function referenceReadCommand(
   return `orca agent read orca_session_id:${chatId}${flag} --limit 60 --json`
 }
 
-export function nodeEnvironment(node: MindNode, tree: MindTree): ProjectEnvironment | undefined {
+export function nodeEnvironment(node: MindNode | undefined, tree: MindTree): ProjectEnvironment | undefined {
+  if (!node) return undefined
   return (node.projectSession ?? (node.id === tree.rootId ? tree.rootProjectSession : undefined))?.environment
 }
 

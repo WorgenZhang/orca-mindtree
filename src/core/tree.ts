@@ -1413,15 +1413,16 @@ export function applyChatStatusRefresh(
   const nextNodes: Record<string, MindNode> = { ...tree.nodes }
 
   for (const node of Object.values(tree.nodes)) {
-    if (!node.chatId) continue
-    const cleanNodeChatId = normalizeChatId(node.chatId)
+    const rawChatId = node.chatId || (node.id === tree.rootId ? tree.rootChatId : undefined)
+    if (!rawChatId) continue
+    const cleanNodeChatId = normalizeChatId(rawChatId)
 
     // Project session branch: driven by single `orca worktree ps` snapshot, skipping Bot-specific queue signals
     if (getNodeSessionKind(node, tree) === 'project') {
       const environment = nodeEnvironment(node, tree)
       const key = projectSessionKey(cleanNodeChatId, environment)
       const snap = projectSnapshotsBySessionId?.[key] ??
-        (environment ? undefined : projectSnapshotsBySessionId?.[node.chatId])
+        (environment ? undefined : projectSnapshotsBySessionId?.[rawChatId])
       if (!snap) continue
 
       const incomingSaid = snap.lastSaid?.trim() ?? ''
@@ -1538,8 +1539,10 @@ export function applyChatStatusRefresh(
         }
       }
 
+      const existingRef =
+        node.projectSession ?? (node.id === tree.rootId ? tree.rootProjectSession : undefined)
       const { ref: mergedRef, changed: refChanged } = mergeProjectSessionSnapshotRef(
-        node.projectSession,
+        existingRef,
         snap
       )
       const needsInputChanged = nextProjectNeedsInput !== Boolean(node.projectNeedsInput)
@@ -1597,7 +1600,7 @@ export function applyChatStatusRefresh(
     if (!node.botName) continue
     const chats = chatsByBot[node.botName]
     if (!chats) continue
-    const matched = chats.find((c) => c.id === node.chatId || c.id === cleanNodeChatId)
+    const matched = chats.find((c) => c.id === rawChatId || c.id === cleanNodeChatId)
     if (!matched) continue
 
     const incomingSaid = matched.lastSaid?.trim() ?? ''
@@ -1987,13 +1990,33 @@ export function getChattingNodes(tree: MindTree): MindNode[] {
   )
 }
 
-export function getSyncableNodes(tree: MindTree): MindNode[] {
-  return Object.values(tree.nodes).filter(
-    (n) => {
-      if (!n.chatId) return false
-      if (n.id === tree.rootId) return Boolean(nodeEnvironment(n, tree))
-      return (getNodeSessionKind(n, tree) === 'project' || Boolean(n.botName)) &&
-        (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
-    }
+export interface GetSyncableNodesOptions {
+  /**
+   * Include a bound remote project root node even when the tree has no active/waiting
+   * non-root branches (used for manual refresh or explicit active-tree refresh).
+   * Defaults to `false` so archived/idle remote-root trees never keep background
+   * polling alive.
+   */
+  includeIdleRemoteRoot?: boolean
+}
+
+export function getSyncableNodes(tree: MindTree, options?: GetSyncableNodesOptions): MindNode[] {
+  const branches = Object.values(tree.nodes).filter(
+    (n) =>
+      n.id !== tree.rootId &&
+      Boolean(n.chatId) &&
+      (getNodeSessionKind(n, tree) === 'project' || Boolean(n.botName)) &&
+      (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
+  const root = tree.nodes[tree.rootId]
+  const hasBoundRemoteRoot = Boolean(
+    root &&
+      (root.chatId || tree.rootChatId) &&
+      getNodeSessionKind(root, tree) === 'project' &&
+      nodeEnvironment(root, tree)
+  )
+  if (hasBoundRemoteRoot && (branches.length > 0 || options?.includeIdleRemoteRoot === true)) {
+    return [root, ...branches]
+  }
+  return branches
 }

@@ -97,7 +97,7 @@ function harness(treeId: string, project = false) {
     setCleanup: (fn: () => void) => { cleanup = fn },
     applyState: () => {},
     getTree: () => tree,
-    toast: () => {}
+    toast: (_message: string, _isError?: boolean, _durationMs?: number) => {}
   }
   const find = (text: string) => [...all(root), ...footer].find((entry) => entry.textContent === text)!
   const input = (label: string) => all(root).find((entry) => entry.attributes['aria-label'] === label)!
@@ -336,6 +336,73 @@ describe('主线宽屏双栏两步向导弹窗实际接线（本地模拟 DOM）
     assert.ok(execTreeBlock.includes('overscroll-behavior: contain;'))
     assert.ok(css.includes('.mv-plan-external-list { max-height: 165px; overflow-y: auto; overscroll-behavior: contain;'))
     assert.ok(css.includes('.mv-plan-execution-preview { flex: 1 1 auto; min-height: 0; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain;'))
+  })
+
+  test('远端项目主线发回执行后点击「↗ 打开主线原窗」在状态提示与 Toast 中展示 manual_guide / workspace_only 指引', async () => {
+    const h = harness('ui-remote-project', true)
+    const remoteTree = h.getTree()
+    remoteTree.rootProjectSession = {
+      ...(remoteTree.rootProjectSession ?? { worktreeId: 'wt-1' }),
+      environment: { id: 'peer-a', name: '开发机' }
+    }
+    remoteTree.nodes[remoteTree.rootId].projectSession = { ...remoteTree.rootProjectSession }
+
+    const toasts: Array<{ message: string; isError?: boolean; durationMs?: number }> = []
+    h.host.toast = (message: string, isError?: boolean, durationMs?: number) => {
+      toasts.push({ message, isError, durationMs })
+    }
+
+    let openCall = 0
+    const baseApi = h.host.api
+    h.setApi(async (path, body) => {
+      if (path === '/api/main-plan/execution/preview') {
+        return { body: '预览正文', charCount: 4, sessionCount: 0, nodeCount: 1, warnings: [] }
+      }
+      if (path === '/api/main-plan/execution/send') {
+        return { tree: remoteTree, chatId: remoteTree.rootChatId, botName: '', state: { trees: [remoteTree] } }
+      }
+      if (path === '/api/chats/open') {
+        openCall += 1
+        if (openCall === 1) {
+          return {
+            ok: true,
+            mode: 'manual_guide',
+            workspaceName: 'orca-mindtree/main',
+            title: '远端主线会话',
+            message: '请在 Orca 侧栏选择「开发机」，打开「orca-mindtree/main」中的会话「远端主线会话」。'
+          }
+        }
+        return {
+          ok: true,
+          mode: 'workspace_only',
+          workspaceName: 'orca-mindtree/main',
+          title: '远端主线会话'
+        }
+      }
+      return { bots: [], chats: [] }
+    })
+    assert.ok(baseApi)
+
+    h.openExecution()
+    await h.flush()
+    assert.ok(h.input('目标主线项目会话').options[0].textContent.includes('开发机'))
+    await h.find('✨ 一键只选已定案精华').fire()
+    await h.flush()
+    await h.find('确认发回主线执行').fire()
+    await h.find('↗ 打开主线原窗').fire()
+
+    const statusEl = h.all().find((entry) => entry.attributes.role === 'status')!
+    assert.ok(statusEl.textContent.includes('开发机'))
+    assert.ok(statusEl.textContent.includes('远端主线会话'))
+    assert.equal(toasts.length, 1)
+    assert.equal(toasts[0].message, statusEl.textContent)
+    assert.equal(toasts[0].isError, false)
+
+    // Second click returning workspace_only without custom message builds fallback guidance
+    await h.find('↗ 打开主线原窗').fire()
+    assert.ok(statusEl.textContent.includes('已切到项目工作区'))
+    assert.equal(toasts.length, 2)
+    assert.equal(toasts[1].message, statusEl.textContent)
   })
 
   test('保存后无缝进入执行选材，默认带正文、不带自动汇总，确认发送禁用自动重试', async () => {

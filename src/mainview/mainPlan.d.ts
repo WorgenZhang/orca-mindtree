@@ -12,7 +12,7 @@ export interface MainPlanModalHost {
   setCleanup(dispose: () => void): void
   applyState(payload: unknown): void
   getTree(id: string): MindTree | undefined
-  toast(message: string, isError?: boolean): void
+  toast(message: string, isError?: boolean, durationMs?: number): void
 }
 export function openMainPlanEditor(tree: MindTree, host: MainPlanModalHost): void
 export function openMainExecutionModal(tree: MindTree, host: MainPlanModalHost): void

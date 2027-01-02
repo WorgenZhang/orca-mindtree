@@ -1,5 +1,6 @@
 // Shared by the sidebar, main canvas, dispatch and rebind dialogs. Each dialog
-// owns its request counter so a slow peer cannot replace a newer selection.
+// owns its request counter so a slow peer cannot replace a newer selection or
+// show a late toast after the dialog closes.
 export function createProjectPicker(input, request, onChange, warn) {
   const select = document.createElement('select')
   select.className = input.className
@@ -8,13 +9,18 @@ export function createProjectPicker(input, request, onChange, warn) {
   select.addEventListener('change', onChange)
   input.before(select)
   let revision = 0
+  let disposed = false
 
-  return async () => {
+  const fetchSessions = async () => {
+    if (disposed) return null
     const current = ++revision
+    const wasConnected = select.isConnected === true
     const scope = select.value || 'local'
+    const isStale = () =>
+      disposed || revision !== current || (wasConnected && select.isConnected === false)
     try {
       const page = await request(scope)
-      if (revision !== current) return null
+      if (isStale()) return null
       const devices = page.environments ?? []
       const options = [new Option('本机', 'local'), new Option('全部设备', 'all')]
       for (const { id, name } of devices) {
@@ -30,11 +36,16 @@ export function createProjectPicker(input, request, onChange, warn) {
       if (page.unavailable?.length) warn('暂时无法读取：' + page.unavailable.join('、'))
       return page.sessions ?? []
     } catch (err) {
-      if (revision !== current) return null
+      if (isStale()) return null
       warn('获取项目会话失败：' + err.message)
       return []
     }
   }
+  fetchSessions.dispose = () => {
+    disposed = true
+    revision += 1
+  }
+  return fetchSessions
 }
 
 export function sameSession(a, b) {
