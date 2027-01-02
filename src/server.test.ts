@@ -2292,6 +2292,109 @@ describe('MainView 本地 HTTP 服务鉴权、API、SSE 与页签复用', () => 
     }
   })
 
+  test('配对设备选择与建树保留来源，错误的设备参数不能静默绑定本机', async () => {
+    const { backend } = createInMemoryBackend([])
+    const environment = { id: 'peer-a', name: '开发机' }
+    backend.listProjectSessionPage = async (scope) => {
+      assert.equal(scope, environment.id)
+      return { environments: [environment], sessions: [], unavailable: [] }
+    }
+    const server = await startMainViewServer(backend)
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${server.token}`,
+      Origin: server.baseUrl
+    }
+    try {
+      const asset = await fetch(`${server.baseUrl}/assets/projectPicker.js`, { headers })
+      assert.ok(asset.ok && (await asset.text()).includes('createProjectPicker'))
+      const page = await fetch(`${server.baseUrl}/api/project-sessions?scope=peer-a`, { headers })
+      assert.deepEqual((await page.json()).environments, [environment])
+      const create = (env: unknown) => fetch(`${server.baseUrl}/api/trees/create`, {
+        method: 'POST', headers,
+        body: JSON.stringify({
+          title: '远端主线', rootSessionKind: 'project', rootChatId: 'project-1',
+          rootProjectSession: { environment: env, worktreeId: 'wt-one' }
+        })
+      })
+      assert.equal((await create({ id: 'local', name: '错误设备' })).status, 400)
+      assert.equal((await create(environment)).status, 200)
+      const { trees } = await backend.loadState()
+      assert.equal(trees.length, 1)
+      assert.deepEqual(trees[0].rootProjectSession?.environment, environment)
+      assert.deepEqual(trees[0].nodes[trees[0].rootId].projectSession?.environment, environment)
+
+      // External project-session picker is local-only: a remote node with the same sessionId
+      // MUST NOT hide the local session with that ID, while a local node with the same ID IS filtered out.
+      backend.listProjectSessions = async () => [
+        {
+          sessionId: 'project-1',
+          title: '同名本机会话',
+          state: 'done',
+          surface: 'chat',
+          worktreeId: 'wt-local',
+          worktreeSelector: 'id:wt-local',
+          isChildWorker: false,
+          updatedAt: 5_000
+        },
+        {
+          sessionId: 'project-local-used',
+          title: '已被本机节点占用',
+          state: 'done',
+          surface: 'chat',
+          worktreeId: 'wt-local-2',
+          worktreeSelector: 'id:wt-local-2',
+          isChildWorker: false,
+          updatedAt: 4_000
+        }
+      ]
+      const addLocalRes = await fetch(`${server.baseUrl}/api/nodes/add`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          treeId: trees[0].id,
+          parentId: trees[0].rootId,
+          title: '本机子节点',
+          role: 'explore'
+        })
+      })
+      assert.equal(addLocalRes.status, 200)
+      const stateAfterAdd = await backend.loadState()
+      const localChildId = stateAfterAdd.trees[0].nodes[trees[0].rootId].childrenOrder[0]
+      assert.ok(localChildId)
+      stateAfterAdd.trees[0].nodes[localChildId].chatId = 'project-local-used'
+      stateAfterAdd.trees[0].nodes[localChildId].sessionKind = 'project'
+      stateAfterAdd.trees[0].nodes[localChildId].projectSession = { worktreeId: 'wt-local-2' }
+      await backend.saveState(stateAfterAdd.trees, stateAfterAdd.prefs)
+
+      const extRes = await fetch(
+        `${server.baseUrl}/api/main-plan/external-chats?treeId=${encodeURIComponent(trees[0].id)}&sessionKind=project`,
+        { headers }
+      )
+      assert.equal(extRes.status, 200)
+      const extJson = (await extRes.json()) as { chats: Array<{ id: string }> }
+      assert.deepEqual(extJson.chats.map((c) => c.id), ['project-1'])
+
+      // POST /api/refresh forwards optional includeRemoteRootTreeId without breaking 1-arg mocks
+      const seenRefreshCalls: Array<{ treeId?: string; options?: { includeRemoteRootTreeId?: string } }> = []
+      backend.refreshChatting = async (treeId, options) => {
+        seenRefreshCalls.push({ treeId, options })
+        return { trees: (await backend.loadState()).trees, changedNodeIds: [], waitingNodeIds: [] }
+      }
+      const refRes = await fetch(`${server.baseUrl}/api/refresh`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ all: true, includeRemoteRootTreeId: trees[0].id })
+      })
+      assert.equal(refRes.status, 200)
+      assert.deepEqual(seenRefreshCalls, [
+        { treeId: undefined, options: { includeRemoteRootTreeId: trees[0].id } }
+      ])
+    } finally {
+      await server.close()
+    }
+  })
+
   test('Issue #4 HTTP 路由全覆盖：GET /api/project-sessions、项目根建树、重绑会话、项目节点定案严格跳过关窗、分层打开与合回主干 UI 入口', async () => {
     const closeCalls: Array<{ botName: string; chatId: string }> = []
     const openCalls: Array<{ botName: string; chatId: string; sessionKind?: string }> = []

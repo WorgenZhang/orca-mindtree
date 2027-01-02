@@ -454,3 +454,77 @@ export function formatConflictServerPreview(
 ): string
 export function createWriteConflictGuard(): WriteConflictGuard
 
+export function getSyncableNodes(
+  tree: MindTree | null | undefined,
+  options?: { includeIdleRemoteRoot?: boolean }
+): MindNode[]
+
+export function computeGlobalSyncDemand(trees: readonly MindTree[]): {
+  hasChatting: boolean
+  hasQueued: boolean
+  hasWaiting: boolean
+  hasAny: boolean
+}
+
+export interface RefreshFeedbackResult {
+  syncStatus: {
+    offline: boolean
+    text: string
+    title: string
+  }
+  toast: {
+    message: string
+    isError: boolean
+    durationMs?: number
+  } | null
+  activeUnavailable: string[]
+}
+
+export function getTreeRemoteEnvironmentsLocal(
+  tree: MindTree | null | undefined
+): Map<string, string>
+
+export interface UnavailableDevicesState {
+  names?: string[]
+  envIds?: string[]
+}
+
+export function computeActiveTreeSyncStatus(
+  activeTree: MindTree | null | undefined,
+  unavailableState?: UnavailableDevicesState
+): {
+  syncStatus: {
+    offline: boolean
+    text: string
+    title: string
+  }
+  activeUnavailable: string[]
+}
+
+export function reconcileSyncIndicatorElement(
+  syncDot: { classList: { add(c: string): void; remove(c: string): void; contains(c: string): boolean } } | null | undefined,
+  syncText: { textContent: string | null; title: string } | null | undefined,
+  activeTree: MindTree | null | undefined,
+  unavailableState?: UnavailableDevicesState
+): {
+  offline: boolean
+  text: string
+  title: string
+}
+
+export function evaluateRefreshFeedback(input?: {
+  res?: {
+    unavailableDevices?: string[]
+    unavailableEnvironmentIds?: string[]
+    waitingNodeIds?: string[]
+    queuedNodeIds?: string[]
+    timedOutNodeIds?: string[]
+    autoClosedNodeIds?: string[]
+    chattingNodeIds?: string[]
+    changedNodeIds?: string[]
+  }
+  silent?: boolean
+  hasSyncDemand?: boolean
+  activeTree?: MindTree | null
+}): RefreshFeedbackResult
+

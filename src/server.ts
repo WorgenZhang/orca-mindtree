@@ -47,6 +47,9 @@ import {
 } from './core/tree.ts'
 import {
   formatProjectSessionLocation,
+  isProjectEnvironment,
+  nodeEnvironment,
+  type ProjectSessionPage,
   getNodeSessionKind,
   isValidChatId,
   normalizeBranchRole,
@@ -118,6 +121,7 @@ export interface MainViewBackend {
   runWrite?<T>(fn: (tx: MainViewWriteTx) => Promise<T>): Promise<T>
   listBots(): Promise<BotInfo[]>
   listProjectSessions?(): Promise<ProjectSessionInfo[]>
+  listProjectSessionPage?(scope?: string): Promise<ProjectSessionPage>
   listChats(botName: string, includeClosed?: boolean): Promise<BotChatInfo[]>
   openChat(
     botName: string,
@@ -156,7 +160,10 @@ export interface MainViewBackend {
     referenceNodeIds?: string[],
     options?: { followUpInstruction?: string; target?: DispatchTarget }
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
-  refreshChatting(treeId?: string): Promise<{
+  refreshChatting(
+    treeId?: string,
+    options?: { includeRemoteRootTreeId?: string }
+  ): Promise<{
     tree?: MindTree
     trees?: MindTree[]
     changedNodeIds: string[]
@@ -164,6 +171,8 @@ export interface MainViewBackend {
     queuedNodeIds?: string[]
     timedOutNodeIds?: string[]
     chattingNodeIds?: string[]
+    unavailableDevices?: string[]
+    unavailableEnvironmentIds?: string[]
     autoClosedNodeIds?: string[]
   }>
   distillConclusion(
@@ -369,6 +378,7 @@ function parseProjectSessionRefInput(raw: unknown): ProjectSessionRef | null {
     const val = obj[key]
     return typeof val === 'string' && val.trim() ? val.trim() : undefined
   }
+  if (obj.environment !== undefined && !isProjectEnvironment(obj.environment)) return null
   const rawSurface = pickStr('surface')
   const surface = rawSurface === 'terminal' || rawSurface === 'chat' ? rawSurface : undefined
   return {
@@ -378,6 +388,8 @@ function parseProjectSessionRefInput(raw: unknown): ProjectSessionRef | null {
     ...(pickStr('workspaceName') ? { workspaceName: pickStr('workspaceName') } : {}),
     ...(pickStr('agentType') ? { agentType: pickStr('agentType') } : {}),
     ...(surface ? { surface } : {}),
+    ...(obj.environment ? { environment: { id: obj.environment.id, name: obj.environment.name } } : {}),
+    ...(obj.environment && pickStr('runtimeState') ? { runtimeState: pickStr('runtimeState') } : {}),
     ...(pickStr('hostId') ? { hostId: pickStr('hostId') } : {}),
     ...(pickStr('terminalHandle') ? { terminalHandle: pickStr('terminalHandle') } : {})
   }
@@ -438,7 +450,7 @@ const DEFAULT_ASSETS_DIR = fileURLToPath(new URL('./mainview', import.meta.url))
 
 async function computeAssetVersion(assetsDir: string): Promise<string> {
   const hash = crypto.createHash('sha256')
-  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js', 'mainPlan.js']
+  const assetFiles = ['index.html', 'styles.css', 'app.js', 'replyPreview.js', 'mainPlan.js', 'projectPicker.js']
   let hashedAny = false
   for (const fileName of assetFiles) {
     try {
@@ -598,6 +610,11 @@ export async function startMainViewServer(
       if (method === 'GET' && url.pathname === '/assets/replyPreview.js') {
         const js = await readAsset('replyPreview.js')
         sendText(res, 200, 'application/javascript; charset=utf-8', js)
+        return
+      }
+
+      if (method === 'GET' && url.pathname === '/assets/projectPicker.js') {
+        sendText(res, 200, 'application/javascript; charset=utf-8', await readAsset('projectPicker.js'))
         return
       }
 
@@ -1713,8 +1730,11 @@ export async function startMainViewServer(
       }
 
       if (method === 'GET' && url.pathname === '/api/project-sessions') {
-        const sessions = backend.listProjectSessions ? await backend.listProjectSessions() : []
-        sendJson(res, 200, { ok: true, sessions })
+        const scope = url.searchParams.get('scope') ?? 'local'
+        const page = backend.listProjectSessionPage
+          ? await backend.listProjectSessionPage(scope)
+          : { sessions: await backend.listProjectSessions?.() ?? [] }
+        sendJson(res, 200, { ok: true, ...page })
         return
       }
 
@@ -1897,7 +1917,13 @@ export async function startMainViewServer(
             : typeof body.treeId === 'string' && body.treeId.trim()
               ? body.treeId.trim()
               : undefined
-        const result = await backend.refreshChatting(treeId)
+        const includeRemoteRootTreeId =
+          typeof body.includeRemoteRootTreeId === 'string' && body.includeRemoteRootTreeId.trim()
+            ? body.includeRemoteRootTreeId.trim()
+            : undefined
+        const result = includeRemoteRootTreeId
+          ? await backend.refreshChatting(treeId, { includeRemoteRootTreeId })
+          : await backend.refreshChatting(treeId)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return
@@ -1942,7 +1968,11 @@ export async function startMainViewServer(
         if (!botName && !project) { sendJson(res, 200, { ok: true, bots: await backend.listBots() }); return }
         const current = await backend.loadState()
         const tree = current.trees.find((entry) => entry.id === url.searchParams.get('treeId'))
-        const used = new Set(tree ? [tree.rootChatId, ...Object.values(tree.nodes).map((node) => node.chatId)].filter(Boolean).map((id) => normalizeChatId(String(id))) : [])
+        // The external-chat picker is local. A paired node with the same ID does not occupy it.
+        const used = new Set(tree ? Object.values(tree.nodes)
+          .filter((node) => !nodeEnvironment(node, tree))
+          .map((node) => node.chatId || (node.id === tree.rootId ? tree.rootChatId : undefined))
+          .filter(Boolean).map((id) => normalizeChatId(String(id))) : [])
         if (project) {
           const sessions = backend.listProjectSessions ? await backend.listProjectSessions() : []
           const chats = sessions.filter((session) => !used.has(normalizeChatId(session.sessionId))).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40).map((session) => ({ id: session.sessionId, title: `💻 ${session.title || formatProjectSessionLocation(session) || '项目会话'}`, closed: session.sleeping, lastActivityAt: session.updatedAt }))

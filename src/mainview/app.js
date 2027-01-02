@@ -1,3 +1,4 @@
+import { createProjectPicker, sameSession } from './projectPicker.js'
 import { formatReplyPreviewInline, renderReplyPreviewHtml } from './replyPreview.js'
 import { getMainPlanDisplayConclusion, hasMainPlanContent, openMainPlanEditor, openMainExecutionModal } from './mainPlan.js'
 
@@ -100,7 +101,6 @@ const state = {
   decisionActionBusy: false,
   searchQuery: '',
   botsCache: [],
-  projectSessionsCache: [],
   pollingBusy: false,
   lastInteractionAt: Date.now()
 }
@@ -165,6 +165,9 @@ let toastTimer = null
 let pollTimer = null
 let pollIntervalMs = null
 let lastRefreshFinishedAt = 0
+const REMOTE_ROOT_OPPORTUNISTIC_COOLDOWN_MS = 60_000
+const lastRemoteRootRefreshByTreeId = new Map()
+let lastUnavailableDevices = { names: [], envIds: [] }
 let nodePatchTimer = null
 let pendingNodePatch = null
 let eventSource = null
@@ -947,6 +950,11 @@ function getNodeSessionKindLocal(node, tree) {
 
 function formatProjectSessionLocationLocal(ref) {
   if (!ref) return ''
+  const location = formatWorkspaceLocationLocal(ref)
+  return ref.environment ? `${ref.environment.name} · ${location}` : location
+}
+
+function formatWorkspaceLocationLocal(ref) {
   const repo = typeof ref.repoName === 'string' ? ref.repoName.trim() : ''
   const ws = typeof ref.workspaceName === 'string' ? ref.workspaceName.trim() : ''
   if (repo && ws) return repo === ws ? repo : `${repo}/${ws}`
@@ -993,7 +1001,10 @@ function getNodeTargetLabelLocal(node, tree, options = {}) {
       options.withAgent && ref && typeof ref.agentType === 'string' && ref.agentType.trim()
         ? `（${ref.agentType.trim()}）`
         : ''
-    const base = `${loc}${agent}`
+    const runtime = isRoot && ref?.environment && ref.runtimeState
+      ? `${formatProjectSessionStateBadgeLocal({ state: ref.runtimeState, sleeping: ref.runtimeState === 'sleeping' })} · `
+      : ''
+    const base = `${runtime}${loc}${agent}`
     return options.withIcon ? `💻 ${base}` : base
   }
   const botName = (
@@ -1004,6 +1015,16 @@ function getNodeTargetLabelLocal(node, tree, options = {}) {
   return options.withIcon ? `🤖 ${botName}` : botName
 }
 
+function projectKey(id, ref) {
+  const sid = normalizeDispatchChatId(id)
+  return ref?.environment ? `${ref.environment.id}:${sid}` : sid
+}
+
+function nodeProjectKey(tree, node) {
+  const ref = node.projectSession || (node.id === tree.rootId ? tree.rootProjectSession : undefined)
+  return projectKey(getDispatchNodeEffectiveChatId(tree, node), ref)
+}
+
 export function findOccupiedProjectSessionsInTree(tree, excludeNodeIds = []) {
   const occupied = new Map()
   if (!tree || !tree.nodes) return occupied
@@ -1012,7 +1033,7 @@ export function findOccupiedProjectSessionsInTree(tree, excludeNodeIds = []) {
     if (!node || excludeSet.has(node.id)) continue
     const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
     if (!isValidDispatchChatId(rawChatId)) continue
-    const cleanId = normalizeDispatchChatId(rawChatId)
+    const cleanId = nodeProjectKey(tree, node)
     if (!occupied.has(cleanId)) {
       occupied.set(cleanId, { nodeId: node.id, title: node.title || '未命名节点' })
     }
@@ -1304,7 +1325,7 @@ export function sanitizeDispatchReferenceNodeIds(tree, excludeNodeIds, reference
     if (!node) continue
     const rawChatId = getDispatchNodeEffectiveChatId(tree, node)
     if (!isValidDispatchChatId(rawChatId)) continue
-    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    const cleanChatId = nodeProjectKey(tree, node)
     if (seenChatIds.has(cleanChatId)) continue
     seenChatIds.add(cleanChatId)
     out.push(id)
@@ -2318,28 +2339,219 @@ function getChattingNodes(tree) {
   )
 }
 
-function getSyncableNodes(tree) {
-  return Object.values(tree.nodes).filter(
+function getRemoteRootEnvironmentLocal(tree) {
+  if (!tree || !tree.nodes) return null
+  const root = tree.nodes[tree.rootId]
+  if (!root) return null
+  if (!(root.chatId || tree.rootChatId)) return null
+  if (getNodeSessionKindLocal(root, tree) !== 'project') return null
+  return (root.projectSession || tree.rootProjectSession)?.environment || null
+}
+
+function hasBoundRemoteRootLocal(tree) {
+  return Boolean(getRemoteRootEnvironmentLocal(tree))
+}
+
+export function getSyncableNodes(tree, options = {}) {
+  if (!tree || !tree.nodes) return []
+  const branches = Object.values(tree.nodes).filter(
     (n) =>
       n.id !== tree.rootId &&
       Boolean(n.chatId) &&
       (getNodeSessionKindLocal(n, tree) === 'project' || Boolean(n.botName)) &&
       (n.status === 'chatting' || n.status === 'queued' || n.status === 'waiting')
   )
+  const root = tree.nodes[tree.rootId]
+  const rootEnv = getRemoteRootEnvironmentLocal(tree)
+  if (
+    root &&
+    rootEnv &&
+    (options.includeIdleRemoteRoot === true ||
+      branches.some((branch) => branch?.projectSession?.environment?.id === rootEnv.id))
+  ) {
+    return [root, ...branches]
+  }
+  return branches
 }
 
-function getGlobalSyncDemand() {
+export function computeGlobalSyncDemand(trees) {
   let hasChatting = false
   let hasQueued = false
   let hasWaiting = false
-  for (const tree of state.trees) {
+  for (const tree of trees || []) {
     for (const node of getSyncableNodes(tree)) {
+      if (node.id === tree.rootId) continue
       if (node.status === 'chatting') hasChatting = true
       else if (node.status === 'queued') hasQueued = true
       else if (node.status === 'waiting') hasWaiting = true
     }
   }
   return { hasChatting, hasQueued, hasWaiting, hasAny: hasChatting || hasQueued || hasWaiting }
+}
+
+function getGlobalSyncDemand() {
+  return computeGlobalSyncDemand(state.trees)
+}
+
+export function getTreeRemoteEnvironmentsLocal(tree) {
+  const envs = new Map()
+  if (!tree || !tree.nodes) return envs
+  const add = (env) => {
+    if (env && typeof env.id === 'string' && env.id) {
+      envs.set(env.id, typeof env.name === 'string' && env.name.trim() ? env.name.trim() : env.id)
+    }
+  }
+  add(getRemoteRootEnvironmentLocal(tree))
+  for (const node of Object.values(tree.nodes)) {
+    if (!node || node.id === tree.rootId) continue
+    // Exclude terminal (decided/rejected) and un-dispatched (todo) historical remote branches
+    if (node.status !== 'chatting' && node.status !== 'queued' && node.status !== 'waiting') continue
+    if (!node.chatId) continue
+    if (getNodeSessionKindLocal(node, tree) !== 'project') continue
+    add(node.projectSession?.environment)
+  }
+  return envs
+}
+
+export function computeActiveTreeSyncStatus(activeTree, unavailableState = {}) {
+  const names = Array.isArray(unavailableState?.names)
+    ? unavailableState.names.filter(Boolean)
+    : []
+  const envIds = Array.isArray(unavailableState?.envIds)
+    ? unavailableState.envIds.filter(Boolean)
+    : []
+  const activeEnvs = getTreeRemoteEnvironmentsLocal(activeTree)
+
+  // Only mark the top sync indicator red when the currently viewed tree actually
+  // relies on one of the unavailable paired devices.
+  let activeUnavailable = []
+  if (activeEnvs.size > 0 && (names.length > 0 || envIds.length > 0)) {
+    if (envIds.length > 0) {
+      activeUnavailable = Array.from(
+        new Set(
+          envIds
+            .filter((id) => activeEnvs.has(id))
+            .map((id) => activeEnvs.get(id))
+        )
+      )
+    } else {
+      const activeNames = new Set(activeEnvs.values())
+      activeUnavailable = names.filter((name) => activeNames.has(name))
+    }
+  }
+
+  const syncStatus =
+    activeUnavailable.length > 0
+      ? { offline: true, text: '部分设备未同步', title: activeUnavailable.join('、') }
+      : { offline: false, text: '已实时同步', title: '' }
+
+  return { syncStatus, activeUnavailable }
+}
+
+export function reconcileSyncIndicatorElement(syncDot, syncText, activeTree, unavailableState) {
+  if (!syncDot || !syncText) return { offline: false, text: '', title: '' }
+  if (syncText.textContent === '后台已断开' || syncText.textContent === '等待重连…') {
+    return {
+      offline: syncDot.classList.contains('is-offline'),
+      text: syncText.textContent,
+      title: syncText.title || ''
+    }
+  }
+  const { syncStatus } = computeActiveTreeSyncStatus(activeTree, unavailableState)
+  if (syncStatus.offline) {
+    syncDot.classList.add('is-offline')
+    syncText.textContent = syncStatus.text
+    syncText.title = syncStatus.title
+  } else if (syncText.textContent === '部分设备未同步') {
+    syncDot.classList.remove('is-offline')
+    syncText.textContent = '已实时同步'
+    syncText.title = ''
+  }
+  return syncStatus
+}
+
+export function evaluateRefreshFeedback({
+  res = {},
+  silent = false,
+  hasSyncDemand = false,
+  activeTree = null
+} = {}) {
+  const unavailable = Array.isArray(res.unavailableDevices)
+    ? res.unavailableDevices.filter(Boolean)
+    : []
+  const unavailableEnvIds = Array.isArray(res.unavailableEnvironmentIds)
+    ? res.unavailableEnvironmentIds.filter(Boolean)
+    : []
+  const { syncStatus, activeUnavailable } = computeActiveTreeSyncStatus(activeTree, {
+    names: unavailable,
+    envIds: unavailableEnvIds
+  })
+
+  const waitingIds = Array.isArray(res.waitingNodeIds) ? res.waitingNodeIds : []
+  const queuedIds = Array.isArray(res.queuedNodeIds) ? res.queuedNodeIds : []
+  const timedOutIds = Array.isArray(res.timedOutNodeIds) ? res.timedOutNodeIds : []
+  const autoClosedIds = Array.isArray(res.autoClosedNodeIds) ? res.autoClosedNodeIds : []
+  const chattingIds = Array.isArray(res.chattingNodeIds) ? res.chattingNodeIds : []
+  const changedIds = Array.isArray(res.changedNodeIds) ? res.changedNodeIds : []
+
+  let progressToast = null
+  if (waitingIds.length > 0) {
+    progressToast = {
+      message:
+        autoClosedIds.length > 0
+          ? `🟡 ${waitingIds.length} 个分叉已回复完成，等你拍板（已自动收起 ${autoClosedIds.length} 个子聊窗）`
+          : `🟡 ${waitingIds.length} 个分叉已回复完成，等你拍板`,
+      isError: false
+    }
+  } else if (timedOutIds.length > 0) {
+    progressToast = {
+      message: `⚠️ ${timedOutIds.length} 个分叉接力已超时未触发，建议查看`,
+      isError: false,
+      durationMs: 4200
+    }
+  } else if (queuedIds.length > 0) {
+    progressToast = {
+      message: `⏳ ${queuedIds.length} 个分叉已进入等待执行`,
+      isError: false
+    }
+  } else if (chattingIds.length > 0) {
+    progressToast = {
+      message: `🔵 ${chattingIds.length} 个分叉已重新开始执行`,
+      isError: false
+    }
+  } else if (changedIds.length > 0) {
+    progressToast = {
+      message: `🟡 ${changedIds.length} 个分叉状态已更新`,
+      isError: false
+    }
+  }
+
+  // Only surface offline-peer warnings for devices relevant to the currently viewed tree
+  // so viewing a pure local tree stays completely free of unrelated historical peer errors.
+  const relevantUnavailable = activeUnavailable
+
+  let toast = null
+  if (progressToast && relevantUnavailable.length > 0 && !silent) {
+    toast = {
+      message: `${progressToast.message}；未能同步 ${relevantUnavailable.join('、')}（已保留上次状态）`,
+      isError: false,
+      durationMs: Math.max(progressToast.durationMs || 0, 5200)
+    }
+  } else if (progressToast) {
+    toast = progressToast
+  } else if (relevantUnavailable.length > 0 && !silent) {
+    toast = {
+      message: `未能同步 ${relevantUnavailable.join('、')}，已保留上次状态`,
+      isError: true
+    }
+  } else if (!silent) {
+    toast = {
+      message: hasSyncDemand ? '已同步全部节点最新状态' : '已刷新最新脉络数据',
+      isError: false
+    }
+  }
+
+  return { syncStatus, toast, activeUnavailable }
 }
 
 function searchTreesLocal(trees, query) {
@@ -2349,6 +2561,7 @@ function searchTreesLocal(trees, query) {
   const matchesProjRef = (ref) => {
     if (!ref) return false
     return (
+      (ref.environment?.name || '').toLowerCase().includes(q) ||
       (ref.repoName || '').toLowerCase().includes(q) ||
       (ref.workspaceName || '').toLowerCase().includes(q) ||
       (ref.agentType || '').toLowerCase().includes(q)
@@ -2577,6 +2790,7 @@ function applyServerState(payload, opts = {}) {
     state.revision = Math.floor(payload.revision)
   }
   state.trees = [...payload.trees].sort((a, b) => b.updatedAt - a.updatedAt)
+  pruneUnavailableDevicesForTrees(state.trees)
   if (payload.layouts && typeof payload.layouts === 'object') {
     state.layouts = payload.layouts
   }
@@ -2590,6 +2804,7 @@ function applyServerState(payload, opts = {}) {
   if (state.trees.length === 0) {
     state.activeTreeId = null
     state.selectedNodeId = null
+    reconcilePartialSyncIndicator(null)
     requestTreeAutoFit()
     render()
     ensurePollingState()
@@ -2602,6 +2817,7 @@ function applyServerState(payload, opts = {}) {
   const treeSwitched = state.activeTreeId !== target.id
   state.activeTreeId = target.id
   syncUrlActiveTree(target.id)
+  reconcilePartialSyncIndicator(target)
 
   if (opts.selectNodeId && target.nodes[opts.selectNodeId]) {
     state.selectedNodeId = opts.selectNodeId
@@ -3380,6 +3596,7 @@ function renderTreePopover() {
       state.selectedNodeId = tree.rootId
       syncUrlActiveTree(tree.id)
       if (switched) {
+        reconcilePartialSyncIndicator(tree)
         requestTreeAutoFit()
       }
       render()
@@ -4816,16 +5033,10 @@ async function ensureBotsLoaded() {
   }
 }
 
-async function fetchProjectSessions(force = false) {
-  if (!force && state.projectSessionsCache.length > 0) return state.projectSessionsCache
-  try {
-    const res = await apiRequest('/api/project-sessions')
-    state.projectSessionsCache = Array.isArray(res.sessions) ? res.sessions : []
-    return state.projectSessionsCache
-  } catch (err) {
-    showToast(`获取项目会话列表失败：${err.message}`, true)
-    return []
-  }
+function projectPicker(input, onChange) {
+  return createProjectPicker(input,
+    (scope) => apiRequest('/api/project-sessions?scope=' + encodeURIComponent(scope)),
+    onChange, (message) => showToast(message, true))
 }
 
 function toProjectSessionRefLocal(session) {
@@ -4836,6 +5047,9 @@ function toProjectSessionRefLocal(session) {
     ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
     ...(session.agentType ? { agentType: session.agentType } : {}),
     surface: session.surface,
+    ...(session.environment ? {
+      environment: session.environment, runtimeState: session.sleeping ? 'sleeping' : session.state
+    } : {}),
     ...(session.hostId ? { hostId: session.hostId } : {}),
     ...(session.terminalHandle ? { terminalHandle: session.terminalHandle } : {})
   }
@@ -5123,41 +5337,81 @@ async function handlePendingConclusionAction(action, { force = false } = {}) {
   }
 }
 
-async function handleRefresh(silent = false) {
+function pruneUnavailableDevicesForTrees(trees) {
+  if (lastUnavailableDevices.envIds.length === 0 && lastUnavailableDevices.names.length === 0) return
+  const knownIds = new Set()
+  const knownNames = new Set()
+  for (const t of trees || []) {
+    for (const [id, name] of getTreeRemoteEnvironmentsLocal(t).entries()) {
+      knownIds.add(id)
+      knownNames.add(name)
+    }
+  }
+  lastUnavailableDevices = {
+    envIds: lastUnavailableDevices.envIds.filter((id) => knownIds.has(id)),
+    names: lastUnavailableDevices.names.filter((name) => knownNames.has(name))
+  }
+}
+
+function reconcilePartialSyncIndicator(activeTree) {
+  reconcileSyncIndicatorElement(dom.syncDot, dom.syncText, activeTree, lastUnavailableDevices)
+}
+
+function shouldRefreshActiveIdleRemoteRoot(tree, now = Date.now()) {
+  if (!hasBoundRemoteRootLocal(tree)) return false
+  if (getSyncableNodes(tree).some((n) => n.id === tree.rootId)) return false
+  const lastAt = lastRemoteRootRefreshByTreeId.get(tree.id) ?? 0
+  return now - lastAt >= REMOTE_ROOT_OPPORTUNISTIC_COOLDOWN_MS
+}
+
+async function handleRefresh(silent = false, options = {}) {
   const demand = getGlobalSyncDemand()
   if (state.pollingBusy) return
+  const activeTree = getActiveTree()
+  const singleTreeId =
+    typeof options.treeId === 'string' && options.treeId.trim() ? options.treeId.trim() : null
+  const activeHasRemoteEnv = getTreeRemoteEnvironmentsLocal(activeTree).size > 0
+  const includeRemoteRootTreeId =
+    typeof options.includeRemoteRootTreeId === 'string' && options.includeRemoteRootTreeId.trim()
+      ? options.includeRemoteRootTreeId.trim()
+      : !silent && !singleTreeId && activeHasRemoteEnv && activeTree
+        ? activeTree.id
+        : undefined
+  if (!demand.hasAny && silent && !singleTreeId && !includeRemoteRootTreeId) return
+
   state.pollingBusy = true
   dom.btnRefresh.disabled = true
   try {
-    if (demand.hasAny || !silent) {
-      const res = await apiRequest('/api/refresh', { body: { all: true } })
-      lastRefreshFinishedAt = Date.now()
-      dom.syncDot.classList.remove('is-offline')
-      dom.syncText.textContent = '已实时同步'
-      applyServerState(res.state)
-      const waitingIds = Array.isArray(res.waitingNodeIds) ? res.waitingNodeIds : []
-      const queuedIds = Array.isArray(res.queuedNodeIds) ? res.queuedNodeIds : []
-      const timedOutIds = Array.isArray(res.timedOutNodeIds) ? res.timedOutNodeIds : []
-      const autoClosedIds = Array.isArray(res.autoClosedNodeIds) ? res.autoClosedNodeIds : []
-      const chattingIds = Array.isArray(res.chattingNodeIds) ? res.chattingNodeIds : []
-      const changedIds = Array.isArray(res.changedNodeIds) ? res.changedNodeIds : []
-      if (waitingIds.length > 0) {
-        showToast(
-          autoClosedIds.length > 0
-            ? `🟡 ${waitingIds.length} 个分叉已回复完成，等你拍板（已自动收起 ${autoClosedIds.length} 个子聊窗）`
-            : `🟡 ${waitingIds.length} 个分叉已回复完成，等你拍板`
-        )
-      } else if (timedOutIds.length > 0) {
-        showToast(`⚠️ ${timedOutIds.length} 个分叉接力已超时未触发，建议查看`, false, 4200)
-      } else if (queuedIds.length > 0) {
-        showToast(`⏳ ${queuedIds.length} 个分叉已进入等待执行`)
-      } else if (chattingIds.length > 0) {
-        showToast(`🔵 ${chattingIds.length} 个分叉已重新开始执行`)
-      } else if (changedIds.length > 0) {
-        showToast(`🟡 ${changedIds.length} 个分叉状态已更新`)
-      } else if (!silent) {
-        showToast(demand.hasAny ? '已同步全部节点最新状态' : '已刷新最新脉络数据')
-      }
+    const requestBody = singleTreeId
+      ? { treeId: singleTreeId }
+      : includeRemoteRootTreeId
+        ? { all: true, includeRemoteRootTreeId }
+        : { all: true }
+    const res = await apiRequest('/api/refresh', { body: requestBody })
+    lastRefreshFinishedAt = Date.now()
+    if (singleTreeId) {
+      lastRemoteRootRefreshByTreeId.set(singleTreeId, lastRefreshFinishedAt)
+    } else if (includeRemoteRootTreeId && hasBoundRemoteRootLocal(activeTree)) {
+      lastRemoteRootRefreshByTreeId.set(includeRemoteRootTreeId, lastRefreshFinishedAt)
+    }
+    lastUnavailableDevices = {
+      names: Array.isArray(res.unavailableDevices) ? res.unavailableDevices.filter(Boolean) : [],
+      envIds: Array.isArray(res.unavailableEnvironmentIds)
+        ? res.unavailableEnvironmentIds.filter(Boolean)
+        : []
+    }
+    applyServerState(res.state)
+    const feedback = evaluateRefreshFeedback({
+      res,
+      silent,
+      hasSyncDemand: demand.hasAny || Boolean(singleTreeId || includeRemoteRootTreeId),
+      activeTree: getActiveTree()
+    })
+    dom.syncDot.classList.toggle('is-offline', feedback.syncStatus.offline)
+    dom.syncText.textContent = feedback.syncStatus.text
+    dom.syncText.title = feedback.syncStatus.title
+    if (feedback.toast) {
+      showToast(feedback.toast.message, feedback.toast.isError, feedback.toast.durationMs)
     }
   } catch (err) {
     console.warn('[MindTree] 刷新节点状态失败:', err)
@@ -5176,9 +5430,24 @@ async function handleRefresh(silent = false) {
 function triggerOpportunisticRefresh(minIntervalMs = 3_000) {
   if (document.visibilityState === 'hidden') return
   if (state.pollingBusy) return
-  if (!getGlobalSyncDemand().hasAny) return
-  if (Date.now() - lastRefreshFinishedAt < minIntervalMs) return
-  void handleRefresh(true)
+  const now = Date.now()
+  const activeTree = getActiveTree()
+  const wantsActiveRemoteRoot = shouldRefreshActiveIdleRemoteRoot(activeTree, now)
+  if (getGlobalSyncDemand().hasAny) {
+    if (now - lastRefreshFinishedAt < minIntervalMs) return
+    if (wantsActiveRemoteRoot && activeTree) {
+      lastRemoteRootRefreshByTreeId.set(activeTree.id, now)
+    }
+    void handleRefresh(
+      true,
+      wantsActiveRemoteRoot && activeTree ? { includeRemoteRootTreeId: activeTree.id } : {}
+    )
+    return
+  }
+  if (wantsActiveRemoteRoot && activeTree) {
+    lastRemoteRootRefreshByTreeId.set(activeTree.id, now)
+    void handleRefresh(true, { treeId: activeTree.id })
+  }
 }
 
 function ensurePollingState() {
@@ -5358,7 +5627,7 @@ async function openNewTreeModal() {
 
   const projListEl = document.createElement('div')
   projListEl.className = 'mv-chat-list'
-  projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">切换到项目会话后自动扫描本地活跃会话…</div>`
+  projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">切换到项目会话后自动扫描活跃会话…</div>`
 
   projField.append(projSearchInput, projControls, projListEl)
   projectPane.appendChild(projField)
@@ -5412,7 +5681,7 @@ async function openNewTreeModal() {
     if (filtered.length === 0) {
       const msg =
         loadedProjectSessions.length === 0
-          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开至少一个会话）'
+          ? '当前未检测到项目会话（请先在 Orca 项目工作区打开至少一个会话）'
           : !showWorkers && workerCount > 0
             ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker，可勾选上方开关展开）`
             : '没有匹配筛选条件的项目会话'
@@ -5423,7 +5692,7 @@ async function openNewTreeModal() {
     for (const session of filtered.slice(0, 45)) {
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedProjectSession, session) ? ' is-selected' : ''}`
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
       const loc = formatProjectSessionLocationLocal(toProjectSessionRefLocal(session)) || '项目工作区'
@@ -5458,16 +5727,15 @@ async function openNewTreeModal() {
     }
   }
 
-  const loadProjectSessions = async (force = false) => {
-    projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
-    loadedProjectSessions = await fetchProjectSessions(force)
+  const fetchSessions = projectPicker(projSearchInput, () => void loadProjectSessions())
+  const loadProjectSessions = async () => {
+    selectedProjectSession = null
+    loadedProjectSessions = []
+    projListEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描项目会话…</div>`
+    const sessions = await fetchSessions()
+    if (!sessions) return
+    loadedProjectSessions = sessions
     projectSessionsLoaded = true
-    if (
-      selectedProjectSession &&
-      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
-    ) {
-      selectedProjectSession = null
-    }
     renderProjectList()
   }
 
@@ -5481,7 +5749,7 @@ async function openNewTreeModal() {
     botPane.hidden = !isBot
     projectPane.hidden = isBot
     if (!isBot && !projectSessionsLoaded) {
-      void loadProjectSessions(true)
+      void loadProjectSessions()
     }
   }
 
@@ -5489,7 +5757,7 @@ async function openNewTreeModal() {
   tabProject.addEventListener('click', () => setActiveMode('project'))
   projSearchInput.addEventListener('input', () => renderProjectList())
   childWorkerChk.addEventListener('change', () => renderProjectList())
-  btnProjRefresh.addEventListener('click', () => void loadProjectSessions(true))
+  btnProjRefresh.addEventListener('click', () => void loadProjectSessions())
 
   const btnCancel = document.createElement('button')
   btnCancel.type = 'button'
@@ -5560,6 +5828,9 @@ async function openNewTreeModal() {
   })
 
   openModal('新建决策脉络', wrap, [btnCancel, btnCreate])
+  activeModalCleanup = () => {
+    fetchSessions.dispose()
+  }
 
   const loadChats = async (botName) => {
     selectedChat = null
@@ -5665,7 +5936,7 @@ async function openRebindProjectSessionModal(tree, node) {
   const listEl = document.createElement('div')
   listEl.className = 'mv-chat-list'
   listEl.style.maxHeight = '260px'
-  listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
+  listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描项目会话…</div>`
 
   wrap.append(info, searchInput, controls, listEl)
 
@@ -5712,10 +5983,10 @@ async function openRebindProjectSessionModal(tree, node) {
     }
 
     for (const session of filtered.slice(0, 45)) {
-      const occupant = occupiedMap.get(normalizeDispatchChatId(session.sessionId))
+      const occupant = occupiedMap.get(projectKey(session.sessionId, session))
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedSession, session) ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
       opt.disabled = Boolean(occupant)
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
@@ -5754,13 +6025,15 @@ async function openRebindProjectSessionModal(tree, node) {
     }
   }
 
+  const fetchSessions = projectPicker(searchInput, () => void loadList())
   const loadList = async () => {
-    listEl.innerHTML = `<div class="mv-muted" style="padding:10px;">正在扫描本地项目会话…</div>`
-    loadedSessions = await fetchProjectSessions(true)
-    if (selectedSession && !loadedSessions.some((s) => s.sessionId === selectedSession.sessionId)) {
-      selectedSession = null
-      btnSave.disabled = true
-    }
+    selectedSession = null
+    loadedSessions = []
+    btnSave.disabled = true
+    listEl.textContent = '正在扫描项目会话…'
+    const sessions = await fetchSessions()
+    if (!sessions) return
+    loadedSessions = sessions
     renderList()
   }
 
@@ -5796,6 +6069,9 @@ async function openRebindProjectSessionModal(tree, node) {
   })
 
   openModal('🔄 重绑项目会话', wrap, [btnCancel, btnSave])
+  activeModalCleanup = () => {
+    fetchSessions.dispose()
+  }
   void loadList()
 }
 
@@ -6817,7 +7093,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     if (filtered.length === 0) {
       const msg =
         loadedProjectSessions.length === 0
-          ? '当前未检测到本地项目会话（请先在 Orca 项目工作区打开会话）'
+          ? '当前未检测到项目会话（请先在 Orca 项目工作区打开会话）'
           : !showProjectChildWorkers && workerCount > 0
             ? `没有匹配的非子 Worker 会话（已折叠 ${workerCount} 个临时子 Worker）`
             : '没有匹配筛选条件的项目会话'
@@ -6826,10 +7102,10 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     }
 
     for (const session of filtered.slice(0, 40)) {
-      const occupant = occupiedProjectSessions.get(normalizeDispatchChatId(session.sessionId))
+      const occupant = occupiedProjectSessions.get(projectKey(session.sessionId, session))
       const opt = document.createElement('button')
       opt.type = 'button'
-      opt.className = `mv-chat-option${selectedProjectSession?.sessionId === session.sessionId ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
+      opt.className = `mv-chat-option${sameSession(selectedProjectSession, session) ? ' is-selected' : ''}${occupant ? ' is-occupied' : ''}`
       opt.disabled = Boolean(occupant)
       const surfaceIcon = session.surface === 'terminal' ? '⌨️' : '💬'
       const stateBadge = formatProjectSessionStateBadgeLocal(session)
@@ -6870,18 +7146,22 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     }
   }
 
-  const loadDispatchProjectSessions = async (force = false) => {
-    if (!projectPickerListEl) return
-    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在扫描本地项目会话…</div>`
-    loadedProjectSessions = await fetchProjectSessions(force)
-    if (modalClosed) return
-    projectSessionsLoaded = true
-    if (
-      selectedProjectSession &&
-      !loadedProjectSessions.some((s) => s.sessionId === selectedProjectSession?.sessionId)
-    ) {
-      selectedProjectSession = null
+  let fetchSessions
+  const loadDispatchProjectSessions = async () => {
+    if (!projectPickerListEl || !fetchSessions) return
+    const hadSelected = Boolean(selectedProjectSession)
+    selectedProjectSession = null
+    loadedProjectSessions = []
+    updateNoticeAndTargetGuard()
+    if (hadSelected) {
+      syncRefTree()
+      void updatePreview()
     }
+    projectPickerListEl.textContent = '正在扫描项目会话…'
+    const sessions = await fetchSessions()
+    if (modalClosed || !sessions) return
+    loadedProjectSessions = sessions
+    projectSessionsLoaded = true
     renderDispatchProjectList()
     updateNoticeAndTargetGuard()
   }
@@ -6919,14 +7199,15 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     pRefresh.type = 'button'
     pRefresh.className = 'mv-link-btn'
     pRefresh.textContent = '↻ 刷新'
-    pRefresh.addEventListener('click', () => void loadDispatchProjectSessions(true))
+    pRefresh.addEventListener('click', () => void loadDispatchProjectSessions())
     pControls.append(pChkWrap, pRefresh)
 
     projectPickerListEl = document.createElement('div')
     projectPickerListEl.className = 'mv-chat-list mv-dispatch-project-list'
-    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在加载本地项目会话…</div>`
+    projectPickerListEl.innerHTML = `<div class="mv-muted" style="padding:8px;">正在加载项目会话…</div>`
 
     pField.append(pSearch, pControls, projectPickerListEl)
+    fetchSessions = projectPicker(pSearch, () => void loadDispatchProjectSessions())
     projectPane.appendChild(pField)
 
     const setDispatchTargetMode = (mode) => {
@@ -6938,7 +7219,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       botField.hidden = !isBot
       projectPane.hidden = isBot
       if (!isBot && !projectSessionsLoaded) {
-        void loadDispatchProjectSessions(true)
+        void loadDispatchProjectSessions()
       }
       updateNoticeAndTargetGuard()
       syncRefTree()
@@ -7113,11 +7394,11 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       return false
     }
 
-    const cleanChatId = normalizeDispatchChatId(rawChatId)
+    const cleanChatId = nodeProjectKey(latestTree, refNode)
     const duplicateNodeId = selectedRefIds.find((id) => {
       const n = latestTree.nodes[id]
       const cid = getDispatchNodeEffectiveChatId(latestTree, n)
-      return isValidDispatchChatId(cid) && normalizeDispatchChatId(cid) === cleanChatId
+      return isValidDispatchChatId(cid) && nodeProjectKey(latestTree, n) === cleanChatId
     })
     if (duplicateNodeId) {
       if (!opts.silent) {
@@ -7398,6 +7679,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   dom.modalDialog.classList.add('is-dispatch-wide')
   activeModalCleanup = () => {
     modalClosed = true
+    fetchSessions?.dispose?.()
     previewSeq += 1
     if (previewDebounceTimer !== null) {
       window.clearTimeout(previewDebounceTimer)
@@ -7411,7 +7693,7 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   void updatePreview()
 
   if (!isFollowUp && activeTargetKind === 'project') {
-    void loadDispatchProjectSessions(true)
+    void loadDispatchProjectSessions()
   }
 
   // Only load Bot list when Bot target is applicable (skip knownBots completely on project follow-up!)
@@ -7700,8 +7982,10 @@ function connectSse() {
   eventSource = es
 
   es.addEventListener('connected', (evt) => {
+    lastUnavailableDevices = { names: [], envIds: [] }
     dom.syncDot.classList.remove('is-offline')
     dom.syncText.textContent = '已实时同步'
+    dom.syncText.title = ''
     try {
       const payload = JSON.parse(evt.data)
       if (payload?.assetVersion) {
@@ -7734,6 +8018,7 @@ function connectSse() {
         syncUrlActiveTree(payload.treeId)
         if (switched) {
           const target = state.trees.find((t) => t.id === payload.treeId)
+          reconcilePartialSyncIndicator(target || null)
           state.selectedNodeId = target?.rootId || null
           requestTreeAutoFit()
         }
